@@ -1,6 +1,7 @@
 use cash_burst::{
-    model::ProviderKind,
-    provider::{adapter, validate_session_id},
+    checkpoint::checkpoint_cost_micro_usd,
+    model::{ProviderKind, Usage},
+    provider::{adapter, model_profile, validate_session_id},
     proxy::forward_headers,
 };
 use http::{HeaderMap, HeaderValue};
@@ -65,6 +66,77 @@ fn provider_profiles_checkpoint_shapes_and_rewrites_are_strict() {
         anthropic
             .checkpoint_from_json(&json!({"content":[{"text":"{}"}]}))
             .is_err()
+    );
+}
+
+#[test]
+fn responses_rewrite_keeps_native_function_items() {
+    let mut h = HeaderMap::new();
+    h.insert("x-cash-burst-session-id", HeaderValue::from_static("s"));
+    let openai = adapter(ProviderKind::OpenAiResponses, false);
+    let facts = openai
+        .inspect_request(
+            &json!({"model":"gpt-5.6","input":[
+                {"role":"developer","content":"stable"},
+                {"role":"user","content":"old"},
+                {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
+                {"role":"assistant","content":"old"},
+                {"role":"user","content":"new"},
+                {"role":"assistant","content":"tail"}
+            ]}),
+            &h,
+        )
+        .unwrap();
+    let checkpoint = openai
+        .checkpoint_from_json(&json!({"output_text":"{\"facts\":[],\"decisions\":[],\"constraints\":[],\"open_tasks\":[],\"artifacts\":[],\"recent_context\":\"x\"}"}))
+        .unwrap();
+    let input = openai.rewrite_request(&facts, &checkpoint).unwrap()["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(input.iter().any(|item| item["type"] == "function_call"));
+}
+
+#[test]
+fn prices_keep_fractional_per_million_rates_exact_until_ledger_rounding() {
+    // $0.30/M is 300,000 micro-USD/M; one token must not be rounded to zero.
+    let mut profile = model_profile(
+        ProviderKind::AnthropicMessages,
+        "claude-sonnet-4-20250514",
+        None,
+    )
+    .unwrap();
+    profile.cache_read_micro_usd_per_token = 300_000;
+    assert_eq!(
+        checkpoint_cost_micro_usd(
+            &Usage {
+                cache_read_tokens: 1,
+                ..Usage::default()
+            },
+            &profile,
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        checkpoint_cost_micro_usd(
+            &Usage {
+                cache_read_tokens: 10,
+                ..Usage::default()
+            },
+            &profile,
+        ),
+        Some(3)
+    );
+    profile.input_micro_usd_per_token = i64::MAX;
+    assert_eq!(
+        checkpoint_cost_micro_usd(
+            &Usage {
+                input_tokens: i64::MAX,
+                ..Usage::default()
+            },
+            &profile,
+        ),
+        None
     );
 }
 

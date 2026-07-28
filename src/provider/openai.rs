@@ -124,12 +124,13 @@ impl ProviderAdapter for OpenAi {
             return Err("insufficient turns to safely rewrite".into());
         }
         let tail = turns.split_off(turns.len() - f.recent_turns);
-        // Keep provider prefix material byte-for-byte; only old conversational turns are replaced.
-        turns.retain(|turn| {
-            matches!(
-                turn.get("role").and_then(Value::as_str),
-                Some("system" | "developer" | "tool")
-            )
+        // Responses input also contains provider-native function/tool items that
+        // have no `role`; those are stable protocol data, never conversation to
+        // summarize. Keep their JSON values untouched.
+        turns.retain(|turn| match turn.get("role").and_then(Value::as_str) {
+            Some("user" | "assistant") => false,
+            Some("system" | "developer" | "tool") | None => true,
+            Some(_) => false,
         });
         let checkpoint = serde_json::to_string(c).map_err(|_| "checkpoint serialization")?;
         let item = if self.chat {

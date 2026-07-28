@@ -6,7 +6,7 @@ use crate::{
     provider::{adapter, kind_for_path},
     scheduler::Scheduler,
     sessions::SessionRegistry,
-    store::{Store, metrics::MetricEvent},
+    store::{CheckpointRecoveryRequest, Store, metrics::MetricEvent},
 };
 use axum::{
     Router,
@@ -120,40 +120,58 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         Err(_) => return (StatusCode::BAD_REQUEST, "request must be JSON").into_response(),
     };
     let provider = adapter(kind, state.codex_identity);
-    let facts = match provider.inspect_request(&json, &headers) {
+    let mut facts = match provider.inspect_request(&json, &headers) {
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
-    if !state.persistence_healthy.load(Ordering::Acquire) {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "persistence recovery required",
-        )
-            .into_response();
+    let configured_ttl = if matches!(
+        facts.provider,
+        crate::model::ProviderKind::AnthropicMessages
+    ) {
+        state.config.anthropic_ttl_secs
+    } else {
+        state.config.openai_ttl_secs
+    };
+    if state.config.ttl_is_explicit(facts.provider) {
+        facts.ttl_secs = configured_ttl;
+        facts.profile.ttl_secs = configured_ttl;
     }
+    facts.recent_turns = state.config.recent_turns;
     state.scheduler.cancel(&facts.session_id).await;
-    let guard = state
+    let recovered = match state.store.recover_checkpoint(CheckpointRecoveryRequest {
+        session_id: facts.session_id.clone(),
+        provider: format!("{:?}", facts.provider),
+        model: facts.model.clone(),
+        now: now_secs(),
+    }) {
+        Ok(value) => {
+            // A successful scoped read is the safe recovery probe after a
+            // previous metrics failure. It never activates unvalidated data.
+            state.persistence_healthy.store(true, Ordering::Release);
+            value.map(|value| value.checkpoint)
+        }
+        Err(_) => {
+            state.persistence_healthy.store(false, Ordering::Release);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "persistence recovery required",
+            )
+                .into_response();
+        }
+    };
+    let guard = match state
         .sessions
         .begin(
             facts.session_id.clone(),
             facts.clone(),
             checkpoint_headers(&headers),
-            match state
-                .store
-                .checkpoint_for_session(&facts.session_id, now_secs())
-            {
-                Ok(v) => v,
-                Err(_) => {
-                    state.persistence_healthy.store(false, Ordering::Release);
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "persistence recovery required",
-                    )
-                        .into_response();
-                }
-            },
+            recovered,
         )
-        .await;
+        .await
+    {
+        Ok(guard) => guard,
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "session unavailable").into_response(),
+    };
     let upstream_json = match guard.active_checkpoint() {
         Some(checkpoint) => match provider.rewrite_request(&facts, &checkpoint.value) {
             Ok(v) => v,
@@ -278,19 +296,33 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     };
     let profile = &facts.profile;
     let estimated_checkpoint_cost = checkpoint_cost_micro_usd(
-        facts.cacheable_prefix_tokens,
-        1024,
-        facts.cacheable_prefix_tokens,
-        profile.cache_read_micro_usd_per_token,
-        profile.output_micro_usd_per_token,
-        profile.cache_write_micro_usd_per_token,
+        &Usage {
+            output_tokens: 1024,
+            cache_read_tokens: facts.cacheable_prefix_tokens,
+            cache_write_tokens: facts.cacheable_prefix_tokens,
+            ..Usage::default()
+        },
+        profile,
     )
     .unwrap_or(i64::MAX);
-    let estimated_resume_savings = facts.cacheable_prefix_tokens.saturating_mul(
-        profile
-            .input_micro_usd_per_token
-            .saturating_sub(profile.cache_read_micro_usd_per_token),
-    );
+    let estimated_resume_savings = checkpoint_cost_micro_usd(
+        &Usage {
+            input_tokens: facts.cacheable_prefix_tokens,
+            ..Usage::default()
+        },
+        profile,
+    )
+    .and_then(|full| {
+        checkpoint_cost_micro_usd(
+            &Usage {
+                cache_read_tokens: facts.cacheable_prefix_tokens,
+                ..Usage::default()
+            },
+            profile,
+        )
+        .and_then(|cached| full.checked_sub(cached))
+    })
+    .unwrap_or(0);
     if !economic_gate(
         estimated_checkpoint_cost,
         estimated_resume_savings,
@@ -350,15 +382,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         Err(_) => return,
     };
     let usage = provider.usage_from_json(&response_json).unwrap_or_default();
-    let cost = checkpoint_cost_micro_usd(
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cache_write_tokens,
-        profile.input_micro_usd_per_token,
-        profile.output_micro_usd_per_token,
-        profile.cache_write_micro_usd_per_token,
-    )
-    .unwrap_or(i64::MAX);
+    let cost = checkpoint_cost_micro_usd(&usage, profile).unwrap_or(i64::MAX);
     let mut event = MetricEvent::from_usage(&facts, usage);
     event.event_kind = "checkpoint".into();
     event.outcome = "success".into();
@@ -447,8 +471,8 @@ impl SseParser {
                 .collect::<Vec<_>>()
                 .join(&b'\n');
             if data == b"[DONE]" {
-                self.terminal =
-                    !matches!(self.provider, crate::model::ProviderKind::AnthropicMessages);
+                // Responses completion is proved only by response.completed.
+                self.terminal = matches!(self.provider, crate::model::ProviderKind::OpenAiChat);
             } else {
                 if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) {
                     self.terminal |= match self.provider {
@@ -461,7 +485,12 @@ impl SseParser {
                                 == Some("response.completed")
                         }
                     };
-                    self.usage = Some(value);
+                    if adapter(self.provider, false)
+                        .usage_from_json(&value)
+                        .is_some()
+                    {
+                        self.usage = Some(value);
+                    }
                 }
             }
         }
@@ -471,10 +500,12 @@ fn checkpoint_headers(headers: &HeaderMap) -> HeaderMap {
     const ALLOWED: &[&str] = &[
         "authorization",
         "x-api-key",
+        "api-key",
         "anthropic-version",
         "anthropic-beta",
         "openai-organization",
         "openai-project",
+        "openai-beta",
     ];
     headers
         .iter()
@@ -566,6 +597,6 @@ mod tests {
         assert!(!truncated.terminal);
         let mut done = SseParser::new(ProviderKind::OpenAiResponses);
         done.push(b"data: [DONE]\n\n");
-        assert!(done.terminal);
+        assert!(!done.terminal);
     }
 }

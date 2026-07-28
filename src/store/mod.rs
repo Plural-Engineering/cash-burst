@@ -75,6 +75,7 @@ pub struct RecoveredCheckpoint {
     pub model: String,
     pub provenance: String,
 }
+type StoredCheckpoint = (String, String, Vec<u8>, Vec<u8>, Vec<u8>, String);
 
 enum Command {
     Record(Box<MetricEvent>, mpsc::Sender<Result<(), String>>),
@@ -221,7 +222,7 @@ impl Store {
         }
         let hash = self.hash(&request.session_id);
         let conn = self.read_connection()?;
-        let row: Option<(String, String, Vec<u8>, Vec<u8>, Vec<u8>, String)> = conn
+        let row: Option<StoredCheckpoint> = conn
             .query_row(
                 "SELECT provider,model,generation,checkpoint_json,checkpoint_hash,provenance FROM checkpoints WHERE session_hash=?1 AND expires_at>=?2",
                 params![hash.as_bytes(), request.now],
@@ -234,26 +235,26 @@ impl Store {
                 if provider != request.provider || model != request.model {
                     return Err("stored checkpoint provider/model mismatch".into());
                 }
+                let generation: [u8; 8] = generation
+                    .try_into()
+                    .map_err(|_| "stored checkpoint corrupted")?;
+                let value = checkpoint::validate(&bytes, 256 * 1024, 16 * 1024)
+                    .map_err(|_| "stored checkpoint corrupted".to_owned())?;
                 if provenance.is_empty()
                     || stored_hash.len() != blake3::OUT_LEN
                     || stored_hash.as_slice() != blake3::hash(&bytes).as_bytes()
                 {
                     return Err("stored checkpoint integrity invalid".into());
                 }
-                let generation: [u8; 8] = generation
-                    .try_into()
-                    .map_err(|_| "stored checkpoint corrupted")?;
-                checkpoint::validate(&bytes, 256 * 1024, 16 * 1024)
-                    .map_err(|_| "stored checkpoint corrupted".to_owned())
-                    .map(|value| RecoveredCheckpoint {
-                        checkpoint: ActiveCheckpoint {
-                            generation: u64::from_be_bytes(generation),
-                            value,
-                        },
-                        provider,
-                        model,
-                        provenance,
-                    })
+                Ok(RecoveredCheckpoint {
+                    checkpoint: ActiveCheckpoint {
+                        generation: u64::from_be_bytes(generation),
+                        value,
+                    },
+                    provider,
+                    model,
+                    provenance,
+                })
             },
         )
         .transpose()
