@@ -1,7 +1,8 @@
 {
   "name": "cash-burst",
   "version": "0.1.0",
-  "description": "Cash Burst launcher",
+  "description": "Zero-lifecycle-script launcher for Cash Burst",
+  "license": "(MIT OR Apache-2.0)",
   "type": "module",
   "engines": {"node": ">=20"},
   "bin": {"cash-burst": "bin/cash-burst.js"},

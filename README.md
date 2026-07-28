@@ -1,25 +1,80 @@
 # Cash Burst
 
-Cash Burst is a local loopback proxy for explicitly identified OpenAI and Anthropic conversations. It uses a useful, validated checkpoint before a provider cache window closes; it never sends throwaway keepalives.
+Cash Burst is a local loopback proxy for explicitly identified OpenAI and
+Anthropic conversations. Before a provider prompt-cache window expires, its
+daemon can make one useful, validated checkpoint. It never sends throwaway
+keepalives and never edits the client transcript.
 
-## Install
+```text
+client -> loopback Cash Burst proxy -> OpenAI or Anthropic
+             | successful activity
+             v
+     per-session idle scheduler -> validated checkpoint -> local SQLite metrics
+```
+
+## Install and use
+
+Cash Burst is not published by this repository. Once a package is available to
+your npm configuration, setup is explicit and idempotent:
 
 ```sh
 npx -y cash-burst install --client codex
 cash-burst status
-cash-burst stats --json
 cash-burst doctor --json
+cash-burst stats --since 7d --provider openai
 ```
 
-Installation is explicit and idempotent. The per-user daemon, not the plugin skill, schedules idle checkpoints. It supports `POST /v1/responses`, `/v1/chat/completions`, and `/v1/messages`; generic clients must supply `X-Cash-Burst-Session-Id`, while the Codex integration authorizes OpenAI `prompt_cache_key`.
+The daemon, not the npm package or Codex skill, performs automatic idle
+checkpointing for sessions that actually traverse its loopback proxy. The
+Codex adapter uses its explicit OpenAI `prompt_cache_key`; generic clients must
+send `X-Cash-Burst-Session-Id`. The header is stripped before upstream
+forwarding. Missing, blank, conflicting, or invalid identities are rejected.
 
-Cash Burst binds to loopback by default. It must not persist prompts, complete provider responses, auth headers, keys, or raw session ids. Provider usage is labelled provider-reported; avoided tokens and money are estimates in integer micro-USD.
+Supported traffic is `POST /v1/responses`, `POST /v1/chat/completions`, and
+`POST /v1/messages`; the initial packages target macOS arm64/x64, Linux arm64
+glibc and x64 glibc/musl, and Windows x64 MSVC. The launcher has no install,
+postinstall, download, or native-compilation lifecycle script.
 
-## Development
+## Metrics, privacy, and recovery
+
+`stats --json` emits a versioned report. Provider-returned input/output and
+cache token counts are labelled `provider_reported`. Avoided tokens and all
+currency values are labelled `estimated`; monetary values are integer
+micro-USD, not provider invoices.
+
+The proxy keeps an uncheckpointed request only in memory. Persistent state
+contains keyed session hashes, validated checkpoints, and compact metrics; it
+does not store raw prompts, full provider responses, authorization headers,
+API keys, or raw session IDs. It binds to loopback by default. Sessions that
+bypass the proxy are not protected.
+
+Configuration precedence is command flags, `CASH_BURST_` environment variables,
+then the application TOML file, then built-in defaults. Use `doctor --json` to
+check daemon, migration, key-permission, and client-routing health without
+making a provider request. Re-run `install --client codex` to upgrade. Use
+`uninstall` to stop and remove the service while keeping metrics, or
+`uninstall --purge-data` only when you explicitly intend to delete metrics.
+
+Known limitations: unknown models require an explicit policy profile; provider
+cache retention is a policy input rather than a guarantee; live provider cache
+telemetry requires credentials and is not part of deterministic CI.
+
+## Local development and mock quickstart
+
+Install Rust 1.85 and Node 20+, then run:
 
 ```sh
-cargo test --workspace
+cargo test --workspace --all-features --locked
 npm --prefix packages/cash-burst test
+(cd packages/cash-burst && npm pack --dry-run)
 ```
 
-Run `cash-burst uninstall` to remove the service; use `--purge-data` only to remove metrics. Packages are not published by this repository.
+For a local mock-upstream run, start a test server on loopback and point Cash
+Burst's OpenAI upstream configuration at it; send a synthetic request with an
+explicit session header. Never put production credentials in fixtures or test
+commands. The integration tests under `tests/` are the maintained mock
+quickstart and exercise buffered and streaming provider fixtures.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for build/release checks and
+[SECURITY.md](SECURITY.md) for private disclosure. Cash Burst is dual-licensed
+under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

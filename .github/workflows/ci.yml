@@ -1,12 +1,55 @@
-name: ci
-on: [push, pull_request]
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
 jobs:
-  test:
+  rust:
+    name: Rust (${{ matrix.os }}, ${{ matrix.toolchain }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        toolchain: ['1.85', stable]
+        exclude:
+          - os: macos-latest
+            toolchain: '1.85'
+          - os: windows-latest
+            toolchain: '1.85'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: '${{ matrix.toolchain }}', components: rustfmt, clippy }
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - run: cargo test --doc --locked
+      - run: cargo doc --workspace --all-features --no-deps
+      - run: cargo package --allow-dirty
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: npm --prefix packages/cash-burst test
+      - run: npm audit --omit=dev --prefix packages/cash-burst
+      - run: npm pack --dry-run
+        working-directory: packages/cash-burst
+      - run: node scripts/build-npm-packages.mjs --help
+      - run: node -e "const p=require('./packages/cash-burst/.codex-plugin/plugin.json'); if (p.skills !== './skills/' || Object.keys(p.hooks).length) process.exit(1)"
+  supply-chain:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
-      - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: npm --prefix packages/cash-burst test
+      - uses: taiki-e/install-action@cargo-deny
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo deny check
+      - run: cargo audit
+      - uses: raven-actions/actionlint@v2

@@ -1,1 +1,1 @@
-{"name":"cash-burst-linux-arm64-gnu","version":"0.1.0","os":["linux"],"cpu":["arm64"],"libc":["glibc"],"files":["bin"]}
+{"name":"cash-burst-linux-arm64-gnu","version":"0.1.0","description":"Cash Burst native binary for Linux arm64 glibc","os":["linux"],"cpu":["arm64"],"libc":["glibc"],"files":["bin","README.md"],"license":"(MIT OR Apache-2.0)"}
