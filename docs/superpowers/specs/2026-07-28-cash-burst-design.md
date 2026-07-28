@@ -2,19 +2,32 @@
 
 ## Purpose
 
-Cash Burst is a provider-agnostic local HTTP proxy that reduces the cost and
-latency of resuming long AI conversations after their prompt-cache value has
-expired. It supports OpenAI and Anthropic without changing the user's visible
-conversation. Instead of sending throwaway keepalive prompts, it uses the final
-likely cache hit to create a useful, validated checkpoint and sends that compact
-checkpoint to the provider on later turns.
+Cash Burst is a provider-agnostic local HTTP proxy and per-user background
+service that reduces the cost and latency of resuming long AI conversations
+after their prompt-cache value has expired. It supports OpenAI and Anthropic
+without changing the user's visible conversation. Instead of sending throwaway
+keepalive prompts, it uses the final likely cache hit to create a useful,
+validated checkpoint and sends that compact checkpoint to the provider on later
+turns.
 
 The implementation is a Rust binary distributed through npm as prebuilt native
-packages. A user can run it with:
+packages. Installation is a one-time, explicit operation:
 
 ```sh
-npx -y cash-burst proxy
+npx -y cash-burst install --client codex
 ```
+
+`install` copies the ephemeral npx binary into the platform application-data
+directory, registers and starts a login service, and configures each explicitly
+selected supported client integration. `--client` may be repeated. After that
+setup, every session routed through Cash Burst is enrolled on its first request
+and checkpointed by the idle scheduler. There is no per-session start or compact
+command.
+
+Package installation cannot safely or portably change login services or client
+configuration without an explicit one-time opt-in. Cash Burst therefore has no
+`postinstall` script and performs no setup merely because npm or a Codex
+marketplace downloaded it.
 
 The same npm package contains a Codex plugin manifest and a setup skill, so it
 can also be listed in an npm-backed Codex plugin marketplace. Publishing to a
@@ -77,6 +90,11 @@ identity returns a clear client error. Cash Burst does not infer identity from
 prompt text, API keys, or network addresses because accidental session
 collisions could leak context.
 
+Supported integrations inject this header automatically from the host's
+conversation identifier. Generic HTTP clients must set it as part of their
+one-time proxy integration. No person invokes Cash Burst when an individual
+session begins or becomes idle.
+
 OpenAI and Anthropic authentication headers pass through in memory and are
 never persisted. The proxy binds to loopback by default. A non-loopback bind
 requires an explicit configuration opt-in.
@@ -101,6 +119,40 @@ token usage, recent-turn boundary, and optional validated checkpoint.
 6. A new idle deadline is scheduled for the current generation.
 
 The original client transcript is never edited or truncated.
+
+## Automatic service lifecycle
+
+`cash-burst install` is idempotent and registers a per-user service without
+requiring administrator access:
+
+- macOS uses a LaunchAgent.
+- Linux uses a systemd user service.
+- Windows uses a per-user Task Scheduler task triggered at logon.
+
+The service starts `cash-burst daemon`, binds only to loopback by default,
+starts the idle scheduler, and opens the local metrics database. The native
+binary and service definition are copied to stable application-data paths so
+the service does not depend on npm's temporary npx cache. Installation starts
+the service immediately; login registration handles later restarts. An
+unexpected daemon exit is restarted with bounded backoff by the platform
+service manager.
+
+An atomic install lock prevents concurrent setup. Re-running `install` upgrades
+the staged binary and service definition only after validating both, then
+restarts the service. `cash-burst uninstall` stops and removes the service and
+installed binary but retains the database unless `--purge-data` is explicitly
+passed. `cash-burst daemon` remains available for foreground diagnostics, but
+normal operation does not require a terminal or a user command.
+
+Installation also generates a random local key used to hash session
+identifiers. The key is stored separately from SQLite with user-only filesystem
+permissions and is reused by the daemon and CLI.
+
+Client configuration is changed only by a named adapter selected during
+installation. An adapter must be able to configure the local base URL and
+inject a stable session identifier; otherwise installation fails with an exact
+unsupported-integration error. Cash Burst never claims to cover sessions that
+bypass its loopback proxy.
 
 ## Idle checkpointing
 
@@ -181,17 +233,73 @@ activate the checkpoint. When policy says compaction is required, the next
 request returns an actionable error rather than silently substituting an
 unverified summary or sending a stale rewritten conversation.
 
-## State and privacy
+## State, metrics, and privacy
 
 The running proxy holds the latest uncheckpointed conversation payload only in
-memory. Persistent state uses SQLite and contains:
+memory. Persistent state uses SQLite in WAL mode and contains:
 
-- opaque session id
+- keyed hashes of opaque session ids
 - provider and model profile
 - timing and generation metadata
-- aggregate token/cache counters
 - validated checkpoint JSON
 - checkpoint provenance and content hash
+- a compact usage-event ledger
+- per-session and per-day metric rollups
+
+Each successful provider response or checkpoint writes one usage event with
+integer token counts, timestamps, provider, model, event kind, outcome, and
+integer microcurrency amounts. Provider-returned fields such as input tokens,
+output tokens, cache-read tokens, and cache-write tokens are marked
+`provider_reported`. Values requiring a counterfactual, including tokens that
+would have been sent without compaction and monetary savings, are marked
+`estimated`. The CLI never presents an estimate as provider-confirmed.
+
+Immediately before each rewrite, the provider adapter counts the original and
+rewritten canonical payloads using the exact tokenizer when one is available
+and a named conservative estimator otherwise. After the response, Cash Burst
+reconciles the rewritten count with provider-reported usage. It computes:
+
+```text
+estimated_avoided_input_tokens =
+  max(0, estimated_uncompacted_input_tokens - provider_reported_input_tokens)
+
+estimated_gross_request_savings =
+  estimated_uncompacted_request_cost
+  - priced_compacted_request_cost
+
+estimated_net_savings =
+  sum(estimated_gross_request_savings)
+  - sum(checkpoint_cost)
+```
+
+The event records the counting method and pricing-profile version. Checkpoint
+cost is recorded once as its own event and subtracted once in any rollup,
+without double-counting it across resumed requests.
+
+The event ledger and affected rollups are updated in one transaction through a
+single bounded database-writer task. Integers are used for tokens and monetary
+microunits; floating-point currency is not stored. Prepared statements and
+indexes cover time, session hash, provider, and model. Detailed events have a
+configurable retention period, defaulting to 90 days; daily rollups are retained
+until explicitly pruned. Small incremental prune batches prevent maintenance
+from blocking proxied requests.
+
+The metrics CLI reads the SQLite database directly and does not require a live
+daemon:
+
+```sh
+cash-burst stats
+cash-burst stats --since 7d --provider openai
+cash-burst stats sessions --model gpt-5.6
+cash-burst stats --session session-7f3a9c --json
+cash-burst status
+```
+
+`stats` reports provider-reported input, output, cache-read, and cache-write
+tokens separately from estimated avoided input tokens, estimated checkpoint
+cost, and estimated net savings. Default output is a compact human-readable
+summary; `--json` exposes a versioned schema for automation. A supplied session
+id is keyed-hashed before lookup and is never stored verbatim.
 
 Raw prompts, full transcripts, authorization headers, API keys, and provider
 responses are not persisted. Logs contain identifiers only after keyed hashing
@@ -211,8 +319,9 @@ The Rust workspace is divided by responsibility:
 - `sessions`: per-session serialization, generation tracking, and cancellation.
 - `policy`: TTL profiles, economic decision, and idle scheduling.
 - `checkpoint`: checkpoint prompt construction, schema validation, and rewrite.
-- `store`: SQLite persistence for validated state and telemetry.
-- `cli`: configuration, `proxy`, `status`, and `compact-now` commands.
+- `store`: SQLite persistence, usage ledger, rollups, retention, and migrations.
+- `service`: idempotent platform service installation, upgrade, and removal.
+- `cli`: `install`, `uninstall`, `daemon`, `status`, and `stats` commands.
 
 Provider adapters expose a shared internal interface. Provider-specific JSON
 shapes do not leak into the policy or session modules.
@@ -240,7 +349,9 @@ does not download executables, compile Rust, or run a postinstall script. A
 missing or unsupported platform fails with an exact supported-target list.
 
 This layout supports both `npx` execution and Codex npm marketplace
-installation, where lifecycle scripts are intentionally not run.
+installation, where lifecycle scripts are intentionally not run. The explicit
+`install` command performs the one-time native binary staging and login-service
+registration; subsequent session checkpointing is automatic.
 
 ## Configuration
 
@@ -251,8 +362,10 @@ surface includes:
 - loopback listen address
 - OpenAI and Anthropic upstream base URLs
 - SQLite path
+- metrics event-retention period
 - provider/model TTL profiles
 - provider/model cacheable-token minimums
+- provider/model input, output, cache-read, and cache-write prices
 - safety margins
 - recent turns retained after checkpointing
 - checkpoint token and byte limits
@@ -274,6 +387,9 @@ variables and are excluded from the TOML schema.
 - A new user request cancels a pending checkpoint before its result can become
   active.
 - SQLite write failure prevents checkpoint activation.
+- A metrics write failure marks the daemon unhealthy and blocks later rewrites
+  and checkpoint attempts until persistence recovers; it cannot retract an
+  upstream response already delivered.
 - Malformed provider output never replaces conversation history.
 
 Cash Burst does not silently switch providers, disable compaction, infer session
@@ -293,6 +409,12 @@ Automated verification includes:
 - buffered and streaming mock-upstream integration tests
 - credential/header stripping and no-prompt-logging tests
 - SQLite restart and corruption tests
+- transactional usage-ledger and rollup consistency tests
+- provider-reported versus estimated metric-label tests
+- metrics retention, session hashing, filtering, and JSON-schema tests
+- idempotent install, upgrade, restart, and uninstall tests for each service
+  adapter
+- daemon auto-enrollment and restart-recovery integration tests
 - npm `pack` inspection proving required files and no lifecycle scripts
 - launcher tests for every supported platform selector
 - local-tarball `npx` smoke tests against the built Rust binary
@@ -306,6 +428,7 @@ real cache-read telemetry but are not required for deterministic CI.
 The first release does not:
 
 - send throwaway cache-warming requests
+- require a manual command when a session starts or becomes idle
 - mutate transcripts owned by Codex, Claude Code, or another client
 - infer sessions without the required header
 - persist raw prompts or credentials
@@ -319,4 +442,6 @@ The first release does not:
 - [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 - [Codex plugin packaging](https://developers.openai.com/plugins/build/plugins)
 - [npm package executables](https://docs.npmjs.com/cli/configuring-npm/package-json/)
+- [npm npx command](https://docs.npmjs.com/cli/v12/commands/npx/)
 - [napi-rs native package distribution](https://napi.rs/docs/deep-dive/release)
+- [SQLite write-ahead logging](https://sqlite.org/wal.html)
