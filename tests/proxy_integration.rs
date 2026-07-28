@@ -575,12 +575,7 @@ async fn short_ttl_pipeline_durably_activates_once() {
     eventually_events(&store, 1).await;
     eventually_seen(&upstream, 2).await;
     eventually_events(&store, 2).await;
-    assert!(
-        timeout(Duration::from_millis(100), sessions.checkpoint("ttl"))
-            .await
-            .unwrap()
-            .is_some()
-    );
+    eventually_checkpoint(&sessions, "ttl").await;
     assert!(
         store
             .recover_checkpoint(cash_burst::store::CheckpointRecoveryRequest {
@@ -720,6 +715,7 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
     );
     eventually_seen(&first.upstream, 2).await;
     eventually_events(&first_store, 2).await;
+    eventually_checkpoint(&first.sessions, "restart").await;
     assert_eq!(
         first
             .sessions
