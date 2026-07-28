@@ -138,18 +138,24 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     }
     facts.recent_turns = state.config.recent_turns;
     state.scheduler.cancel(&facts.session_id).await;
+    if !state.persistence_healthy.load(Ordering::Acquire) {
+        if state.store.writer_probe_async().await.is_ok() {
+            state.persistence_healthy.store(true, Ordering::Release);
+        } else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "persistence recovery required",
+            )
+                .into_response();
+        }
+    }
     let recovered = match state.store.recover_checkpoint(CheckpointRecoveryRequest {
         session_id: facts.session_id.clone(),
         provider: format!("{:?}", facts.provider),
         model: facts.model.clone(),
         now: now_secs(),
     }) {
-        Ok(value) => {
-            // A successful scoped read is the safe recovery probe after a
-            // previous metrics failure. It never activates unvalidated data.
-            state.persistence_healthy.store(true, Ordering::Release);
-            value.map(|value| value.checkpoint)
-        }
+        Ok(value) => value.map(|value| value.checkpoint),
         Err(_) => {
             state.persistence_healthy.store(false, Ordering::Release);
             return (
@@ -185,9 +191,17 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         },
         None => json,
     };
-    let upstream_body = match serde_json::to_vec(&upstream_json) {
-        Ok(v) => v,
-        Err(_) => return (StatusCode::BAD_REQUEST, "request cannot be serialized").into_response(),
+    // Parsing is only for inspection.  An unrewritten client request must
+    // retain its exact bytes (whitespace, key ordering, and numeric spelling).
+    let upstream_body = if guard.active_checkpoint().is_none() {
+        body
+    } else {
+        match serde_json::to_vec(&upstream_json) {
+            Ok(v) => Bytes::from(v),
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "request cannot be serialized").into_response();
+            }
+        }
     };
     let base = if matches!(kind, crate::model::ProviderKind::AnthropicMessages) {
         &state.config.anthropic_url
@@ -231,7 +245,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         facts: facts.clone(),
         provider,
         guard: Some(guard),
-        parser: SseParser::new(facts.provider),
+        parser: SseParser::new(facts.provider, state.config.sse_partial_event_limit),
         failed: false,
     };
     response(
@@ -389,10 +403,16 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     event.checkpoint_cost_micro_usd = cost;
     event.pricing_profile_version = profile.name.into();
     let created_at = now_secs();
+    let Some((leased_facts, _)) = state.sessions.reserve_activation(&id, generation).await else {
+        return;
+    };
+    // The lease is taken only after all network/provider work.  It spans the
+    // durable CAS and volatile activation, preventing a newer request from
+    // invalidating a checkpoint after it has reached disk.
     let activation = crate::store::CheckpointActivation {
         session_id: id.clone(),
-        provider: format!("{:?}", facts.provider),
-        model: facts.model.clone(),
+        provider: format!("{:?}", leased_facts.provider),
+        model: leased_facts.model.clone(),
         generation,
         created_at,
         expires_at: created_at.saturating_add(i64::try_from(facts.ttl_secs).unwrap_or(i64::MAX)),
@@ -406,9 +426,19 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     {
         Ok(active) => {
             state.persistence_healthy.store(true, Ordering::Release);
-            let _ = state.sessions.activate_if_current(&id, active).await;
+            if state
+                .sessions
+                .finish_activation(&id, Some(active))
+                .await
+                .is_err()
+            {
+                state.persistence_healthy.store(false, Ordering::Release);
+            }
         }
-        Err(_) => state.persistence_healthy.store(false, Ordering::Release),
+        Err(_) => {
+            let _ = state.sessions.finish_activation(&id, None).await;
+            state.persistence_healthy.store(false, Ordering::Release);
+        }
     }
 }
 async fn record(state: &ProxyState, facts: &RequestFacts, usage: Option<Usage>) {
@@ -443,17 +473,19 @@ struct SseParser {
     usage: Option<serde_json::Value>,
     terminal: bool,
     provider: crate::model::ProviderKind,
+    max_partial_event_bytes: usize,
 }
 impl SseParser {
-    fn new(provider: crate::model::ProviderKind) -> Self {
+    fn new(provider: crate::model::ProviderKind, max_partial_event_bytes: usize) -> Self {
         Self {
             buffer: Vec::new(),
             usage: None,
             terminal: false,
             provider,
+            max_partial_event_bytes,
         }
     }
-    fn push(&mut self, bytes: &[u8]) {
+    fn push(&mut self, bytes: &[u8]) -> Result<(), ()> {
         self.buffer.extend_from_slice(bytes);
         while let Some(end) = sse_boundary(&self.buffer) {
             let event: Vec<u8> = self.buffer.drain(..end).collect();
@@ -494,6 +526,10 @@ impl SseParser {
                 }
             }
         }
+        if self.buffer.len() > self.max_partial_event_bytes {
+            return Err(());
+        }
+        Ok(())
     }
 }
 fn checkpoint_headers(headers: &HeaderMap) -> HeaderMap {
@@ -547,7 +583,13 @@ impl Stream for Tee {
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
                 if let Ok(mut done) = this.completion.lock() {
-                    done.parser.push(&bytes);
+                    if done.parser.push(&bytes).is_err() {
+                        done.failed = true;
+                        done.guard.take();
+                        return Poll::Ready(Some(Err(std::io::Error::other(
+                            "SSE partial event exceeds configured limit",
+                        ))));
+                    }
                 }
                 Poll::Ready(Some(Ok(bytes)))
             }
@@ -588,15 +630,22 @@ mod tests {
     use crate::model::ProviderKind;
     #[test]
     fn fragmented_crlf_and_eof_require_terminal_event() {
-        let mut parser = SseParser::new(ProviderKind::OpenAiResponses);
-        parser.push(b"data: {\"type\":\"response.com");
-        parser.push(b"pleted\",\"usage\":{}}\r\n\r\n");
+        let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 1024);
+        parser.push(b"data: {\"type\":\"response.com").unwrap();
+        parser.push(b"pleted\",\"usage\":{}}\r\n\r\n").unwrap();
         assert!(parser.terminal);
-        let mut truncated = SseParser::new(ProviderKind::OpenAiResponses);
-        truncated.push(b"data: {\"type\":\"response.completed\"}");
+        let mut truncated = SseParser::new(ProviderKind::OpenAiResponses, 1024);
+        truncated
+            .push(b"data: {\"type\":\"response.completed\"}")
+            .unwrap();
         assert!(!truncated.terminal);
-        let mut done = SseParser::new(ProviderKind::OpenAiResponses);
-        done.push(b"data: [DONE]\n\n");
+        let mut done = SseParser::new(ProviderKind::OpenAiResponses, 1024);
+        done.push(b"data: [DONE]\n\n").unwrap();
         assert!(!done.terminal);
+    }
+    #[test]
+    fn partial_event_limit_fails_closed_without_delimiter() {
+        let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 3);
+        assert!(parser.push(b"data").is_err());
     }
 }

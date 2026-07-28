@@ -1,5 +1,6 @@
 use super::{
-    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, validate_session_id,
+    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, ttl_seconds,
+    validate_session_id,
 };
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage};
 use http::HeaderMap;
@@ -38,10 +39,24 @@ impl ProviderAdapter for OpenAi {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing model".to_string())?
             .to_owned();
-        let ttl = body
-            .pointer("/prompt_cache_options/ttl")
-            .and_then(Value::as_u64)
-            .or_else(|| body.get("prompt_cache_retention").and_then(Value::as_u64));
+        let ttl = match body.pointer("/prompt_cache_options/ttl") {
+            Some(value) => ttl_seconds(
+                Some(value),
+                if self.chat {
+                    ProviderKind::OpenAiChat
+                } else {
+                    ProviderKind::OpenAiResponses
+                },
+            )?,
+            None => ttl_seconds(
+                body.get("prompt_cache_retention"),
+                if self.chat {
+                    ProviderKind::OpenAiChat
+                } else {
+                    ProviderKind::OpenAiResponses
+                },
+            )?,
+        };
         let profile = model_profile(
             if self.chat {
                 ProviderKind::OpenAiChat

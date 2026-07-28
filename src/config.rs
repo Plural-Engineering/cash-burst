@@ -12,6 +12,7 @@ pub struct Config {
     pub safety_margin_openai_secs: u64,
     pub safety_margin_anthropic_secs: u64,
     pub recent_turns: usize,
+    pub sse_partial_event_limit: usize,
     openai_ttl_explicit: bool,
     anthropic_ttl_explicit: bool,
 }
@@ -28,6 +29,7 @@ impl Default for Config {
             safety_margin_openai_secs: 120,
             safety_margin_anthropic_secs: 30,
             recent_turns: 2,
+            sse_partial_event_limit: 256 * 1024,
             openai_ttl_explicit: false,
             anthropic_ttl_explicit: false,
         }
@@ -48,6 +50,9 @@ impl Config {
         if self.request_limit == 0 {
             return Err("request limit must be positive".into());
         };
+        if self.sse_partial_event_limit == 0 {
+            return Err("SSE partial event limit must be positive".into());
+        }
         if self.openai_ttl_secs <= self.safety_margin_openai_secs
             || self.anthropic_ttl_secs <= self.safety_margin_anthropic_secs
         {
@@ -88,6 +93,7 @@ struct FileConfig {
     safety_margin_openai_secs: Option<u64>,
     safety_margin_anthropic_secs: Option<u64>,
     recent_turns: Option<usize>,
+    sse_partial_event_limit: Option<usize>,
 }
 impl Config {
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
@@ -127,6 +133,9 @@ impl Config {
             if let Some(v) = f.recent_turns {
                 c.recent_turns = v;
             }
+            if let Some(v) = f.sse_partial_event_limit {
+                c.sse_partial_event_limit = v;
+            }
         }
         if let Ok(v) = std::env::var("CASH_BURST_LISTEN") {
             c.listen = v;
@@ -160,6 +169,11 @@ impl Config {
         }
         if let Ok(v) = std::env::var("CASH_BURST_ANTHROPIC_URL") {
             c.anthropic_url = v;
+        }
+        if let Ok(v) = std::env::var("CASH_BURST_SSE_PARTIAL_EVENT_LIMIT") {
+            c.sse_partial_event_limit = v
+                .parse()
+                .map_err(|_| "CASH_BURST_SSE_PARTIAL_EVENT_LIMIT must be an unsigned integer")?;
         }
         c.validate()?;
         Ok(c)

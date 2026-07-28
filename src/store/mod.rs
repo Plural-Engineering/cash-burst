@@ -81,6 +81,7 @@ enum Command {
     Record(Box<MetricEvent>, mpsc::Sender<Result<(), String>>),
     Activate(Box<ActivationCommand>),
     Prune(i64, mpsc::Sender<Result<usize, String>>),
+    Probe(mpsc::Sender<Result<(), String>>),
     Close(mpsc::Sender<()>),
 }
 
@@ -287,6 +288,17 @@ impl Store {
             Err(mpsc::TrySendError::Disconnected(_)) => Err("persistence writer closed".into()),
         }
     }
+    /// Writer-only health probe.  Read connections must never clear a
+    /// degraded writer state because WAL reads can succeed after writes fail.
+    pub fn writer_probe(&self) -> Result<(), String> {
+        self.call(Command::Probe)
+    }
+    pub async fn writer_probe_async(&self) -> Result<(), String> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.writer_probe())
+            .await
+            .map_err(|_| "persistence writer closed")?
+    }
 
     fn read_connection(&self) -> Result<Connection, String> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -351,6 +363,16 @@ fn writer_loop(
             Command::Prune(now, reply) => {
                 let cutoff = now.saturating_sub(retention_days.saturating_mul(86_400));
                 let _ = reply.send(prune_events(&mut conn, cutoff));
+            }
+            Command::Probe(reply) => {
+                let result = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|_| "persistence writer unavailable".to_owned())
+                    .and_then(|tx| {
+                        tx.commit()
+                            .map_err(|_| "persistence writer unavailable".to_owned())
+                    });
+                let _ = reply.send(result);
             }
             Command::Close(reply) => {
                 let _ = reply.send(());

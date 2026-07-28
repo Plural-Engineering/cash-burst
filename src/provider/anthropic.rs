@@ -1,4 +1,6 @@
-use super::{ProviderAdapter, estimated_tokens, explicit_header, model_profile, number};
+use super::{
+    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, ttl_seconds,
+};
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage};
 use http::HeaderMap;
 use serde_json::{Value, json};
@@ -13,17 +15,18 @@ impl ProviderAdapter for Anthropic {
             .filter(|x| !x.is_empty())
             .ok_or_else(|| "missing model".to_string())?
             .to_owned();
-        let ttl = b
-            .pointer("/cache_control/ttl")
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                b.get("system").and_then(Value::as_array).and_then(|items| {
-                    items
-                        .iter()
-                        .filter_map(|v| v.pointer("/cache_control/ttl").and_then(Value::as_u64))
-                        .min()
-                })
-            });
+        let mut ttls = Vec::new();
+        if let Some(v) = b.pointer("/cache_control/ttl") {
+            ttls.push(ttl_seconds(Some(v), ProviderKind::AnthropicMessages)?);
+        }
+        if let Some(items) = b.get("system").and_then(Value::as_array) {
+            for item in items {
+                if let Some(v) = item.pointer("/cache_control/ttl") {
+                    ttls.push(ttl_seconds(Some(v), ProviderKind::AnthropicMessages)?);
+                }
+            }
+        }
+        let ttl = ttls.into_iter().flatten().min();
         let profile = model_profile(ProviderKind::AnthropicMessages, &model, ttl)?;
         Ok(RequestFacts {
             provider: ProviderKind::AnthropicMessages,
@@ -69,7 +72,27 @@ impl ProviderAdapter for Anthropic {
             return Err("insufficient turns to safely rewrite".into());
         }
         let tail = a.split_off(a.len() - f.recent_turns);
-        a.retain(|turn| matches!(turn.get("role").and_then(Value::as_str), Some("tool")));
+        // Anthropic tool results are user content blocks, never role="tool".
+        // Keep every complete tool_use/tool_result exchange together so a
+        // rewritten transcript cannot orphan provider-native protocol state.
+        let mut kept = Vec::new();
+        for turn in a.drain(..) {
+            let content = turn.get("content").and_then(Value::as_array);
+            let has_tool_protocol = content
+                .map(|blocks| {
+                    blocks.iter().any(|block| {
+                        matches!(
+                            block.get("type").and_then(Value::as_str),
+                            Some("tool_use" | "tool_result")
+                        )
+                    })
+                })
+                .unwrap_or(false);
+            if has_tool_protocol {
+                kept.push(turn);
+            }
+        }
+        *a = kept;
         a.push(json!({"role":"user","content":[{"type":"text","text":format!("[Cash Burst validated checkpoint] {}",serde_json::to_string(c).map_err(|_|"checkpoint serialization")?)}]}));
         a.extend(tail);
         Ok(v)
@@ -80,5 +103,56 @@ impl ProviderAdapter for Anthropic {
             .and_then(Value::as_str)
             .ok_or("checkpoint response missing structured output")?;
         serde_json::from_str(text).map_err(|_| "checkpoint response schema invalid".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::model_profile;
+    #[test]
+    fn rewrite_keeps_anthropic_user_tool_results_with_tool_uses() {
+        let canonical = json!({"model":"claude-sonnet-4-20250514","messages":[
+          {"role":"user","content":"question"},
+          {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{}}]},
+          {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]},
+          {"role":"user","content":"continue"}
+        ]});
+        let facts = RequestFacts {
+            provider: ProviderKind::AnthropicMessages,
+            model: "claude-sonnet-4-20250514".into(),
+            session_id: "s".into(),
+            stream: false,
+            ttl_secs: 300,
+            cacheable_prefix_tokens: 2000,
+            profile: model_profile(
+                ProviderKind::AnthropicMessages,
+                "claude-sonnet-4-20250514",
+                None,
+            )
+            .unwrap(),
+            canonical,
+            recent_turns: 1,
+        };
+        let checkpoint = Checkpoint {
+            facts: vec![],
+            decisions: vec![],
+            constraints: vec![],
+            open_tasks: vec![],
+            artifacts: vec![],
+            recent_context: "r".into(),
+        };
+        let rewritten = Anthropic.rewrite_request(&facts, &checkpoint).unwrap();
+        let messages = rewritten["messages"].as_array().unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.pointer("/content/0/type").and_then(Value::as_str) == Some("tool_use"))
+        );
+        assert!(
+            messages.iter().any(
+                |m| m.pointer("/content/0/type").and_then(Value::as_str) == Some("tool_result")
+            )
+        );
     }
 }

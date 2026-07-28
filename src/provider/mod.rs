@@ -99,6 +99,29 @@ pub fn adapter(kind: ProviderKind, codex: bool) -> Box<dyn ProviderAdapter> {
 pub(crate) fn number(v: Option<&Value>) -> Option<i64> {
     v?.as_u64().and_then(|n| i64::try_from(n).ok())
 }
+/// Provider TTL fields are intentionally parsed strictly: accepting an unknown
+/// spelling and silently using a model default could schedule after expiry.
+pub(crate) fn ttl_seconds(
+    value: Option<&Value>,
+    provider: ProviderKind,
+) -> Result<Option<u64>, String> {
+    let Some(value) = value else { return Ok(None) };
+    if let Some(n) = value.as_u64() {
+        return Ok(Some(n));
+    }
+    let Some(text) = value.as_str() else {
+        return Err("cache TTL must be a number or documented string".into());
+    };
+    let seconds = match (provider, text) {
+        (ProviderKind::AnthropicMessages, "5m") => 300,
+        (ProviderKind::AnthropicMessages, "1h") => 3600,
+        // OpenAI's prompt-cache retention values are named retention modes.
+        (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "in_memory") => 300,
+        (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "24h") => 86_400,
+        _ => return Err("unsupported cache TTL/retention value".into()),
+    };
+    Ok(Some(seconds))
+}
 pub(crate) fn explicit_header(h: &HeaderMap) -> Result<Option<String>, String> {
     let v = h
         .get("x-cash-burst-session-id")
@@ -112,4 +135,31 @@ pub(crate) fn explicit_header(h: &HeaderMap) -> Result<Option<String>, String> {
         validate_session_id(v)?;
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ttl_seconds;
+    use crate::model::ProviderKind;
+    use serde_json::json;
+    #[test]
+    fn documented_ttl_strings_are_strict() {
+        assert_eq!(
+            ttl_seconds(Some(&json!("5m")), ProviderKind::AnthropicMessages).unwrap(),
+            Some(300)
+        );
+        assert_eq!(
+            ttl_seconds(Some(&json!("1h")), ProviderKind::AnthropicMessages).unwrap(),
+            Some(3600)
+        );
+        assert_eq!(
+            ttl_seconds(Some(&json!("in_memory")), ProviderKind::OpenAiResponses).unwrap(),
+            Some(300)
+        );
+        assert_eq!(
+            ttl_seconds(Some(&json!("24h")), ProviderKind::OpenAiResponses).unwrap(),
+            Some(86400)
+        );
+        assert!(ttl_seconds(Some(&json!("forever")), ProviderKind::OpenAiResponses).is_err());
+    }
 }

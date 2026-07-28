@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+use tokio::sync::Notify;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 #[derive(Default, Clone)]
@@ -17,6 +18,10 @@ struct Session {
     facts: Option<RequestFacts>,
     headers: HeaderMap,
     checkpoint: Option<ActiveCheckpoint>,
+    /// A checkpoint write owns this generation until the durable transaction
+    /// commits or fails.  New requests wait rather than racing a durable CAS.
+    activation_lease: Option<u64>,
+    activation_notify: Arc<Notify>,
 }
 
 pub struct GenerationGuard {
@@ -44,7 +49,16 @@ impl SessionRegistry {
                 .or_insert_with(|| Arc::new(AsyncMutex::new(Session::default())))
                 .clone()
         };
-        let mut guard = cell.lock_owned().await;
+        let mut guard = loop {
+            let guard = cell.clone().lock_owned().await;
+            if guard.activation_lease.is_some() {
+                let notify = guard.activation_notify.clone();
+                drop(guard);
+                notify.notified().await;
+                continue;
+            }
+            break guard;
+        };
         if guard.checkpoint.is_none() {
             if let Some(recovered) = recovered {
                 guard.generation = recovered
@@ -127,6 +141,55 @@ impl SessionRegistry {
         state.headers.clear();
         Ok(())
     }
+
+    /// Atomically freezes an idle generation before its durable CAS.  Once
+    /// reserved, `begin` waits until `finish_activation`, so a cancelled or
+    /// newer generation can never be durably resurrected after restart.
+    pub async fn reserve_activation(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Option<(RequestFacts, HeaderMap)> {
+        let cell = self.0.lock().ok()?.get(id)?.clone();
+        let mut state = cell.lock().await;
+        if state.generation != generation || state.active || state.activation_lease.is_some() {
+            return None;
+        }
+        let snapshot = Some((state.facts.clone()?, state.headers.clone()));
+        state.activation_lease = Some(generation);
+        snapshot
+    }
+
+    pub async fn finish_activation(
+        &self,
+        id: &str,
+        checkpoint: Option<ActiveCheckpoint>,
+    ) -> Result<(), String> {
+        let cell = self
+            .0
+            .lock()
+            .map_err(|_| "session registry unavailable")?
+            .get(id)
+            .cloned()
+            .ok_or("unknown session")?;
+        let mut state = cell.lock().await;
+        let generation = checkpoint
+            .as_ref()
+            .map(|c| c.generation)
+            .or(state.activation_lease)
+            .ok_or("no checkpoint activation lease")?;
+        if state.activation_lease != Some(generation) {
+            return Err("stale checkpoint activation".into());
+        }
+        if let Some(checkpoint) = checkpoint {
+            state.checkpoint = Some(checkpoint);
+            state.facts = None;
+            state.headers.clear();
+        }
+        state.activation_lease = None;
+        state.activation_notify.notify_waiters();
+        Ok(())
+    }
 }
 
 impl GenerationGuard {
@@ -170,4 +233,51 @@ pub struct CompletedGeneration {
     pub generation: u64,
     pub facts: Option<RequestFacts>,
     pub headers: HeaderMap,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::ProviderKind, provider::model_profile};
+
+    fn facts() -> RequestFacts {
+        RequestFacts {
+            provider: ProviderKind::OpenAiResponses,
+            model: "gpt-5.6".into(),
+            session_id: "s".into(),
+            stream: false,
+            ttl_secs: 1800,
+            cacheable_prefix_tokens: 2048,
+            profile: model_profile(ProviderKind::OpenAiResponses, "gpt-5.6", None).unwrap(),
+            canonical: serde_json::json!({"model":"gpt-5.6","input":[]}),
+            recent_turns: 2,
+        }
+    }
+
+    #[tokio::test]
+    async fn activation_lease_prevents_new_generation_until_durable_result() {
+        let sessions = SessionRegistry::default();
+        let generation = sessions
+            .begin("s".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap()
+            .complete()
+            .generation;
+        assert!(sessions.reserve_activation("s", generation).await.is_some());
+        // A new request cannot invalidate the durable CAS while it is leased.
+        let waiting = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                sessions
+                    .begin("s".into(), facts(), HeaderMap::new(), None)
+                    .await
+                    .unwrap()
+                    .generation()
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        sessions.finish_activation("s", None).await.unwrap();
+        assert!(waiting.await.unwrap() > generation);
+    }
 }
