@@ -46,7 +46,7 @@ fn migrations_are_idempotent_and_wal_state_reopens() {
     assert_eq!(
         conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        2
+        3
     );
 }
 
@@ -308,7 +308,7 @@ fn failed_v1_migration_rolls_back_and_reopens_after_repair() {
             .unwrap()
             .query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        2
+        3
     );
 }
 
@@ -454,6 +454,79 @@ fn retention_prunes_in_bounded_batches_but_keeps_rollups() {
     let report = store.stats(StatsFilter::default()).unwrap();
     assert_eq!(report.event_count, 300);
     assert_eq!(report.provider_reported_input_tokens, 2_100);
+}
+
+#[test]
+fn authoritative_rollups_keep_partial_batches_exact_and_reject_inexact_filters() {
+    let day = 172_800;
+    let store = Store::open_with_options(
+        std::path::Path::new(":memory:"),
+        [19; 32],
+        StoreOptions {
+            retention_days: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for offset in 0..257 {
+        store
+            .record_usage(event(&format!("openai-{offset}"), day + offset))
+            .unwrap();
+    }
+    let mut other = event("anthropic", day + 257);
+    other.provider = "anthropic".into();
+    other.model = "claude".into();
+    store.record_usage(other).unwrap();
+
+    assert_eq!(store.prune_events(300_000).unwrap(), 256);
+    assert_eq!(
+        store.stats(StatsFilter::default()).unwrap().event_count,
+        258
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter {
+                provider: Some("openai".into()),
+                model: Some("gpt-test".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .event_count,
+        257
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter {
+                provider: Some("anthropic".into()),
+                model: Some("claude".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .event_count,
+        1
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter::default().with_since(day))
+            .unwrap()
+            .event_count,
+        258
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter::default().with_since(day + 1))
+            .unwrap_err(),
+        "stats since must be a UTC day boundary after archived daily rollups"
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter {
+                session: Some("openai-0".into()),
+                ..Default::default()
+            })
+            .unwrap_err(),
+        "session stats are unavailable for archived daily rollups"
+    );
 }
 
 #[test]
