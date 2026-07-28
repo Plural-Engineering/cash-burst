@@ -239,14 +239,11 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
             }
         };
         if status.is_success() {
-            complete_success(
-                &state,
-                facts,
-                provider,
-                guard,
-                serde_json::from_slice(&bytes).ok(),
-            )
-            .await;
+            if let Ok(value) = serde_json::from_slice(&bytes) {
+                if provider.successful_response(&value) {
+                    complete_success(&state, facts, provider, guard, Some(value)).await;
+                }
+            }
         }
         return response(status, &response_headers, Body::from(bytes));
     }
@@ -476,9 +473,26 @@ impl SseParser {
         }
     }
     fn push(&mut self, bytes: &[u8]) -> Result<(), ()> {
-        self.buffer.extend_from_slice(bytes);
-        while let Some(end) = sse_boundary(&self.buffer) {
-            let event: Vec<u8> = self.buffer.drain(..end).collect();
+        for byte in bytes {
+            // Do not grow a partial record beyond its configured bound.  The
+            // delimiter is a fixed <=4 byte allowance, and parsed data borrows
+            // this buffer rather than allocating/draining a second event.
+            if self.buffer.len() == self.max_partial_event_bytes.saturating_add(3) {
+                return Err(());
+            }
+            self.buffer.push(*byte);
+            let Some(end) = sse_boundary(&self.buffer) else {
+                continue;
+            };
+            let delimiter = if self.buffer[..end].ends_with(b"\r\n\r\n") {
+                4
+            } else {
+                2
+            };
+            if end - delimiter > self.max_partial_event_bytes {
+                return Err(());
+            }
+            let event = &self.buffer[..end];
             let data = event
                 .split(|b| *b == b'\n')
                 .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
@@ -490,8 +504,13 @@ impl SseParser {
                         line
                     }
                 })
-                .collect::<Vec<_>>()
-                .join(&b'\n');
+                .fold(Vec::new(), |mut data, line| {
+                    if !data.is_empty() {
+                        data.push(b'\n');
+                    }
+                    data.extend_from_slice(line);
+                    data
+                });
             if data == b"[DONE]" {
                 // Responses completion is proved only by response.completed.
                 self.terminal = matches!(self.provider, crate::model::ProviderKind::OpenAiChat);
@@ -519,6 +538,7 @@ impl SseParser {
                     }
                 }
             }
+            self.buffer.clear();
         }
         if self.buffer.len() > self.max_partial_event_bytes {
             return Err(());
@@ -641,5 +661,18 @@ mod tests {
     fn partial_event_limit_fails_closed_without_delimiter() {
         let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 3);
         assert!(parser.push(b"data").is_err());
+    }
+    #[test]
+    fn delimited_limit_is_checked_before_event_parsing_or_copying() {
+        let mut exact = SseParser::new(ProviderKind::OpenAiResponses, 8);
+        assert!(exact.push(b"data: x\n\n").is_ok());
+        let mut giant = SseParser::new(ProviderKind::OpenAiResponses, 8);
+        for fragment in [b"data: xx".as_slice(), b"xxxxxxxx\n", b"\n"] {
+            if giant.push(fragment).is_err() {
+                break;
+            }
+        }
+        assert!(giant.push(b"\n").is_err());
+        assert!(giant.buffer.len() <= 11);
     }
 }

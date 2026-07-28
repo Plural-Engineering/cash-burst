@@ -100,6 +100,8 @@ pub struct Store {
     uri: bool,
     install_key: [u8; 32],
     busy_timeout: Duration,
+    #[cfg(feature = "test-hooks")]
+    fail_writer_commands: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Store {
@@ -131,9 +133,22 @@ impl Store {
         migrate(&conn)?;
         let (writer, receiver) = mpsc::sync_channel(options.writer_queue_capacity);
         let retention_days = options.retention_days;
+        #[cfg(feature = "test-hooks")]
+        let fail_writer_commands = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        #[cfg(feature = "test-hooks")]
+        let writer_failures = fail_writer_commands.clone();
         std::thread::Builder::new()
             .name("cash-burst-store".into())
-            .spawn(move || writer_loop(conn, receiver, install_key, retention_days))
+            .spawn(move || {
+                writer_loop(
+                    conn,
+                    receiver,
+                    install_key,
+                    retention_days,
+                    #[cfg(feature = "test-hooks")]
+                    writer_failures,
+                )
+            })
             .map_err(|_| "persistence unavailable")?;
         Ok(Self {
             writer,
@@ -141,6 +156,8 @@ impl Store {
             uri,
             install_key,
             busy_timeout: options.busy_timeout,
+            #[cfg(feature = "test-hooks")]
+            fail_writer_commands,
         })
     }
 
@@ -299,6 +316,10 @@ impl Store {
             .await
             .map_err(|_| "persistence writer closed")?
     }
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_writer_commands_for_test(&self, count: u64) {
+        self.fail_writer_commands.store(count, Ordering::Release);
+    }
 
     fn read_connection(&self) -> Result<Connection, String> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -334,10 +355,23 @@ fn writer_loop(
     receiver: mpsc::Receiver<Command>,
     key: [u8; 32],
     retention_days: i64,
+    #[cfg(feature = "test-hooks")] fail_writer_commands: std::sync::Arc<
+        std::sync::atomic::AtomicU64,
+    >,
 ) {
     while let Ok(command) = receiver.recv() {
+        #[cfg(feature = "test-hooks")]
+        let injected_failure = fail_writer_commands
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok();
+        #[cfg(not(feature = "test-hooks"))]
+        let injected_failure = false;
         match command {
             Command::Record(event, reply) => {
+                if injected_failure {
+                    let _ = reply.send(Err("injected persistence failure".into()));
+                    continue;
+                }
                 let hash =
                     blake3::keyed_hash(&key, event.session_id.as_deref().unwrap_or("").as_bytes());
                 let _ = reply.send(write_event(&mut conn, &hash, &event));
@@ -351,27 +385,27 @@ fn writer_loop(
                     reply,
                 } = *command;
                 let hash = blake3::keyed_hash(&key, activation.session_id.as_bytes());
-                let _ = reply.send(write_activation(
-                    &mut conn,
-                    activation,
-                    event,
-                    hash,
-                    bytes,
-                    checkpoint_hash,
-                ));
+                let _ = reply.send(if injected_failure {
+                    Err("injected persistence failure".into())
+                } else {
+                    write_activation(&mut conn, activation, event, hash, bytes, checkpoint_hash)
+                });
             }
             Command::Prune(now, reply) => {
                 let cutoff = now.saturating_sub(retention_days.saturating_mul(86_400));
                 let _ = reply.send(prune_events(&mut conn, cutoff));
             }
             Command::Probe(reply) => {
-                let result = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|_| "persistence writer unavailable".to_owned())
-                    .and_then(|tx| {
-                        tx.commit()
-                            .map_err(|_| "persistence writer unavailable".to_owned())
-                    });
+                let result = if injected_failure {
+                    Err("injected persistence failure".into())
+                } else {
+                    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|_| "persistence writer unavailable".to_owned())
+                        .and_then(|tx| {
+                            tx.commit()
+                                .map_err(|_| "persistence writer unavailable".to_owned())
+                        })
+                };
                 let _ = reply.send(result);
             }
             Command::Close(reply) => {

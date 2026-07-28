@@ -103,6 +103,22 @@ impl ProviderAdapter for OpenAi {
                 .unwrap_or(0),
         })
     }
+    fn successful_response(&self, body: &Value) -> bool {
+        if body.get("error").is_some()
+            || matches!(body.get("object").and_then(Value::as_str), Some("error"))
+            || matches!(
+                body.get("type").and_then(Value::as_str),
+                Some("error" | "response.failed")
+            )
+        {
+            return false;
+        }
+        if self.chat {
+            body.get("choices").is_some_and(Value::is_array)
+        } else {
+            body.get("output").is_some_and(Value::is_array) || body.get("output_text").is_some()
+        }
+    }
     fn checkpoint_request(&self, f: &RequestFacts) -> Result<Value, String> {
         let mut v = f.canonical.clone();
         let a = v

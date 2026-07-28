@@ -53,8 +53,9 @@ impl SessionRegistry {
             let guard = cell.clone().lock_owned().await;
             if guard.activation_lease.is_some() {
                 let notify = guard.activation_notify.clone();
+                let notified = notify.notified();
                 drop(guard);
-                notify.notified().await;
+                notified.await;
                 continue;
             }
             break guard;

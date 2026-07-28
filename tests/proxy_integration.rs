@@ -3,7 +3,7 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::State,
-    http::{HeaderName, HeaderValue, Request, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode},
     response::Response,
     routing::any,
 };
@@ -31,12 +31,18 @@ struct Fixture {
 struct Upstream {
     fixtures: Arc<Mutex<VecDeque<Fixture>>>,
     seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    headers: Arc<Mutex<Vec<HeaderMap>>>,
 }
 
 async fn upstream_handler(
     State(upstream): State<Upstream>,
     request: Request<Body>,
 ) -> Response<Body> {
+    upstream
+        .headers
+        .lock()
+        .await
+        .push(request.headers().clone());
     upstream.seen.lock().await.push(
         to_bytes(request.into_body(), 16 * 1024 * 1024)
             .await
@@ -98,12 +104,88 @@ async fn pipeline(fixtures: Vec<Fixture>) -> (String, Upstream, Store) {
     (serve(router(state)).await, upstream, store)
 }
 
+async fn pipeline_with(
+    mut config: Config,
+    store: Store,
+    fixtures: Vec<Fixture>,
+) -> (String, Upstream, SessionRegistry) {
+    let upstream = Upstream {
+        fixtures: Arc::new(Mutex::new(fixtures.into())),
+        ..Default::default()
+    };
+    let upstream_url = serve(
+        Router::new()
+            .fallback(any(upstream_handler))
+            .with_state(upstream.clone()),
+    )
+    .await;
+    config.openai_url = upstream_url.clone();
+    config.anthropic_url = upstream_url;
+    let state = ProxyState {
+        config: Arc::new(config),
+        client: reqwest::Client::new(),
+        sessions: SessionRegistry::default(),
+        scheduler: Scheduler::default(),
+        store,
+        shutdown: CancellationToken::new(),
+        codex_identity: false,
+        persistence_healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    let sessions = state.sessions.clone();
+    (serve(router(state)).await, upstream, sessions)
+}
+
+fn short_ttl_config() -> Config {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cash-burst.toml");
+    std::fs::write(
+        &path,
+        r#"
+openai_ttl_secs=2
+safety_margin_openai_secs=1
+[[model_economics]]
+provider="openai"
+model="gpt-5.6-terra"
+input_micro_usd_per_million_tokens=2500000
+output_micro_usd_per_million_tokens=15000000
+cache_read_micro_usd_per_million_tokens=250000
+cache_write_micro_usd_per_million_tokens=3125000
+minimum_cacheable_tokens=1024
+expected_output_tokens=1
+expected_resume_cache_reads=4
+required_savings_micro_usd=0
+safety_margin_micro_usd=0
+"#,
+    )
+    .unwrap();
+    Config::load(Some(&path)).unwrap()
+}
+
+async fn eventually_seen(upstream: &Upstream, count: usize) {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            if upstream.seen.lock().await.len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn long_responses_request() -> Vec<u8> {
+    format!(r#"{{"model":"gpt-5.6-terra","input":[{{"role":"user","content":"{}"}},{{"role":"assistant","content":"middle"}},{{"role":"user","content":"tail"}}]}}"#, "x".repeat(4096)).into_bytes()
+}
+
 async fn post(proxy: &str, path: &str, session: &str, bytes: Vec<u8>) -> reqwest::Response {
     timeout(
         Duration::from_secs(3),
         reqwest::Client::new()
             .post(format!("{proxy}{path}"))
             .header("x-cash-burst-session-id", session)
+            .header("authorization", "Bearer private")
+            .header("x-api-key", "private-key")
             .header("content-type", "application/json")
             .body(bytes)
             .send(),
@@ -143,9 +225,9 @@ fn json(kind: &str, stream: bool) -> Vec<u8> {
 #[tokio::test]
 async fn loopback_unrewritten_bytes_and_buffered_metrics_cover_all_protocols() {
     let fixtures = vec![
-        Fixture { status: StatusCode::OK, headers: vec![("x-upstream", "chat")], chunks: vec![br#"{"usage":{"prompt_tokens":11,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2},"cache_write_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
-        Fixture { status: StatusCode::OK, headers: vec![("x-upstream", "responses")], chunks: vec![br#"{"usage":{"input_tokens":12,"output_tokens":4,"input_tokens_details":{"cached_tokens":3},"cache_write_tokens":2}}"#.to_vec()], delay: Duration::ZERO },
-        Fixture { status: StatusCode::OK, headers: vec![("x-upstream", "anthropic")], chunks: vec![br#"{"usage":{"input_tokens":13,"output_tokens":5,"cache_read_input_tokens":4,"cache_creation_input_tokens":3}}"#.to_vec()], delay: Duration::ZERO },
+        Fixture { status: StatusCode::OK, headers: vec![("x-upstream", "chat")], chunks: vec![br#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2},"cache_write_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
+        Fixture { status: StatusCode::OK, headers: vec![("x-upstream", "responses")], chunks: vec![br#"{"output":[],"usage":{"input_tokens":12,"output_tokens":4,"input_tokens_details":{"cached_tokens":3},"cache_write_tokens":2}}"#.to_vec()], delay: Duration::ZERO },
+        Fixture { status: StatusCode::OK, headers: vec![("x-upstream", "anthropic")], chunks: vec![br#"{"type":"message","content":[],"usage":{"input_tokens":13,"output_tokens":5,"cache_read_input_tokens":4,"cache_creation_input_tokens":3}}"#.to_vec()], delay: Duration::ZERO },
     ];
     let (proxy, upstream, store) = pipeline(fixtures).await;
     for (path, kind) in [
@@ -176,6 +258,12 @@ async fn loopback_unrewritten_bytes_and_buffered_metrics_cover_all_protocols() {
         ),
         (9, 6)
     );
+    let headers = upstream.headers.lock().await;
+    for seen in headers.iter() {
+        assert_eq!(seen["authorization"], "Bearer private");
+        assert_eq!(seen["x-api-key"], "private-key");
+        assert!(!seen.contains_key("x-cash-burst-session-id"));
+    }
 }
 
 #[tokio::test]
@@ -308,8 +396,184 @@ async fn loopback_non_success_truncation_and_oversized_event_never_activate_or_h
     if let Ok(response) = oversized {
         assert!(response.bytes().await.is_err());
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 0);
+}
+
+#[tokio::test]
+async fn buffered_provider_error_envelopes_are_never_successful_activity() {
+    let (proxy, _upstream, store) = pipeline(vec![
+        Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![br#"{"error":{"message":"no"}}"#.to_vec()],
+            delay: Duration::ZERO,
+        },
+        Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![br#"{"object":"error","error":{"message":"no"}}"#.to_vec()],
+            delay: Duration::ZERO,
+        },
+        Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![br#"{"type":"error","error":{"message":"no"}}"#.to_vec()],
+            delay: Duration::ZERO,
+        },
+    ])
+    .await;
+    for (path, kind) in [
+        ("/v1/chat/completions", "chat"),
+        ("/v1/responses", "responses"),
+        ("/v1/messages", "anthropic"),
+    ] {
+        assert_eq!(
+            post(&proxy, path, kind, json(kind, false)).await.status(),
+            StatusCode::OK
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 0);
+}
+
+#[tokio::test]
+async fn short_ttl_pipeline_durably_activates_once() {
+    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"saved"}"#;
+    let store = Store::memory_with_key([91; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    format!(
+                        r#"{{"output_text":{}}}"#,
+                        serde_json::to_string(checkpoint).unwrap()
+                    )
+                    .into_bytes(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    assert_eq!(
+        post(&proxy, "/v1/responses", "ttl", long_responses_request())
+            .await
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#
+    );
+    eventually_events(&store, 1).await;
+    eventually_seen(&upstream, 2).await;
+    eventually_events(&store, 2).await;
+    assert!(
+        timeout(Duration::from_millis(100), sessions.checkpoint("ttl"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .recover_checkpoint(cash_burst::store::CheckpointRecoveryRequest {
+                session_id: "ttl".into(),
+                provider: "OpenAiResponses".into(),
+                model: "gpt-5.6-terra".into(),
+                now: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+            })
+            .unwrap()
+            .is_some()
+    );
+    assert!(!format!("{:?}", store.stats(StatsFilter::default()).unwrap()).contains("private"));
+}
+
+#[tokio::test]
+async fn request_at_checkpoint_deadline_cancels_stale_activation() {
+    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"late"}"#;
+    let store = Store::memory_with_key([92; 32]);
+    let (proxy, upstream, _sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    format!(
+                        r#"{{"output_text":{}}}"#,
+                        serde_json::to_string(checkpoint).unwrap()
+                    )
+                    .into_bytes(),
+                ],
+                delay: Duration::from_millis(500),
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    let body = long_responses_request();
+    let _ = post(&proxy, "/v1/responses", "race", body.clone())
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    eventually_seen(&upstream, 2).await;
+    let _ = post(&proxy, "/v1/responses", "race", body)
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        store
+            .recover_checkpoint(cash_burst::store::CheckpointRecoveryRequest {
+                session_id: "race".into(),
+                provider: "OpenAiResponses".into(),
+                model: "gpt-5.6-terra".into(),
+                now: 0
+            })
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .checkpoint_outcomes
+            .len(),
+        0
+    );
 }
 
 #[test]

@@ -22,6 +22,10 @@ pub fn kind_for_path(path: &str) -> Option<ProviderKind> {
 pub trait ProviderAdapter: Send + Sync {
     fn inspect_request(&self, body: &Value, headers: &HeaderMap) -> Result<RequestFacts, String>;
     fn usage_from_json(&self, body: &Value) -> Option<Usage>;
+    /// A 2xx HTTP status is not provider success when the JSON body is an
+    /// error envelope.  Keep this provider-specific so accounting never turns
+    /// an API error into successful activity.
+    fn successful_response(&self, body: &Value) -> bool;
     fn checkpoint_request(&self, facts: &RequestFacts) -> Result<Value, String>;
     fn rewrite_request(
         &self,

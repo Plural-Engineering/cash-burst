@@ -10,6 +10,9 @@ description = "Privacy-preserving local AI conversation checkpoint proxy"
 name = "cash_burst"
 path = "src/lib.rs"
 
+[features]
+test-hooks = []
+
 [[bin]]
 name = "cash-burst"
 path = "src/main.rs"
