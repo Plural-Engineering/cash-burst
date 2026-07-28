@@ -577,6 +577,95 @@ fn negative_timestamp_rollups_survive_partial_pruning() {
 }
 
 #[test]
+fn v3_negative_archived_rollups_migrate_without_duplication() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let key = [21; 32];
+    let store = Store::open_with_options(
+        &path,
+        key,
+        StoreOptions {
+            retention_days: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for offset in 0..257 {
+        store
+            .record_usage(event(&format!("legacy-negative-{offset}"), -1))
+            .unwrap();
+    }
+    assert_eq!(store.prune_events(100_000).unwrap(), 256);
+    drop(store);
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "UPDATE daily_rollups SET day=0 WHERE day=-1;
+         UPDATE archived_rollup_groups SET day=0 WHERE day=-1;
+         PRAGMA user_version=3;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = Store::open_with_key(&path, key).unwrap();
+    let all_time = store.stats(StatsFilter::default()).unwrap();
+    let by_day = store
+        .stats(StatsFilter::default().with_since(-86_400))
+        .unwrap();
+    assert_eq!(
+        (
+            all_time.event_count,
+            all_time.provider_reported_input_tokens,
+            all_time.provider_reported_output_tokens,
+            all_time.estimated_avoided_tokens,
+            all_time.estimated_checkpoint_cost_micro_usd,
+            all_time.estimated_gross_savings_micro_usd,
+            all_time.estimated_net_savings_micro_usd,
+        ),
+        (257, 1_799, 771, 1_028, 514, 2_827, 2_313)
+    );
+    assert_eq!(
+        (
+            by_day.event_count,
+            by_day.provider_reported_input_tokens,
+            by_day.estimated_net_savings_micro_usd,
+        ),
+        (257, 1_799, 2_313)
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter::default().with_since(-1))
+            .unwrap_err(),
+        "stats since must be a UTC day boundary after archived daily rollups"
+    );
+    drop(store);
+
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT day FROM archived_rollup_groups", [], |r| r.get(0))
+            .unwrap(),
+        -1
+    );
+    drop(conn);
+
+    let reopened = Store::open_with_key(&path, key).unwrap();
+    let report = reopened.stats(StatsFilter::default()).unwrap();
+    assert_eq!(
+        (
+            report.event_count,
+            report.provider_reported_input_tokens,
+            report.estimated_net_savings_micro_usd,
+        ),
+        (257, 1_799, 2_313)
+    );
+}
+
+#[test]
 fn serialized_writers_and_readers_remain_consistent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metrics.sqlite");

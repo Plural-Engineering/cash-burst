@@ -469,6 +469,15 @@ CREATE INDEX IF NOT EXISTS metric_events_provider_model_idx ON metric_events(pro
             }
             conn.execute_batch("INSERT INTO daily_rollups SELECT day,provider,model,'legacy','unknown',event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings FROM daily_rollups_v1; DROP TABLE checkpoints_v1; DROP TABLE daily_rollups_v1;").map_err(|_| "persistence migration failed")?;
         }
+        if version == 3 {
+            conn.execute_batch(&format!(
+                "ALTER TABLE daily_rollups RENAME TO daily_rollups_v3;
+CREATE TABLE daily_rollups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, PRIMARY KEY(day,provider,model,event_kind,outcome));
+INSERT INTO daily_rollups SELECT coalesce(m.day,d.day),d.provider,d.model,d.event_kind,d.outcome,sum(d.event_count),sum(d.input_tokens),sum(d.output_tokens),sum(d.cache_read_tokens),sum(d.cache_write_tokens),sum(d.avoided_tokens),sum(d.checkpoint_cost),sum(d.gross_savings),sum(d.net_savings) FROM daily_rollups_v3 d LEFT JOIN (SELECT timestamp/86400 legacy_day,{UTC_DAY_SQL} day,provider,model FROM metric_events WHERE timestamp<0 AND timestamp%86400!=0 GROUP BY legacy_day,day,provider,model) m ON m.legacy_day=d.day AND m.provider=d.provider AND m.model=d.model GROUP BY coalesce(m.day,d.day),d.provider,d.model,d.event_kind,d.outcome;
+DROP TABLE daily_rollups_v3;"
+            ))
+            .map_err(|_| "persistence migration failed")?;
+        }
         if version < 4 {
             conn.execute_batch("CREATE TABLE IF NOT EXISTS archived_rollup_groups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(day,provider,model));")
                 .map_err(|_| "persistence migration failed")?;
