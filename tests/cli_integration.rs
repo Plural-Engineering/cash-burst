@@ -274,6 +274,57 @@ fn isolated_cli_lifecycle_owns_and_restores_codex_config() {
 
 #[cfg(unix)]
 #[test]
+fn repeat_install_restores_the_owned_binary_without_reapplying_codex() {
+    let fixture = IsolatedCli::new();
+    let original = "model_provider = \"openai\"\n\n[model_providers]\n";
+    std::fs::create_dir_all(&fixture.codex).unwrap();
+    std::fs::write(fixture.config(), original).unwrap();
+    assert!(
+        fixture
+            .output(&["install", "--client", "codex"])
+            .status
+            .success()
+    );
+
+    let backup = std::fs::read_dir(&fixture.codex)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(".cash-burst."))
+        })
+        .expect("first install must retain the original configuration backup");
+    let backup_bytes = std::fs::read(&backup).unwrap();
+    let receipt = fixture.state.join("install-receipt.json");
+    let receipt_bytes = std::fs::read(&receipt).unwrap();
+    let owned_config = std::fs::read_to_string(fixture.config()).unwrap();
+    let key = fixture.state.join("install.key");
+    let key_bytes = std::fs::read(&key).unwrap();
+    let binary = fixture.state.join("bin/cash-burst");
+    std::fs::write(&binary, b"corrupted installed binary").unwrap();
+
+    let upgraded = fixture.output(&["--json", "install", "--client", "codex"]);
+    assert!(upgraded.status.success());
+    assert_eq!(json(&upgraded)["installed"], true);
+    assert_eq!(
+        std::fs::read(&binary).unwrap(),
+        std::fs::read(env!("CARGO_BIN_EXE_cash-burst")).unwrap()
+    );
+    assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
+    assert!(backup.exists());
+    assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+    assert_eq!(std::fs::read(&receipt).unwrap(), receipt_bytes);
+    assert_eq!(
+        std::fs::read_to_string(fixture.config()).unwrap(),
+        owned_config
+    );
+
+    assert!(fixture.output(&["uninstall"]).status.success());
+    assert_eq!(std::fs::read_to_string(fixture.config()).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
 fn failed_repeat_install_does_not_destroy_a_valid_service() {
     let fixture = IsolatedCli::new();
     std::fs::create_dir_all(&fixture.codex).unwrap();

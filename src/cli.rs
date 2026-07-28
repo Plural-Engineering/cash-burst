@@ -253,16 +253,26 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
             ExitCode::Config.code(),
         );
     }
-    // `install` is deliberately idempotent.  In particular, do not create a
-    // second Codex backup: the first receipt is the only record of the
-    // pre-Cash-Burst configuration and is needed for a faithful uninstall.
-    // Refuse a damaged receipt instead of attempting an in-place "upgrade";
-    // that keeps a previously valid installation from being torn down if a
-    // later install cannot complete.
-    if let Some(existing) = fs::read(receipt_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Receipt>(&bytes).ok())
-    {
+    // The first receipt is the only record of the pre-Cash-Burst
+    // configuration and must remain intact for a faithful uninstall.  A
+    // valid, still-owned integration can nevertheless safely upgrade the
+    // service: service::install_locked has its own crash-safe replacement
+    // transaction and preserves an existing install key.
+    if receipt_path().exists() {
+        let existing: Receipt = match fs::read(receipt_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            Some(receipt) => receipt,
+            None => {
+                return output(
+                    json,
+                    "invalid installation receipt",
+                    serde_json::json!({"schema_version":1,"error":"receipt_invalid"}),
+                    ExitCode::Config.code(),
+                );
+            }
+        };
         if existing.schema_version != 1
             || service::validate_receipt(&existing.service).is_err()
             || codex::validate_receipt(&existing.codex).is_err()
@@ -274,9 +284,32 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
                 ExitCode::Config.code(),
             );
         }
+        let source = match std::env::current_exe() {
+            Ok(x) => x,
+            Err(_) => {
+                return output(
+                    json,
+                    "packaged binary is unavailable",
+                    serde_json::json!({"schema_version":1,"error":"binary_unavailable"}),
+                    ExitCode::Config.code(),
+                );
+            }
+        };
+        let ctx = service::InstallContext {
+            root: root(),
+            source_binary: source,
+        };
+        if let Err(e) = service::install_locked(&ctx, &RealExecutor) {
+            return output(
+                json,
+                &e,
+                serde_json::json!({"schema_version":1,"error":"install_failed"}),
+                ExitCode::Config.code(),
+            );
+        }
         return output(
             json,
-            "Cash Burst is already installed for Codex.",
+            "Cash Burst upgraded for Codex.",
             serde_json::json!({"schema_version":1,"installed":true}),
             0,
         );
