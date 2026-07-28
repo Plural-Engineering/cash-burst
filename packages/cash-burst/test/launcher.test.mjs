@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { binaryName, detectLibc, run, SUPPORTED_TARGETS, target } from '../bin/cash-burst.js';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { binaryName, detectLibc, isMain, run, SUPPORTED_TARGETS, target } from '../bin/cash-burst.js';
 import { args, assemble, assertFormat, verify } from '../../../scripts/build-npm-packages.mjs';
 import { publish } from '../../../scripts/publish-npm-packages.mjs';
 import { verifyReleaseMetadata } from '../../../scripts/verify-release-metadata.mjs';
@@ -13,6 +15,12 @@ function mach(cpu) { const b = Buffer.alloc(32); b.writeUInt32BE(0xcffaedfe); b.
 function fatMach(slices) { const header = 8 + slices.length * 20; const size = Math.max(header, ...slices.map(({ offset, data }) => offset + data.length)); const b = Buffer.alloc(size); b.writeUInt32BE(0xcafebabe); b.writeUInt32BE(slices.length, 4); for (const [i, slice] of slices.entries()) { const at = 8 + i * 20; b.writeUInt32BE(slice.cpu, at); b.writeUInt32BE(0, at + 4); b.writeUInt32BE(slice.offset, at + 8); b.writeUInt32BE(slice.data.length, at + 12); b.writeUInt32BE(slice.align, at + 16); slice.data.copy(b, slice.offset); } return b; }
 function pe(machine = 0x8664) { const b = Buffer.alloc(0x400); const offset = 0x80; const optional = offset + 24; const section = optional + 112; b.write('MZ'); b.writeUInt32LE(offset, 0x3c); b.write('PE\0\0', offset); b.writeUInt16LE(machine, offset + 4); b.writeUInt16LE(1, offset + 6); b.writeUInt16LE(112, offset + 20); b.writeUInt16LE(0x0002, offset + 22); b.writeUInt16LE(0x20b, optional); b.writeUInt32LE(0x1000, optional + 16); b.writeUInt32LE(0x2000, optional + 56); b.writeUInt32LE(0x200, optional + 60); b.writeUInt32LE(0x200, section + 16); b.writeUInt32LE(0x200, section + 20); return b; }
 function binary(temp, name, contents) { const file = path.join(temp, name); writeFileSync(file, contents); return file; }
+function command(command, args, options = {}) {
+  const result = spawnSync(command, args, { encoding: 'utf8', ...options });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
 
 test('maps every supported OS, CPU, and libc combination', () => {
   assert.equal(target('darwin', 'arm64'), 'cash-burst-darwin-arm64');
@@ -53,6 +61,38 @@ test('returns nonzero on a signal or launch error', () => {
   const resolve = () => '/tmp/platform/package.json'; const common = { platform: 'darwin', arch: 'x64', libc: 'gnu', resolve, exists: () => true, stat: () => ({ isFile: () => true }), stderr: () => {} };
   assert.equal(run([], { ...common, spawn: () => ({ signal: 'SIGTERM', status: null }) }), 1);
   assert.equal(run([], { ...common, spawn: () => ({ error: new Error('nope') }) }), 1);
+});
+
+test('detects direct and symlinked ES module entrypoints without running on import', () => {
+  const temp = mkdtempSync(path.join(tmpdir(), 'cash burst main '));
+  const module = path.join(temp, 'cash-burst.js'); const link = path.join(temp, 'cash-burst-link.js');
+  writeFileSync(module, 'export {};'); symlinkSync(module, link);
+  assert.equal(isMain(pathToFileURL(module), module), true);
+  assert.equal(isMain(pathToFileURL(module), link), true);
+  assert.equal(isMain(pathToFileURL(module), path.join(temp, 'importer.js')), false);
+});
+
+test('packed install executes direct, npm-bin, and npx launchers from paths with spaces', () => {
+  const temp = mkdtempSync(path.join(tmpdir(), 'cash burst packed '));
+  const source = path.resolve(new URL('..', import.meta.url).pathname);
+  const launcher = path.join(temp, 'launcher'); cpSync(source, launcher, { recursive: true });
+  const platform = path.join(temp, 'platform'); const bin = path.join(platform, 'bin'); mkdirSync(bin, { recursive: true });
+  writeFileSync(path.join(platform, 'package.json'), JSON.stringify({ name: `cash-burst-${process.platform}-${process.arch}${process.platform === 'linux' ? '-gnu' : process.platform === 'win32' ? '-msvc' : ''}`, version: '0.1.0', files: ['bin'] }));
+  writeFileSync(path.join(bin, binaryName()), '#!/usr/bin/env node\nconst a=process.argv.slice(2); if(a[0]==="--version"){console.log("cash-burst 0.1.0");}else if(a[0]==="exit"){process.exit(Number(a[1]));}else{console.log(JSON.stringify(a));}\n');
+  chmodSync(path.join(bin, binaryName()), 0o755);
+  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  const launcherTarball = command(npm, ['pack', '--pack-destination', temp], { cwd: launcher });
+  const platformTarball = command(npm, ['pack', '--pack-destination', temp], { cwd: platform });
+  const work = path.join(temp, 'work with spaces'); mkdirSync(work); command(npm, ['init', '--yes'], { cwd: temp });
+  command(npm, ['install', path.join(temp, launcherTarball), path.join(temp, platformTarball)], { cwd: temp });
+  const direct = path.join(temp, 'node_modules', 'cash-burst', 'bin', 'cash-burst.js');
+  const linked = path.join(temp, 'node_modules', '.bin', 'cash-burst');
+  assert.equal(command(process.execPath, [direct, '--version'], { cwd: work }), 'cash-burst 0.1.0');
+  assert.equal(command(process.execPath, [linked, '--version'], { cwd: work }), 'cash-burst 0.1.0');
+  assert.equal(command(npx, ['--no-install', 'cash-burst', 'doctor', '--json'], { cwd: work }), '["doctor","--json"]');
+  const failed = spawnSync(process.execPath, [linked, 'exit', '17'], { cwd: work, encoding: 'utf8' });
+  assert.equal(failed.status, 17);
 });
 
 test('package metadata, plugin, and skill have the public contract', () => {

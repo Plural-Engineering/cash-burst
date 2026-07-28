@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /** Zero-install launcher for the prebuilt Cash Burst binary. */
 import { createRequire } from 'node:module';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const require = createRequire(import.meta.url);
@@ -72,6 +73,12 @@ export function run(argv = process.argv.slice(2), options = {}) {
   return Number.isInteger(result.status) ? result.status : 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+export function isMain(moduleUrl = import.meta.url, entry = process.argv[1], realpath = realpathSync) {
+  if (!entry) return false;
+  try { return realpath(fileURLToPath(moduleUrl)) === realpath(path.resolve(entry)); }
+  catch { return false; }
+}
+
+if (isMain()) {
   process.exitCode = run();
 }
