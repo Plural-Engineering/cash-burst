@@ -33,7 +33,7 @@ impl SessionRegistry {
         facts: RequestFacts,
         headers: HeaderMap,
         recovered: Option<ActiveCheckpoint>,
-    ) -> GenerationGuard {
+    ) -> Result<GenerationGuard, String> {
         let cell = {
             let mut sessions = self
                 .0
@@ -45,19 +45,34 @@ impl SessionRegistry {
                 .clone()
         };
         let mut guard = cell.lock_owned().await;
-        guard.generation = guard.generation.saturating_add(1);
+        if guard.checkpoint.is_none() {
+            if let Some(recovered) = recovered {
+                guard.generation = recovered
+                    .generation
+                    .checked_add(1)
+                    .ok_or("recovered checkpoint generation exhausted")?;
+                guard.checkpoint = Some(recovered);
+            } else {
+                guard.generation = guard
+                    .generation
+                    .checked_add(1)
+                    .ok_or("session generation exhausted")?;
+            }
+        } else {
+            guard.generation = guard
+                .generation
+                .checked_add(1)
+                .ok_or("session generation exhausted")?;
+        }
         guard.active = true;
         guard.facts = Some(facts);
         guard.headers = headers;
-        if guard.checkpoint.is_none() {
-            guard.checkpoint = recovered;
-        }
         let generation = guard.generation;
-        GenerationGuard {
+        Ok(GenerationGuard {
             id,
             generation,
             guard,
-        }
+        })
     }
 
     pub async fn current(&self, id: &str) -> Option<u64> {

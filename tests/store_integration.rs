@@ -1,10 +1,12 @@
 use cash_burst::{
-    model::Checkpoint,
+    model::{Checkpoint, ModelProfile, ProviderKind, RequestFacts},
+    sessions::SessionRegistry,
     store::{
-        CheckpointActivation, Store, StoreOptions,
+        CheckpointActivation, CheckpointRecoveryRequest, Store, StoreOptions,
         metrics::{MetricEvent, StatsFilter},
     },
 };
+use http::HeaderMap;
 use rusqlite::Connection;
 use std::{sync::Arc, thread, time::Duration};
 
@@ -30,6 +32,45 @@ fn checkpoint() -> Checkpoint {
         open_tasks: vec![],
         artifacts: vec![],
         recent_context: "recent".into(),
+    }
+}
+
+fn recover(
+    store: &Store,
+    session_id: &str,
+    provider: &str,
+    model: &str,
+    now: i64,
+) -> Option<cash_burst::store::RecoveredCheckpoint> {
+    store
+        .recover_checkpoint(CheckpointRecoveryRequest {
+            session_id: session_id.into(),
+            provider: provider.into(),
+            model: model.into(),
+            now,
+        })
+        .unwrap()
+}
+
+fn facts(session_id: &str) -> RequestFacts {
+    RequestFacts {
+        provider: ProviderKind::OpenAiChat,
+        model: "gpt-test".into(),
+        session_id: session_id.into(),
+        stream: false,
+        ttl_secs: 60,
+        cacheable_prefix_tokens: 0,
+        profile: ModelProfile {
+            name: "openai",
+            ttl_secs: 60,
+            minimum_cacheable_tokens: 0,
+            input_micro_usd_per_token: 0,
+            output_micro_usd_per_token: 0,
+            cache_read_micro_usd_per_token: 0,
+            cache_write_micro_usd_per_token: 0,
+        },
+        canonical: serde_json::json!({}),
+        recent_turns: 0,
     }
 }
 
@@ -169,19 +210,13 @@ fn activation_is_atomic_and_survives_restart() {
     drop(store);
     let reopened = Store::open_with_key(&path, key).unwrap();
     assert_eq!(
-        reopened
-            .checkpoint_for_session("restartable", 99)
+        recover(&reopened, "restartable", "openai", "gpt-test", 99)
             .unwrap()
-            .unwrap()
+            .checkpoint
             .generation,
         8
     );
-    assert!(
-        reopened
-            .checkpoint_for_session("restartable", 1001)
-            .unwrap()
-            .is_none()
-    );
+    assert!(recover(&reopened, "restartable", "openai", "gpt-test", 1001).is_none());
 }
 
 #[test]
@@ -212,10 +247,9 @@ fn checkpoint_generation_is_compare_and_set_and_equal_retries_are_idempotent() {
         "stale checkpoint activation"
     );
     assert_eq!(
-        store
-            .checkpoint_for_session("ordered", 2)
+        recover(&store, "ordered", "openai", "gpt-test", 2)
             .unwrap()
-            .unwrap()
+            .checkpoint
             .generation,
         2
     );
@@ -250,10 +284,9 @@ fn checkpoint_generations_use_unsigned_lexicographic_blobs() {
         .activate_checkpoint(activation(u64::MAX, "last"), event("u64", 2))
         .unwrap();
     assert_eq!(
-        store
-            .checkpoint_for_session("u64", 2)
+        recover(&store, "u64", "openai", "gpt-test", 2)
             .unwrap()
-            .unwrap()
+            .checkpoint
             .generation,
         u64::MAX
     );
@@ -282,9 +315,244 @@ fn corrupted_checkpoint_fails_closed() {
         .execute("UPDATE checkpoints SET checkpoint_json=x'00'", [])
         .unwrap();
     assert_eq!(
-        store.checkpoint_for_session("corrupt", 2).unwrap_err(),
+        store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "corrupt".into(),
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                now: 2
+            })
+            .unwrap_err(),
         "stored checkpoint corrupted"
     );
+}
+
+#[test]
+fn recovery_requires_exact_provider_and_model_and_returns_provenance() {
+    let store = Store::memory_with_key([19; 32]);
+    store
+        .activate_checkpoint(
+            CheckpointActivation {
+                session_id: "shared".into(),
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                generation: 4,
+                created_at: 1,
+                expires_at: 10,
+                checkpoint: checkpoint(),
+                provenance: "provider-structured-json".into(),
+            },
+            event("shared", 1),
+        )
+        .unwrap();
+    let recovered = recover(&store, "shared", "openai", "gpt-test", 2).unwrap();
+    assert_eq!(recovered.provenance, "provider-structured-json");
+    assert_eq!(recovered.checkpoint.generation, 4);
+    store
+        .activate_checkpoint(
+            CheckpointActivation {
+                session_id: "anthropic-session".into(),
+                provider: "anthropic".into(),
+                model: "claude-test".into(),
+                generation: 1,
+                created_at: 1,
+                expires_at: 10,
+                checkpoint: checkpoint(),
+                provenance: "provider-structured-json".into(),
+            },
+            event("anthropic-session", 1),
+        )
+        .unwrap();
+    assert!(recover(&store, "anthropic-session", "anthropic", "claude-test", 2).is_some());
+    for (provider, model) in [("anthropic", "gpt-test"), ("openai", "other-model")] {
+        assert_eq!(
+            store
+                .recover_checkpoint(CheckpointRecoveryRequest {
+                    session_id: "shared".into(),
+                    provider: provider.into(),
+                    model: model.into(),
+                    now: 2
+                })
+                .unwrap_err(),
+            "stored checkpoint provider/model mismatch"
+        );
+    }
+}
+
+#[test]
+fn recovery_rejects_tampered_hash_and_secret_bearing_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let store = Store::open_with_key(&path, [20; 32]).unwrap();
+    let activation = CheckpointActivation {
+        session_id: "tampered".into(),
+        provider: "openai".into(),
+        model: "gpt-test".into(),
+        generation: 1,
+        created_at: 1,
+        expires_at: 10,
+        checkpoint: checkpoint(),
+        provenance: "p".into(),
+    };
+    store
+        .activate_checkpoint(activation, event("tampered", 1))
+        .unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("UPDATE checkpoints SET checkpoint_hash=zeroblob(32)", [])
+        .unwrap();
+    assert_eq!(
+        store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "tampered".into(),
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                now: 2
+            })
+            .unwrap_err(),
+        "stored checkpoint integrity invalid"
+    );
+    let secret = serde_json::to_vec(&Checkpoint {
+        recent_context: "Bearer recovered-secret".into(),
+        ..checkpoint()
+    })
+    .unwrap();
+    conn.execute(
+        "UPDATE checkpoints SET checkpoint_json=?1, checkpoint_hash=?2",
+        rusqlite::params![&secret, blake3::hash(&secret).as_bytes()],
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "tampered".into(),
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                now: 2
+            })
+            .unwrap_err(),
+        "stored checkpoint corrupted"
+    );
+}
+
+#[tokio::test]
+async fn recovery_seeds_next_generation_after_restart_and_rejects_u64_max() {
+    let store = Store::memory_with_key([21; 32]);
+    store
+        .activate_checkpoint(
+            CheckpointActivation {
+                session_id: "restart".into(),
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                generation: 8,
+                created_at: 1,
+                expires_at: 10,
+                checkpoint: checkpoint(),
+                provenance: "p".into(),
+            },
+            event("restart", 1),
+        )
+        .unwrap();
+    let registry = SessionRegistry::default();
+    let recovered = recover(&store, "restart", "openai", "gpt-test", 2)
+        .unwrap()
+        .checkpoint;
+    let guard = registry
+        .begin(
+            "restart".into(),
+            facts("restart"),
+            HeaderMap::new(),
+            Some(recovered),
+        )
+        .await
+        .unwrap();
+    assert_eq!(guard.generation(), 9);
+    guard.complete();
+    assert_eq!(
+        registry
+            .begin("restart".into(), facts("restart"), HeaderMap::new(), None)
+            .await
+            .unwrap()
+            .generation(),
+        10
+    );
+
+    store
+        .activate_checkpoint(
+            CheckpointActivation {
+                session_id: "max".into(),
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                generation: u64::MAX,
+                created_at: 1,
+                expires_at: 10,
+                checkpoint: checkpoint(),
+                provenance: "p".into(),
+            },
+            event("max", 1),
+        )
+        .unwrap();
+    let recovered = recover(&store, "max", "openai", "gpt-test", 2)
+        .unwrap()
+        .checkpoint;
+    let result = SessionRegistry::default()
+        .begin(
+            "max".into(),
+            facts("max"),
+            HeaderMap::new(),
+            Some(recovered),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ref error) if error == "recovered checkpoint generation exhausted")
+    );
+}
+
+#[tokio::test]
+async fn concurrent_first_recoveries_serialize_generation_assignment() {
+    let registry = SessionRegistry::default();
+    let recovered = cash_burst::model::ActiveCheckpoint {
+        generation: 8,
+        value: checkpoint(),
+    };
+    let one = {
+        let registry = registry.clone();
+        let recovered = recovered.clone();
+        tokio::spawn(async move {
+            let guard = registry
+                .begin(
+                    "concurrent".into(),
+                    facts("concurrent"),
+                    HeaderMap::new(),
+                    Some(recovered),
+                )
+                .await
+                .unwrap();
+            let generation = guard.generation();
+            guard.complete();
+            generation
+        })
+    };
+    let two = {
+        let registry = registry.clone();
+        let recovered = recovered.clone();
+        tokio::spawn(async move {
+            let guard = registry
+                .begin(
+                    "concurrent".into(),
+                    facts("concurrent"),
+                    HeaderMap::new(),
+                    Some(recovered),
+                )
+                .await
+                .unwrap();
+            let generation = guard.generation();
+            guard.complete();
+            generation
+        })
+    };
+    let mut generations = [one.await.unwrap(), two.await.unwrap()];
+    generations.sort_unstable();
+    assert_eq!(generations, [9, 10]);
 }
 
 #[test]
@@ -432,7 +700,7 @@ fn invalid_activation_rolls_back_without_event_or_checkpoint() {
             .is_err()
     );
     assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 0);
-    assert!(store.checkpoint_for_session("bad", 1).unwrap().is_none());
+    assert!(recover(&store, "bad", "openai", "gpt-test", 1).is_none());
 }
 
 #[test]

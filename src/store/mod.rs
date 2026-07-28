@@ -58,6 +58,24 @@ pub struct CheckpointActivation {
     pub provenance: String,
 }
 
+/// The immutable identity of the request that is allowed to recover a checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointRecoveryRequest {
+    pub session_id: String,
+    pub provider: String,
+    pub model: String,
+    pub now: i64,
+}
+
+/// A checkpoint returned only after its durable bytes and request provenance match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredCheckpoint {
+    pub checkpoint: ActiveCheckpoint,
+    pub provider: String,
+    pub model: String,
+    pub provenance: String,
+}
+
 enum Command {
     Record(Box<MetricEvent>, mpsc::Sender<Result<(), String>>),
     Activate(Box<ActivationCommand>),
@@ -160,6 +178,7 @@ impl Store {
         if activation.session_id.is_empty()
             || activation.provider.is_empty()
             || activation.model.is_empty()
+            || activation.provenance.is_empty()
             || activation.expires_at < activation.created_at
         {
             return Err("invalid checkpoint activation metadata".into());
@@ -192,26 +211,61 @@ impl Store {
             .map_err(|_| "persistence writer closed")?
     }
 
+    pub fn recover_checkpoint(
+        &self,
+        request: CheckpointRecoveryRequest,
+    ) -> Result<Option<RecoveredCheckpoint>, String> {
+        if request.session_id.is_empty() || request.provider.is_empty() || request.model.is_empty()
+        {
+            return Err("invalid checkpoint recovery request".into());
+        }
+        let hash = self.hash(&request.session_id);
+        let conn = self.read_connection()?;
+        let row: Option<(String, String, Vec<u8>, Vec<u8>, Vec<u8>, String)> = conn
+            .query_row(
+                "SELECT provider,model,generation,checkpoint_json,checkpoint_hash,provenance FROM checkpoints WHERE session_hash=?1 AND expires_at>=?2",
+                params![hash.as_bytes(), request.now],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )
+            .optional()
+            .map_err(|_| "persistence read failed")?;
+        row.map(
+            |(provider, model, generation, bytes, stored_hash, provenance)| {
+                if provider != request.provider || model != request.model {
+                    return Err("stored checkpoint provider/model mismatch".into());
+                }
+                if provenance.is_empty()
+                    || stored_hash.len() != blake3::OUT_LEN
+                    || stored_hash.as_slice() != blake3::hash(&bytes).as_bytes()
+                {
+                    return Err("stored checkpoint integrity invalid".into());
+                }
+                let generation: [u8; 8] = generation
+                    .try_into()
+                    .map_err(|_| "stored checkpoint corrupted")?;
+                checkpoint::validate(&bytes, 256 * 1024, 16 * 1024)
+                    .map_err(|_| "stored checkpoint corrupted".to_owned())
+                    .map(|value| RecoveredCheckpoint {
+                        checkpoint: ActiveCheckpoint {
+                            generation: u64::from_be_bytes(generation),
+                            value,
+                        },
+                        provider,
+                        model,
+                        provenance,
+                    })
+            },
+        )
+        .transpose()
+    }
+
+    /// Kept only to fail closed for callers that have not supplied request identity.
     pub fn checkpoint_for_session(
         &self,
-        session_id: &str,
-        now: i64,
+        _session_id: &str,
+        _now: i64,
     ) -> Result<Option<ActiveCheckpoint>, String> {
-        let hash = self.hash(session_id);
-        let conn = self.read_connection()?;
-        let row: Option<(Vec<u8>, Vec<u8>)> = conn.query_row("SELECT generation,checkpoint_json FROM checkpoints WHERE session_hash=?1 AND expires_at>=?2", params![hash.as_bytes(), now], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(|_| "persistence read failed")?;
-        row.map(|(generation, bytes)| {
-            let generation: [u8; 8] = generation
-                .try_into()
-                .map_err(|_| "stored checkpoint corrupted")?;
-            serde_json::from_slice::<Checkpoint>(&bytes)
-                .map(|value| ActiveCheckpoint {
-                    generation: u64::from_be_bytes(generation),
-                    value,
-                })
-                .map_err(|_| "stored checkpoint corrupted".into())
-        })
-        .transpose()
+        Err("request-scoped checkpoint recovery required".into())
     }
 
     pub fn prune_events(&self, now: i64) -> Result<usize, String> {
