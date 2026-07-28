@@ -107,7 +107,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     // Inspect explicit private identity before removing it from the upstream
     // copy.  The private header must never leave the loopback proxy.
     let request_headers = request.headers().clone();
-    let headers = forward_headers(&request_headers);
+    let mut headers = forward_headers(&request_headers);
     let body = match to_bytes(request.into_body(), state.config.request_limit).await {
         Ok(v) => v,
         Err(_) => {
@@ -203,7 +203,8 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     };
     // Parsing is only for inspection.  An unrewritten client request must
     // retain its exact bytes (whitespace, key ordering, and numeric spelling).
-    let upstream_body = if guard.active_checkpoint().is_none() {
+    let rewritten = guard.active_checkpoint().is_some();
+    let upstream_body = if !rewritten {
         body
     } else {
         match serde_json::to_vec(&upstream_json) {
@@ -213,6 +214,11 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
             }
         }
     };
+    // Rewriting changes the byte length; reqwest must generate a fresh
+    // Content-Length rather than forwarding the client's original value.
+    if rewritten {
+        headers.remove(http::header::CONTENT_LENGTH);
+    }
     let base = if matches!(kind, crate::model::ProviderKind::AnthropicMessages) {
         &state.config.anthropic_url
     } else {

@@ -75,6 +75,21 @@ async fn serve(app: Router) -> String {
     format!("http://{address}")
 }
 
+async fn serve_until_cancelled(
+    app: Router,
+    shutdown: CancellationToken,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { shutdown.cancelled().await })
+            .await
+            .unwrap();
+    });
+    (format!("http://{address}"), task)
+}
+
 async fn pipeline(fixtures: Vec<Fixture>) -> (String, Upstream, Store) {
     let upstream = Upstream {
         fixtures: Arc::new(Mutex::new(fixtures.into())),
@@ -133,6 +148,67 @@ async fn pipeline_with(
     };
     let sessions = state.sessions.clone();
     (serve(router(state)).await, upstream, sessions)
+}
+
+struct RestartablePipeline {
+    proxy: String,
+    upstream: Upstream,
+    sessions: SessionRegistry,
+    scheduler: Scheduler,
+    shutdown: CancellationToken,
+    persistence_healthy: Arc<std::sync::atomic::AtomicBool>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl RestartablePipeline {
+    async fn close(self, store: &Store) {
+        self.shutdown.cancel();
+        self.scheduler.cancel_all().await;
+        self.server.await.unwrap();
+        store.close_writer().unwrap();
+    }
+}
+
+async fn restartable_pipeline(
+    mut config: Config,
+    store: Store,
+    fixtures: Vec<Fixture>,
+) -> RestartablePipeline {
+    let upstream = Upstream {
+        fixtures: Arc::new(Mutex::new(fixtures.into())),
+        ..Default::default()
+    };
+    let upstream_url = serve(
+        Router::new()
+            .fallback(any(upstream_handler))
+            .with_state(upstream.clone()),
+    )
+    .await;
+    config.openai_url = upstream_url.clone();
+    config.anthropic_url = upstream_url;
+    let scheduler = Scheduler::default();
+    let shutdown = CancellationToken::new();
+    let persistence_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let state = ProxyState {
+        config: Arc::new(config),
+        client: reqwest::Client::new(),
+        sessions: SessionRegistry::default(),
+        scheduler: scheduler.clone(),
+        store,
+        shutdown: shutdown.clone(),
+        codex_identity: false,
+        persistence_healthy: persistence_healthy.clone(),
+    };
+    let (proxy, server) = serve_until_cancelled(router(state.clone()), shutdown.clone()).await;
+    RestartablePipeline {
+        proxy,
+        upstream,
+        sessions: state.sessions,
+        scheduler,
+        shutdown,
+        persistence_healthy,
+        server,
+    }
 }
 
 fn short_ttl_config() -> Config {
@@ -574,6 +650,379 @@ async fn request_at_checkpoint_deadline_cancels_stale_activation() {
             .len(),
         0
     );
+}
+
+#[tokio::test]
+async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
+    use cash_burst::store::CheckpointRecoveryRequest;
+
+    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"durable"}"#;
+    let state = tempfile::tempdir().unwrap();
+    let database = state.path().join("cash-burst.sqlite3");
+    let key = [93; 32];
+    let first_store = Store::open_with_key(&database, key).unwrap();
+    let first = restartable_pipeline(
+        short_ttl_config(),
+        first_store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    format!(
+                        r#"{{"output_text":{}}}"#,
+                        serde_json::to_string(checkpoint).unwrap()
+                    )
+                    .into_bytes(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    assert_eq!(
+        post(
+            &first.proxy,
+            "/v1/responses",
+            "restart",
+            long_responses_request()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&first.upstream, 2).await;
+    eventually_events(&first_store, 2).await;
+    assert_eq!(
+        first
+            .sessions
+            .checkpoint("restart")
+            .await
+            .unwrap()
+            .generation,
+        1
+    );
+    assert_eq!(
+        first_store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .checkpoint_outcomes[0]
+            .event_count,
+        1
+    );
+    first.close(&first_store).await;
+
+    let resumed_store = Store::open_with_key(&database, key).unwrap();
+    assert!(
+        resumed_store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "restart".into(),
+                provider: "OpenAiResponses".into(),
+                model: "gpt-5.6-terra".into(),
+                now: 0
+            })
+            .unwrap()
+            .is_some()
+    );
+    let resumed = restartable_pipeline(
+        short_ttl_config(),
+        resumed_store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![br#"{"output":[],"usage":{"input_tokens":3,"output_tokens":1}}"#.to_vec()],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    assert_eq!(
+        post(
+            &resumed.proxy,
+            "/v1/responses",
+            "restart",
+            long_responses_request()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&resumed.upstream, 1).await;
+    let rewritten = resumed.upstream.seen.lock().await[0].clone();
+    assert!(
+        String::from_utf8(rewritten)
+            .unwrap()
+            .contains("Cash Burst validated checkpoint")
+    );
+    assert_eq!(resumed.sessions.current("restart").await, Some(2));
+    assert_eq!(
+        resumed_store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .event_count,
+        3
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert_eq!(
+        resumed_store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "restart".into(),
+                provider: "OpenAiResponses".into(),
+                model: "other".into(),
+                now
+            })
+            .unwrap_err(),
+        "stored checkpoint provider/model mismatch"
+    );
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    conn.execute("UPDATE checkpoints SET checkpoint_hash=zeroblob(32)", [])
+        .unwrap();
+    assert_eq!(
+        resumed_store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "restart".into(),
+                provider: "OpenAiResponses".into(),
+                model: "gpt-5.6-terra".into(),
+                now
+            })
+            .unwrap_err(),
+        "stored checkpoint integrity invalid"
+    );
+    resumed.close(&resumed_store).await;
+
+    let race_store = Store::open_with_key(&database, key).unwrap();
+    let race = restartable_pipeline(
+        short_ttl_config(),
+        race_store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    format!(
+                        r#"{{"output_text":{}}}"#,
+                        serde_json::to_string(checkpoint).unwrap()
+                    )
+                    .into_bytes(),
+                ],
+                delay: Duration::from_millis(500),
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    let body = long_responses_request();
+    assert_eq!(
+        post(&race.proxy, "/v1/responses", "restart-race", body.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&race.upstream, 2).await;
+    assert_eq!(
+        post(&race.proxy, "/v1/responses", "restart-race", body)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        race_store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "restart-race".into(),
+                provider: "OpenAiResponses".into(),
+                model: "gpt-5.6-terra".into(),
+                now: 0
+            })
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(race.sessions.current("restart-race").await, Some(2));
+    assert_eq!(
+        race_store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .checkpoint_outcomes
+            .len(),
+        1
+    );
+    race.close(&race_store).await;
+    let reopened = Store::open_with_key(&database, key).unwrap();
+    let after_race = restartable_pipeline(
+        short_ttl_config(),
+        reopened.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![br#"{"output":[],"usage":{"input_tokens":2,"output_tokens":1}}"#.to_vec()],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    assert_eq!(
+        post(
+            &after_race.proxy,
+            "/v1/responses",
+            "restart-race",
+            long_responses_request()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&after_race.upstream, 1).await;
+    assert!(
+        !String::from_utf8(after_race.upstream.seen.lock().await[0].clone())
+            .unwrap()
+            .contains("Cash Burst validated checkpoint")
+    );
+    after_race.close(&reopened).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "test-hooks")]
+async fn writer_failure_requires_a_writer_probe_before_a_later_checkpoint_can_activate() {
+    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"recovered"}"#;
+    let store = Store::memory_with_key([94; 32]);
+    let pipeline = restartable_pipeline(
+        short_ttl_config(),
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    format!(
+                        r#"{{"output_text":{}}}"#,
+                        serde_json::to_string(checkpoint).unwrap()
+                    )
+                    .into_bytes(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    format!(
+                        r#"{{"output_text":{}}}"#,
+                        serde_json::to_string(checkpoint).unwrap()
+                    )
+                    .into_bytes(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    assert_eq!(
+        post(
+            &pipeline.proxy,
+            "/v1/responses",
+            "writer",
+            long_responses_request()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_events(&store, 1).await;
+    store.fail_next_writer_commands_for_test(2);
+    eventually_seen(&pipeline.upstream, 2).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !pipeline
+            .persistence_healthy
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(pipeline.sessions.checkpoint("writer").await.is_none());
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 1);
+    assert_eq!(
+        post(
+            &pipeline.proxy,
+            "/v1/responses",
+            "writer",
+            long_responses_request()
+        )
+        .await
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(pipeline.upstream.seen.lock().await.len(), 2);
+    assert!(
+        !pipeline
+            .persistence_healthy
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    store.fail_next_writer_commands_for_test(0);
+    assert!(store.writer_probe().is_ok());
+    assert_eq!(
+        post(
+            &pipeline.proxy,
+            "/v1/responses",
+            "writer",
+            long_responses_request()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&pipeline.upstream, 4).await;
+    eventually_events(&store, 3).await;
+    assert!(pipeline.sessions.checkpoint("writer").await.is_some());
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.event_count, 3);
+    assert_eq!(report.checkpoint_outcomes.len(), 1);
+    assert_eq!(
+        (
+            report.checkpoint_outcomes[0].outcome.as_str(),
+            report.checkpoint_outcomes[0].event_count
+        ),
+        ("success", 1)
+    );
+    assert!(!format!("{report:?}").contains("private"));
+    pipeline.close(&store).await;
 }
 
 #[test]
