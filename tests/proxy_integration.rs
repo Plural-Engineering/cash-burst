@@ -4,6 +4,7 @@ use cash_burst::{
     proxy::forward_headers,
 };
 use http::{HeaderMap, HeaderValue};
+use proptest::prelude::*;
 use serde_json::json;
 #[test]
 fn identities_and_headers_are_safe() {
@@ -36,4 +37,12 @@ fn all_provider_usage_is_normalized() {
         .cache_read_tokens,
         1
     );
+}
+
+proptest! {
+    #[test]
+    fn control_characters_never_form_valid_session_ids(prefix in ".{0,255}") {
+        let candidate = format!("{prefix}\u{0000}");
+        prop_assert!(validate_session_id(&candidate).is_err());
+    }
 }

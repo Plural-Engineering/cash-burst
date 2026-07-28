@@ -19,6 +19,18 @@ pub fn validate(bytes: &[u8], max_bytes: usize, max_item: usize) -> Result<Check
             return Err("checkpoint field exceeds size limit".into());
         }
     }
+    for artifact in &c.artifacts {
+        if [
+            artifact.name.as_str(),
+            artifact.reference.as_str(),
+            artifact.state.as_str(),
+        ]
+        .iter()
+        .any(|field| field.len() > max_item)
+        {
+            return Err("checkpoint artifact field exceeds size limit".into());
+        }
+    }
     if !secret_free(&c) {
         return Err("checkpoint contains sensitive value".into());
     }

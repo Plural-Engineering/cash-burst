@@ -24,6 +24,12 @@ pub struct RequestFacts {
     pub canonical: serde_json::Value,
     pub recent_turns: usize,
 }
+/// A validated checkpoint held only after a successful provider response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCheckpoint {
+    pub generation: u64,
+    pub value: Checkpoint,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Checkpoint {

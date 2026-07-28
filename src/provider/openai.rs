@@ -57,7 +57,9 @@ impl ProviderAdapter for OpenAi {
         })
     }
     fn usage_from_json(&self, body: &Value) -> Option<Usage> {
-        let u = body.get("usage")?;
+        let u = body
+            .get("usage")
+            .or_else(|| body.pointer("/response/usage"))?;
         Some(Usage {
             input_tokens: number(if self.chat {
                 u.get("prompt_tokens")
@@ -87,8 +89,18 @@ impl ProviderAdapter for OpenAi {
             .as_object_mut()
             .ok_or_else(|| "request must be object".to_string())?;
         a.insert("stream".into(), Value::Bool(false));
-        a.insert("response_format".into(), json!({"type":"json_object"}));
-        a.insert("instructions".into(),Value::String("Return only a JSON checkpoint with facts, decisions, constraints, open_tasks, artifacts, recent_context. Never include secrets or hidden reasoning.".into()));
+        let instruction = "Return only a JSON object with required fields facts, decisions, constraints, open_tasks, artifacts, recent_context. Do not include credentials, secrets, hidden reasoning, or claims unsupported by the conversation.";
+        if self.chat {
+            let messages = a
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| "unsupported conversation shape".to_string())?;
+            messages.push(json!({"role":"user","content":instruction}));
+            a.insert("response_format".into(), json!({"type":"json_object"}));
+        } else {
+            a.insert("instructions".into(), Value::String(instruction.into()));
+            a.insert("text".into(), json!({"format":{"type":"json_object"}}));
+        }
         Ok(v)
     }
     fn rewrite_request(&self, f: &RequestFacts, c: &Checkpoint) -> Result<Value, String> {
@@ -98,11 +110,17 @@ impl ProviderAdapter for OpenAi {
             .and_then(Value::as_array_mut)
             .ok_or_else(|| "unsupported conversation shape".to_string())?;
         if turns.len() <= f.recent_turns {
-            return Ok(v);
+            return Err("insufficient turns to safely rewrite".into());
         }
         let split = turns.len() - f.recent_turns;
         let tail = turns.split_off(split);
-        turns.push(json!({"role":"system","content":format!("[Cash Burst validated checkpoint] {}",serde_json::to_string(c).map_err(|_|"checkpoint serialization")?)}));
+        let checkpoint = serde_json::to_string(c).map_err(|_| "checkpoint serialization")?;
+        let item = if self.chat {
+            json!({"role":"system","content":format!("[Cash Burst validated checkpoint]\n{checkpoint}")})
+        } else {
+            json!({"role":"system","content":[{"type":"input_text","text":format!("[Cash Burst validated checkpoint]\\n{checkpoint}")} ]})
+        };
+        turns.push(item);
         turns.extend(tail);
         Ok(v)
     }

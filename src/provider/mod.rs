@@ -43,7 +43,7 @@ pub fn adapter(kind: ProviderKind, codex: bool) -> Box<dyn ProviderAdapter> {
     }
 }
 pub(crate) fn number(v: Option<&Value>) -> Option<i64> {
-    v?.as_i64().filter(|n| *n >= 0)
+    v?.as_u64().and_then(|n| i64::try_from(n).ok())
 }
 pub(crate) fn explicit_header(h: &HeaderMap) -> Result<Option<String>, String> {
     let v = h
