@@ -130,8 +130,26 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| "persistence busy")?;
-        tx.execute("INSERT INTO checkpoints(session_hash,provider,model,generation,created_at,expires_at,checkpoint_json,checkpoint_hash,provenance) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(session_hash) DO UPDATE SET provider=excluded.provider,model=excluded.model,generation=excluded.generation,created_at=excluded.created_at,expires_at=excluded.expires_at,checkpoint_json=excluded.checkpoint_json,checkpoint_hash=excluded.checkpoint_hash,provenance=excluded.provenance",
+        let changed = tx.execute("INSERT INTO checkpoints(session_hash,provider,model,generation,created_at,expires_at,checkpoint_json,checkpoint_hash,provenance) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(session_hash) DO UPDATE SET provider=excluded.provider,model=excluded.model,generation=excluded.generation,created_at=excluded.created_at,expires_at=excluded.expires_at,checkpoint_json=excluded.checkpoint_json,checkpoint_hash=excluded.checkpoint_hash,provenance=excluded.provenance WHERE excluded.generation > checkpoints.generation",
             params![session_hash.as_bytes(), activation.provider, activation.model, activation.generation as i64, activation.created_at, activation.expires_at, checkpoint_bytes, checkpoint_hash.as_bytes(), activation.provenance]).map_err(|_| "checkpoint persistence failed")?;
+        if changed == 0 {
+            let existing: Option<(i64, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT generation,checkpoint_hash FROM checkpoints WHERE session_hash=?1",
+                    params![session_hash.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| "checkpoint persistence failed")?;
+            if matches!(existing, Some((generation, hash)) if generation == activation.generation as i64 && hash == checkpoint_hash.as_bytes())
+            {
+                return Ok(ActiveCheckpoint {
+                    generation: activation.generation,
+                    value: activation.checkpoint,
+                });
+            }
+            return Err("stale checkpoint activation".into());
+        }
         insert_event_and_rollups(&tx, &self.hash_for_event(&event), &event)?;
         tx.commit().map_err(|_| "checkpoint activation failed")?;
         Ok(ActiveCheckpoint {
@@ -171,7 +189,37 @@ impl Store {
     pub fn stats(&self, filter: StatsFilter) -> Result<StatsReport, String> {
         let session_hash = filter.session.as_deref().map(|id| self.hash(id));
         let conn = self.conn.lock().map_err(|_| "persistence unavailable")?;
-        conn.query_row("SELECT count(*),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_write_tokens),0),coalesce(sum(avoided_tokens),0),coalesce(sum(checkpoint_cost),0),coalesce(sum(gross_savings),0),coalesce(sum(net_savings),0) FROM metric_events WHERE (?1 IS NULL OR timestamp >= ?1) AND (?2 IS NULL OR provider = ?2) AND (?3 IS NULL OR model = ?3) AND (?4 IS NULL OR session_hash = ?4)", params![filter.since(), filter.provider, filter.model, session_hash.as_ref().map(Hash::as_bytes)], |r| Ok(StatsReport { schema_version: 1, event_count: r.get::<_, i64>(0)? as usize, provider_reported_input_tokens: r.get(1)?, provider_reported_output_tokens: r.get(2)?, provider_reported_cache_read_tokens: r.get(3)?, provider_reported_cache_write_tokens: r.get(4)?, estimated_avoided_tokens: r.get(5)?, estimated_checkpoint_cost_micro_usd: r.get(6)?, estimated_gross_savings_micro_usd: r.get(7)?, estimated_net_savings_micro_usd: r.get(8)? })).map_err(|_| "persistence read failed".into())
+        let mut report = conn.query_row("SELECT count(*),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_write_tokens),0),coalesce(sum(avoided_tokens),0),coalesce(sum(checkpoint_cost),0),coalesce(sum(gross_savings),0),coalesce(sum(net_savings),0) FROM metric_events WHERE (?1 IS NULL OR timestamp >= ?1) AND (?2 IS NULL OR provider = ?2) AND (?3 IS NULL OR model = ?3) AND (?4 IS NULL OR session_hash = ?4)", params![filter.since(), filter.provider, filter.model, session_hash.as_ref().map(Hash::as_bytes)], |r| Ok(StatsReport { schema_version: 1, event_count: r.get::<_, i64>(0)? as usize, provider_reported_input_tokens: r.get(1)?, provider_reported_output_tokens: r.get(2)?, provider_reported_cache_read_tokens: r.get(3)?, provider_reported_cache_write_tokens: r.get(4)?, estimated_avoided_tokens: r.get(5)?, estimated_checkpoint_cost_micro_usd: r.get(6)?, estimated_gross_savings_micro_usd: r.get(7)?, estimated_net_savings_micro_usd: r.get(8)?, ..StatsReport::default() })).map_err(|_| "persistence read failed")?;
+        let denominator = report.provider_reported_cache_read_tokens
+            + report.provider_reported_cache_write_tokens;
+        report.provider_reported_cache_hit_ratio = (denominator > 0)
+            .then(|| report.provider_reported_cache_read_tokens as f64 / denominator as f64);
+        let mut statement = conn.prepare("SELECT provider,model,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(net_savings) FROM metric_events WHERE (?1 IS NULL OR timestamp >= ?1) AND (?2 IS NULL OR provider = ?2) AND (?3 IS NULL OR model = ?3) AND (?4 IS NULL OR session_hash = ?4) GROUP BY provider,model ORDER BY provider,model").map_err(|_| "persistence read failed")?;
+        report.provider_model = statement
+            .query_map(
+                params![
+                    filter.since(),
+                    filter.provider,
+                    filter.model,
+                    session_hash.as_ref().map(Hash::as_bytes)
+                ],
+                |r| {
+                    Ok(crate::store::metrics::ProviderModelStats {
+                        provider: r.get(0)?,
+                        model: r.get(1)?,
+                        event_count: r.get::<_, i64>(2)? as usize,
+                        provider_reported_input_tokens: r.get(3)?,
+                        provider_reported_output_tokens: r.get(4)?,
+                        provider_reported_cache_read_tokens: r.get(5)?,
+                        provider_reported_cache_write_tokens: r.get(6)?,
+                        estimated_net_savings_micro_usd: r.get(7)?,
+                    })
+                },
+            )
+            .map_err(|_| "persistence read failed")?
+            .collect::<Result<_, _>>()
+            .map_err(|_| "persistence read failed")?;
+        Ok(report)
     }
 
     fn write_event(&self, event: MetricEvent) -> Result<(), String> {
@@ -212,24 +260,36 @@ fn migrate(conn: &Connection) -> Result<(), String> {
     if version == 0 {
         let legacy_ledger = table_has_column(conn, "metric_events", "id")
             && !table_has_column(conn, "metric_events", "session_hash");
+        // Everything, including copying and retiring the old ledger, is one
+        // transaction. A crash therefore retries the migration safely.
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|_| "persistence migration failed")?;
         if legacy_ledger {
             conn.execute_batch("ALTER TABLE metric_events RENAME TO metric_events_v0;")
-                .map_err(|_| "persistence migration failed")?;
+                .map_err(|_| migration_rollback(conn))?;
         }
-        conn.execute_batch("BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS checkpoints(session_hash BLOB PRIMARY KEY NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, generation INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, checkpoint_json BLOB NOT NULL, checkpoint_hash BLOB NOT NULL, provenance TEXT NOT NULL);
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS checkpoints(session_hash BLOB PRIMARY KEY NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, generation INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, checkpoint_json BLOB NOT NULL, checkpoint_hash BLOB NOT NULL, provenance TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS metric_events(id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, session_hash BLOB NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, uncompacted_tokens INTEGER NOT NULL, forwarded_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, counting_method TEXT NOT NULL, pricing_profile TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS session_rollups(session_hash BLOB PRIMARY KEY NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS daily_rollups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, PRIMARY KEY(day,provider,model));
 CREATE INDEX IF NOT EXISTS metric_events_time_idx ON metric_events(timestamp);
 CREATE INDEX IF NOT EXISTS metric_events_session_idx ON metric_events(session_hash);
 CREATE INDEX IF NOT EXISTS metric_events_provider_model_idx ON metric_events(provider,model);
-PRAGMA user_version=1; COMMIT;").map_err(|_| "persistence migration failed")?;
+ ").map_err(|_| migration_rollback(conn))?;
         if legacy_ledger {
-            conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO metric_events(timestamp,session_hash,provider,model,event_kind,outcome,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,uncompacted_tokens,forwarded_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings,counting_method,pricing_profile) SELECT timestamp,zeroblob(32),provider,model,'legacy','success',input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,0,0,avoided,checkpoint_cost,net+checkpoint_cost,net,'legacy','legacy' FROM metric_events_v0; DROP TABLE metric_events_v0; COMMIT;").map_err(|_| "persistence migration failed")?;
+            conn.execute_batch("INSERT INTO metric_events(timestamp,session_hash,provider,model,event_kind,outcome,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,uncompacted_tokens,forwarded_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings,counting_method,pricing_profile) SELECT timestamp,zeroblob(32),provider,model,'legacy','success',input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,0,0,avoided,checkpoint_cost,net+checkpoint_cost,net,'legacy','legacy' FROM metric_events_v0;
+INSERT INTO session_rollups SELECT session_hash,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY session_hash;
+INSERT INTO daily_rollups SELECT timestamp / 86400,provider,model,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY timestamp / 86400,provider,model;
+DROP TABLE metric_events_v0;").map_err(|_| migration_rollback(conn))?;
         }
+        conn.execute_batch("PRAGMA user_version=1; COMMIT;")
+            .map_err(|_| migration_rollback(conn))?;
     }
     Ok(())
+}
+fn migration_rollback(conn: &Connection) -> String {
+    let _ = conn.execute_batch("ROLLBACK;");
+    "persistence migration failed".into()
 }
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
     let query = format!("PRAGMA table_info({table})");

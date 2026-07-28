@@ -118,4 +118,34 @@ pub struct StatsReport {
     pub estimated_checkpoint_cost_micro_usd: i64,
     pub estimated_gross_savings_micro_usd: i64,
     pub estimated_net_savings_micro_usd: i64,
+    /// `Some(read / (read + write))` when cache activity was reported.
+    pub provider_reported_cache_hit_ratio: Option<f64>,
+    pub provider_model: Vec<ProviderModelStats>,
+    pub checkpoint_outcomes: Vec<CheckpointOutcome>,
+    /// Opaque keyed hashes only; plaintext session ids are never returned.
+    pub sessions: Vec<SessionStats>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderModelStats {
+    pub provider: String,
+    pub model: String,
+    pub event_count: usize,
+    pub provider_reported_input_tokens: i64,
+    pub provider_reported_output_tokens: i64,
+    pub provider_reported_cache_read_tokens: i64,
+    pub provider_reported_cache_write_tokens: i64,
+    pub estimated_net_savings_micro_usd: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CheckpointOutcome {
+    pub outcome: String,
+    pub event_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionStats {
+    pub session_hash: String,
+    pub event_count: usize,
 }

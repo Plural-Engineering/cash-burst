@@ -182,6 +182,59 @@ fn activation_is_atomic_and_survives_restart() {
 }
 
 #[test]
+fn checkpoint_generation_is_compare_and_set_and_equal_retries_are_idempotent() {
+    let store = Store::memory_with_key([12; 32]);
+    let activation = |generation| CheckpointActivation {
+        session_id: "ordered".into(),
+        provider: "openai".into(),
+        model: "gpt-test".into(),
+        generation,
+        created_at: 1,
+        expires_at: 10,
+        checkpoint: checkpoint(),
+        provenance: "p".into(),
+    };
+    store
+        .activate_checkpoint(activation(2), event("ordered", 1))
+        .unwrap();
+    // Replaying the same completed write neither regresses state nor double-counts it.
+    store
+        .activate_checkpoint(activation(2), event("ordered", 1))
+        .unwrap();
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 1);
+    assert_eq!(
+        store
+            .activate_checkpoint(activation(1), event("ordered", 1))
+            .unwrap_err(),
+        "stale checkpoint activation"
+    );
+    assert_eq!(
+        store
+            .checkpoint_for_session("ordered", 2)
+            .unwrap()
+            .unwrap()
+            .generation,
+        2
+    );
+}
+
+#[test]
+fn stats_break_down_provider_model_and_keep_session_opaque() {
+    let store = Store::memory_with_key([13; 32]);
+    let mut first = event("secret-session", 10);
+    first.cache_read_tokens = 3;
+    first.cache_write_tokens = 1;
+    store.record_usage(first).unwrap();
+    let mut second = event("other", 11);
+    second.model = "gpt-other".into();
+    store.record_usage(second).unwrap();
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.provider_model.len(), 2);
+    assert_eq!(report.provider_reported_cache_hit_ratio, Some(0.75));
+    assert!(report.sessions.is_empty());
+}
+
+#[test]
 fn invalid_activation_rolls_back_without_event_or_checkpoint() {
     let store = Store::memory();
     let mut bad = checkpoint();
