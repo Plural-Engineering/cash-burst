@@ -71,15 +71,14 @@ fn every_platform_plan_escapes_hostile_path() {
     assert!(
         Windows::plan_install("C:\\a&b")
             .unwrap()
-            .commands
-            .join(" ")
-            .contains("C:\\a&b")
+            .contents
+            .contains("C:\\a&amp;b")
     );
 }
 #[test]
 fn install_upgrade_and_uninstall_are_planned_through_executor() {
     let fake = Fake::default();
-    let root = PathBuf::from("/tmp/cash burst test");
+    let root = cash_burst::config::Config::default().state_dir;
     let source = PathBuf::from("/bin/sh");
     let receipt = install(
         &InstallContext {
@@ -128,4 +127,26 @@ fn codex_restores_only_owned_fields_without_touching_comments() {
     assert!(restored.contains("# keep"));
     assert!(restored.contains("model_provider = \"openai\""));
     assert!(restored.contains("other = 7"));
+}
+
+#[test]
+fn codex_tolerates_unrelated_edits_but_refuses_owned_value_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model_provider = \"openai\"\n").unwrap();
+    let receipt = codex::apply(&path, "http://127.0.0.1:8787").unwrap();
+    let current = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("unrelated = true\n{current}")).unwrap();
+    codex::restore(&receipt).unwrap();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("unrelated = true")
+    );
+    let receipt = codex::apply(&path, "http://127.0.0.1:8787").unwrap();
+    let changed = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("http://127.0.0.1:8787", "http://127.0.0.1:9999");
+    std::fs::write(&path, changed).unwrap();
+    assert!(codex::restore(&receipt).is_err());
 }

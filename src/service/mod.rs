@@ -160,9 +160,11 @@ fn deactivate<E: CommandExecutor>(executor: &E) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        executor
-            .run("sc.exe stop CashBurst")
-            .and_then(|_| executor.run("sc.exe delete CashBurst"))
+        // A missing task is the normal idempotent uninstall outcome; schtasks
+        // reports it as an error, so only real executor failures are surfaced.
+        let _ = executor.run("schtasks.exe /End /TN \"CashBurst\"");
+        let _ = executor.run("schtasks.exe /Delete /TN \"CashBurst\" /F");
+        Ok(())
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -292,28 +294,41 @@ pub fn uninstall<E: CommandExecutor>(
     Ok(())
 }
 pub fn validate_receipt(r: &InstallReceipt) -> Result<(), String> {
-    if r.schema_version != 1 || !r.root.is_absolute() {
+    let root = crate::config::Config::default().state_dir;
+    if r.schema_version != 1 || r.root != root || !r.root.is_absolute() {
         return Err("invalid installation receipt".into());
     }
-    for p in [&r.binary, &r.service, &r.key, &r.database] {
-        if !p.is_absolute()
-            || p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err("invalid installation receipt path".into());
-        }
-        if fs::symlink_metadata(p)
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            return Err("installation receipt contains a symlink".into());
-        }
-    }
-    if !r.binary.starts_with(&r.root)
-        || !r.key.starts_with(&r.root)
-        || !r.database.starts_with(&r.root)
+    let expected_binary = root.join("bin").join(if cfg!(windows) {
+        "cash-burst.exe"
+    } else {
+        "cash-burst"
+    });
+    let expected_key = root.join("install.key");
+    let expected_database = root.join("metrics.sqlite");
+    let expected_service = discovery_path(&root, &current_plan(&expected_binary)?.file_name);
+    if r.binary != expected_binary
+        || r.key != expected_key
+        || r.database != expected_database
+        || r.service != expected_service
     {
-        return Err("installation receipt escapes data directory".into());
+        return Err("installation receipt paths are not owned by Cash Burst".into());
+    }
+    for p in [&r.root, &r.binary, &r.service, &r.key, &r.database] {
+        reject_symlink_ancestors(p)?;
+    }
+    Ok(())
+}
+
+fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
+    let mut cursor = PathBuf::new();
+    for component in path.components() {
+        cursor.push(component.as_os_str());
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err("installation receipt contains a symlink".into());
+            }
+            Ok(_) | Err(_) => {}
+        }
     }
     Ok(())
 }

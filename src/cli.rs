@@ -2,14 +2,19 @@ use crate::{
     config::Config,
     error::ExitCode,
     integrations::codex,
+    proxy::{self, ProxyState},
+    scheduler::Scheduler,
     service::{self, RealExecutor},
+    sessions::SessionRegistry,
     store::{Store, metrics::StatsFilter},
 };
 use clap::{Parser, Subcommand};
 use std::{
     fs,
+    io::{Read, Write},
     net::TcpStream,
     path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -237,36 +242,103 @@ fn uninstall(json: bool, purge: bool) -> i32 {
     )
 }
 fn daemon(json: bool) -> i32 {
-    match Config::load(None) {
-        Ok(c) => match Store::open(&c.state_dir.join("metrics.sqlite")) {
-            Ok(_) => output(
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(v) => v,
+        Err(_) => {
+            return output(
                 json,
-                "Daemon configuration is valid.",
-                serde_json::json!({"schema_version":1,"healthy":true}),
-                0,
-            ),
-            Err(e) => output(
+                "daemon runtime unavailable",
+                serde_json::json!({"schema_version":1,"healthy":false,"error":"runtime"}),
+                ExitCode::DaemonUnavailable.code(),
+            );
+        }
+    };
+    runtime.block_on(serve_daemon(json))
+}
+
+async fn serve_daemon(json: bool) -> i32 {
+    let config = match Config::load(None) {
+        Ok(v) => Arc::new(v),
+        Err(e) => {
+            return output(
+                json,
+                &e,
+                serde_json::json!({"schema_version":1,"healthy":false,"error":"configuration"}),
+                ExitCode::Config.code(),
+            );
+        }
+    };
+    let store = match Store::open(&config.state_dir.join("metrics.sqlite")) {
+        Ok(v) => v,
+        Err(e) => {
+            return output(
                 json,
                 &e,
                 serde_json::json!({"schema_version":1,"healthy":false,"error":"persistence"}),
                 ExitCode::Persistence.code(),
-            ),
-        },
-        Err(e) => output(
-            json,
-            &e,
-            serde_json::json!({"schema_version":1,"healthy":false,"error":"configuration"}),
-            ExitCode::Config.code(),
-        ),
+            );
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(&config.listen).await {
+        Ok(v) => v,
+        Err(_) => {
+            return output(
+                json,
+                "loopback listener unavailable",
+                serde_json::json!({"schema_version":1,"healthy":false,"error":"listener"}),
+                ExitCode::DaemonUnavailable.code(),
+            );
+        }
+    };
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let state = ProxyState {
+        config,
+        client: reqwest::Client::new(),
+        sessions: SessionRegistry::default(),
+        scheduler: Scheduler::default(),
+        store,
+        shutdown: shutdown.clone(),
+        codex_identity: true,
+        persistence_healthy: Arc::new(AtomicBool::new(true)),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"schema_version":1,"healthy":true,"listening":true})
+        );
+    }
+    let server = axum::serve(listener, proxy::router(state));
+    tokio::select! {
+        result = server => {
+            if result.is_err() { return ExitCode::DaemonUnavailable.code(); }
+        }
+        _ = shutdown_signal() => { shutdown.cancel(); }
+    }
+    0
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 fn status(json: bool) -> i32 {
-    let installed = receipt_path().exists();
-    let loopback = TcpStream::connect_timeout(
-        &"127.0.0.1:8787".parse().unwrap(),
-        std::time::Duration::from_millis(100),
-    )
-    .is_ok();
+    let receipt = fs::read(receipt_path())
+        .ok()
+        .and_then(|x| serde_json::from_slice::<Receipt>(&x).ok());
+    let installed = receipt.as_ref().is_some_and(|r| {
+        r.schema_version == 1
+            && service::validate_receipt(&r.service).is_ok()
+            && codex::validate_receipt(&r.codex).is_ok()
+    });
+    let loopback = Config::load(None)
+        .ok()
+        .is_some_and(|c| loopback_health(&c.listen));
     output(
         json,
         if installed {
@@ -350,15 +422,20 @@ fn stats(
     0
 }
 fn doctor(json: bool) -> i32 {
-    let installed = receipt_path().exists();
+    let receipt = fs::read(receipt_path())
+        .ok()
+        .and_then(|x| serde_json::from_slice::<Receipt>(&x).ok());
+    let installed = receipt.as_ref().is_some_and(|r| {
+        r.schema_version == 1
+            && service::validate_receipt(&r.service).is_ok()
+            && codex::validate_receipt(&r.codex).is_ok()
+    });
     let key = root().join("install.key");
     let db = root().join("metrics.sqlite");
     let config = codex::config_path(None);
-    let loopback = TcpStream::connect_timeout(
-        &"127.0.0.1:8787".parse().unwrap(),
-        std::time::Duration::from_millis(100),
-    )
-    .is_ok();
+    let loopback = Config::load(None)
+        .ok()
+        .is_some_and(|c| loopback_health(&c.listen));
     let migrations = Store::open(&db).is_ok();
     let healthy = installed && key.exists() && migrations && config.exists() && loopback;
     output(
@@ -375,6 +452,29 @@ fn doctor(json: bool) -> i32 {
             ExitCode::DaemonUnavailable.code()
         },
     )
+}
+
+fn loopback_health(listen: &str) -> bool {
+    let Ok(address) = listen.parse() else {
+        return false;
+    };
+    let Ok(mut stream) =
+        TcpStream::connect_timeout(&address, std::time::Duration::from_millis(250))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+    if stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut response = String::new();
+    stream.read_to_string(&mut response).is_ok()
+        && response.starts_with("HTTP/1.1 200")
+        && response.contains("\"persistence\":true")
+        && response.contains("\"profile_ready\":true")
 }
 fn parse_since(input: &str) -> Result<i64, String> {
     let now = SystemTime::now()

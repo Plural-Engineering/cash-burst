@@ -485,8 +485,12 @@ fn write_activation(
     })
 }
 
-fn key_path(db: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.key", db.display()))
+/// The installation key is state-directory scoped, not database-name scoped.
+/// Keeping this public lets installation and diagnostics use the same invariant.
+pub fn key_path(db: &Path) -> PathBuf {
+    db.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("install.key")
 }
 fn open_writer(database: &str, uri: bool) -> Result<Connection, String> {
     Connection::open_with_flags(

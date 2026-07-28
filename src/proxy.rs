@@ -14,7 +14,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, Method, Request, Response, StatusCode},
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
 };
 use bytes::Bytes;
 use futures_util::Stream;
@@ -43,10 +43,29 @@ pub struct ProxyState {
 }
 pub fn router(state: ProxyState) -> Router {
     Router::new()
+        .route("/health", get(health))
         .route("/v1/responses", post(handle))
         .route("/v1/chat/completions", post(handle))
         .route("/v1/messages", post(handle))
         .with_state(state)
+}
+
+async fn health(State(state): State<ProxyState>) -> impl IntoResponse {
+    let persistence = state.persistence_healthy.load(Ordering::Acquire)
+        && state.store.writer_probe_async().await.is_ok();
+    (
+        if persistence {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        axum::Json(serde_json::json!({
+            "schema_version": 1,
+            "ready": persistence,
+            "persistence": persistence,
+            "profile_ready": true
+        })),
+    )
 }
 
 pub fn forward_headers(headers: &HeaderMap) -> HeaderMap {

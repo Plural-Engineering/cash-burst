@@ -12,18 +12,21 @@ impl ServiceManager for Windows {
         // SCM is the discovery mechanism on Windows; there is deliberately no
         // relative Task Scheduler XML artifact to go stale.
         Ok(ServicePlan {
-            file_name: "cash-burst.scm".into(),
-            contents: String::new(),
+            file_name: "cash-burst-task.xml".into(),
+            contents: format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><StartWhenAvailable>true</StartWhenAvailable></Settings><Actions Context=\"Author\"><Exec><Command>{}</Command><Arguments>daemon</Arguments></Exec></Actions></Task>",
+                xml(binary)
+            ),
             commands: vec![
-                format!(
-                    "sc.exe create CashBurst binPath= \\\"{} daemon\\\" start= auto",
-                    cmd(binary)
-                ),
-                "sc.exe start CashBurst".into(),
+                "schtasks.exe /Create /TN \"CashBurst\" /XML \"__SERVICE_PATH__\" /F".into(),
+                "schtasks.exe /Run /TN \"CashBurst\"".into(),
             ],
         })
     }
 }
-fn cmd(s: &str) -> String {
-    s.replace('"', "\\\"")
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }

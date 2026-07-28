@@ -13,7 +13,8 @@ pub struct Receipt {
     pub backup: PathBuf,
     pub prior_model_provider: Option<String>,
     pub owned_model_provider: String,
-    pub provider_existed: bool,
+    pub owned_provider: String,
+    pub owned_base_url: String,
 }
 pub fn plan(base_url: &str) -> Result<IntegrationPlan, String> {
     loopback(base_url)?;
@@ -39,7 +40,7 @@ pub fn render_existing(existing: &str, base_url: &str) -> Result<String, String>
     edit(&mut doc, base_url)?;
     Ok(doc.to_string())
 }
-fn edit(doc: &mut DocumentMut, base_url: &str) -> Result<(Option<String>, bool), String> {
+fn edit(doc: &mut DocumentMut, base_url: &str) -> Result<(Option<String>, String), String> {
     loopback(base_url)?;
     let prior = doc
         .get("model_provider")
@@ -64,7 +65,8 @@ fn edit(doc: &mut DocumentMut, base_url: &str) -> Result<(Option<String>, bool),
     provider["wire_api"] = value("responses");
     provider["prompt_cache_key_identity"] = value(true);
     doc["model_providers"]["cash_burst"] = Item::Table(provider);
-    Ok((prior, existed))
+    let owned = doc["model_providers"]["cash_burst"].to_string();
+    Ok((prior, owned))
 }
 pub fn apply(path: &Path, base_url: &str) -> Result<Receipt, String> {
     let old = if path.exists() {
@@ -73,7 +75,7 @@ pub fn apply(path: &Path, base_url: &str) -> Result<Receipt, String> {
         String::new()
     };
     let mut doc = parse(&old)?;
-    let (prior, existed) = edit(&mut doc, base_url)?;
+    let (prior, owned_provider) = edit(&mut doc, base_url)?;
     let parent = path.parent().ok_or("Codex config has no parent")?;
     fs::create_dir_all(parent).map_err(|_| "unable to create Codex config directory")?;
     let backup = path.with_extension("cash-burst.backup");
@@ -86,7 +88,8 @@ pub fn apply(path: &Path, base_url: &str) -> Result<Receipt, String> {
         backup,
         prior_model_provider: prior,
         owned_model_provider: "cash_burst".into(),
-        provider_existed: existed,
+        owned_provider,
+        owned_base_url: base_url.into(),
     })
 }
 pub fn restore(receipt: &Receipt) -> Result<(), String> {
@@ -99,11 +102,11 @@ pub fn restore(receipt: &Receipt) -> Result<(), String> {
             "Codex model_provider changed after install; refusing to overwrite user edits".into(),
         );
     }
-    if doc
+    let provider = doc
         .get("model_providers")
         .and_then(Item::as_table)
-        .is_none_or(|t| !t.contains_key("cash_burst"))
-    {
+        .and_then(|t| t.get("cash_burst"));
+    if provider.is_none_or(|p| !owned_provider_matches(p, receipt)) {
         return Err(
             "Cash Burst provider changed after install; refusing to overwrite user edits".into(),
         );
@@ -119,6 +122,39 @@ pub fn restore(receipt: &Receipt) -> Result<(), String> {
         }
     }
     atomic_write(&receipt.config, doc.to_string().as_bytes())
+}
+
+pub fn validate_receipt(receipt: &Receipt) -> Result<(), String> {
+    if receipt.config != config_path(None) || receipt.owned_model_provider != "cash_burst" {
+        return Err("invalid Codex integration receipt".into());
+    }
+    let current = fs::read_to_string(&receipt.config).map_err(|_| "unable to read Codex config")?;
+    let doc = parse(&current)?;
+    if doc.get("model_provider").and_then(Item::as_str) != Some("cash_burst") {
+        return Err("Codex model_provider changed after install".into());
+    }
+    let provider = doc
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .and_then(|t| t.get("cash_burst"));
+    if provider.is_none_or(|p| !owned_provider_matches(p, receipt)) {
+        return Err("Cash Burst provider changed after install".into());
+    }
+    Ok(())
+}
+
+fn owned_provider_matches(provider: &Item, receipt: &Receipt) -> bool {
+    let Some(table) = provider.as_table_like() else {
+        return false;
+    };
+    table.get("name").and_then(Item::as_str) == Some("Cash Burst")
+        && table.get("base_url").and_then(Item::as_str) == Some(receipt.owned_base_url.as_str())
+        && table.get("wire_api").and_then(Item::as_str) == Some("responses")
+        && table
+            .get("prompt_cache_key_identity")
+            .and_then(Item::as_bool)
+            == Some(true)
+        && table.len() == 4
 }
 fn loopback(url: &str) -> Result<(), String> {
     if url.starts_with("http://127.") || url.starts_with("http://[::1]") {
