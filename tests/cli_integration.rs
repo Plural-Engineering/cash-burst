@@ -33,50 +33,58 @@ fn invalid_stats_filter_is_a_usage_error() {
 fn daemon_serves_loopback_health_until_stopped() {
     let state = tempfile::tempdir().unwrap();
     std::fs::write(state.path().join("install.key"), [9u8; 32]).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cash-burst"))
-        .arg("daemon")
-        .env("CASH_BURST_STATE_DIR", state.path())
-        .env("CASH_BURST_LISTEN", format!("127.0.0.1:{port}"))
-        .spawn()
-        .unwrap();
-    let mut response = String::new();
-    for _ in 0..100 {
-        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            stream
-                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            let mut candidate = String::new();
-            let _ = stream.read_to_string(&mut candidate);
-            if candidate.starts_with("HTTP/") {
-                response = candidate;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
     #[cfg(unix)]
-    {
-        assert!(
-            Command::new("kill")
-                .args(["-INT", &child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(child.wait().unwrap().success());
-    }
+    let signals = ["-INT", "-TERM"];
     #[cfg(not(unix))]
-    {
-        child.kill().unwrap();
-        let _ = child.wait();
+    let signals = [""];
+    for signal in signals {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cash-burst"))
+            .arg("daemon")
+            .env("CASH_BURST_STATE_DIR", state.path())
+            .env("CASH_BURST_LISTEN", format!("127.0.0.1:{port}"))
+            .spawn()
+            .unwrap();
+        let mut response = String::new();
+        for _ in 0..100 {
+            if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                stream
+                    .write_all(
+                        b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                let mut candidate = String::new();
+                let _ = stream.read_to_string(&mut candidate);
+                if candidate.starts_with("HTTP/") {
+                    response = candidate;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        #[cfg(unix)]
+        {
+            assert!(
+                Command::new("kill")
+                    .args([signal, &child.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(child.wait().unwrap().success());
+        }
+        #[cfg(not(unix))]
+        {
+            child.kill().unwrap();
+            let _ = child.wait();
+        }
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.contains("\"persistence\":true"));
     }
-    assert!(response.starts_with("HTTP/1.1 200"));
-    assert!(response.contains("\"persistence\":true"));
 }
 
 #[cfg(unix)]
@@ -207,21 +215,19 @@ fn isolated_cli_lifecycle_owns_and_restores_codex_config() {
     assert!(fixture.state.join("install.key").is_file());
     assert!(fixture.service().is_file());
 
-    // Simulate the pre-upgrade Codex configuration after a package update;
-    // the second install exercises replacement of the existing service files.
-    std::fs::write(fixture.config(), original).unwrap();
-    for backup in std::fs::read_dir(&fixture.codex).unwrap() {
-        let backup = backup.unwrap().path();
-        if backup
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().contains(".cash-burst."))
-        {
-            std::fs::remove_file(backup).unwrap();
-        }
-    }
+    let backup = std::fs::read_dir(&fixture.codex)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(".cash-burst."))
+        })
+        .expect("first install must retain the original configuration backup");
     let upgraded = fixture.output(&["--json", "install", "--client", "codex"]);
     assert!(upgraded.status.success());
     assert_eq!(json(&upgraded)["installed"], true);
+    assert_eq!(std::fs::read_to_string(fixture.config()).unwrap(), owned);
+    assert!(backup.exists());
 
     let stats = fixture.output(&["--json", "stats"]);
     assert!(stats.status.success());
@@ -237,15 +243,57 @@ fn isolated_cli_lifecycle_owns_and_restores_codex_config() {
     assert_eq!(doctor.status.code(), Some(4));
     assert_eq!(json(&doctor)["healthy"], false);
 
-    let uninstalled = fixture.output(&["--json", "uninstall"]);
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::write(
+            fixture.state.join(format!("metrics.sqlite{suffix}")),
+            b"test data",
+        )
+        .unwrap();
+    }
+    let uninstalled = fixture.output(&["--json", "uninstall", "--purge-data"]);
     assert!(uninstalled.status.success());
     assert_eq!(json(&uninstalled)["installed"], false);
+    assert_eq!(json(&uninstalled)["data_purged"], true);
     assert_eq!(std::fs::read_to_string(fixture.config()).unwrap(), original);
     assert!(!fixture.state.join("bin/cash-burst").exists());
     assert!(!fixture.state.join("install.key").exists());
     assert!(!fixture.service().exists());
+    for suffix in ["", "-wal", "-shm"] {
+        assert!(
+            !fixture
+                .state
+                .join(format!("metrics.sqlite{suffix}"))
+                .exists()
+        );
+    }
 
     let repeated = fixture.output(&["--json", "uninstall"]);
     assert_eq!(repeated.status.code(), Some(3));
     assert_eq!(json(&repeated)["installed"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_repeat_install_does_not_destroy_a_valid_service() {
+    let fixture = IsolatedCli::new();
+    std::fs::create_dir_all(&fixture.codex).unwrap();
+    std::fs::write(fixture.config(), "model_provider = \"openai\"\n").unwrap();
+    assert!(
+        fixture
+            .output(&["install", "--client", "codex"])
+            .status
+            .success()
+    );
+    let service = std::fs::read(fixture.service()).unwrap();
+    let binary = std::fs::read(fixture.state.join("bin/cash-burst")).unwrap();
+
+    std::fs::write(fixture.config(), "model_provider = \"other\"\n").unwrap();
+    let failed = fixture.output(&["--json", "install", "--client", "codex"]);
+    assert_eq!(failed.status.code(), Some(3));
+    assert_eq!(json(&failed)["error"], "receipt_invalid");
+    assert_eq!(std::fs::read(fixture.service()).unwrap(), service);
+    assert_eq!(
+        std::fs::read(fixture.state.join("bin/cash-burst")).unwrap(),
+        binary
+    );
 }

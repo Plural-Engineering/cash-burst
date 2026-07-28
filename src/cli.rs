@@ -253,6 +253,34 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
             ExitCode::Config.code(),
         );
     }
+    // `install` is deliberately idempotent.  In particular, do not create a
+    // second Codex backup: the first receipt is the only record of the
+    // pre-Cash-Burst configuration and is needed for a faithful uninstall.
+    // Refuse a damaged receipt instead of attempting an in-place "upgrade";
+    // that keeps a previously valid installation from being torn down if a
+    // later install cannot complete.
+    if let Some(existing) = fs::read(receipt_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Receipt>(&bytes).ok())
+    {
+        if existing.schema_version != 1
+            || service::validate_receipt(&existing.service).is_err()
+            || codex::validate_receipt(&existing.codex).is_err()
+        {
+            return output(
+                json,
+                "invalid installation receipt",
+                serde_json::json!({"schema_version":1,"error":"receipt_invalid"}),
+                ExitCode::Config.code(),
+            );
+        }
+        return output(
+            json,
+            "Cash Burst is already installed for Codex.",
+            serde_json::json!({"schema_version":1,"installed":true}),
+            0,
+        );
+    }
     let source = match std::env::current_exe() {
         Ok(x) => x,
         Err(_) => {
@@ -578,7 +606,14 @@ async fn serve_daemon(json: bool) -> i32 {
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut interrupt = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+        let mut terminate = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
     }
     #[cfg(not(unix))]
     {

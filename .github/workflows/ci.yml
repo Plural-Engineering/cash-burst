@@ -105,10 +105,10 @@ jobs:
           test -s "$XDG_STATE_HOME/cash-burst/install-receipt.json"
           for _ in $(seq 1 100); do
             status="$(npx --no-install cash-burst status --json 2>/dev/null || true)"
-            if node -e 'const x=JSON.parse(process.argv[1]); process.exit(x.healthy ? 0 : 1)' "$status" 2>/dev/null; then break; fi
+            if node -e 'const x=JSON.parse(process.argv[1]); process.exit(x.installed === true && x.loopback_healthy === true ? 0 : 1)' "$status" 2>/dev/null; then break; fi
             sleep 0.05
           done
-          node -e 'const x=JSON.parse(process.argv[1]); if (!x.healthy || x.schema_version !== 1) process.exit(1)' "$status"
+          node -e 'const x=JSON.parse(process.argv[1]); if (x.installed !== true || x.loopback_healthy !== true || x.schema_version !== 1) process.exit(1)' "$status"
           doctor="$(npx --no-install cash-burst doctor --json)"
           node -e 'const x=JSON.parse(process.argv[1]); if (!x.healthy || x.schema_version !== 1) process.exit(1)' "$doctor"
           stats="$(npx --no-install cash-burst stats --json)"

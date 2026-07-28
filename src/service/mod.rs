@@ -745,10 +745,24 @@ fn complete_uninstall<E: CommandExecutor>(journal: &Journal, executor: &E) -> Re
     }
     if journal.purge_data {
         executor.boundary("uninstall.remove-database")?;
-        // database is deliberately encoded in old_binary for the uninstall-only journal.
-        executor.remove_file(&journal.old_binary)?;
+        // The database path is deliberately encoded in old_binary for the
+        // uninstall-only journal.  SQLite's WAL sidecars are part of the same
+        // owned data set; the durable journal lets recovery resume this exact
+        // idempotent removal after a crash.
+        for artifact in database_artifacts(&journal.old_binary) {
+            executor.remove_file(&artifact)?;
+        }
     }
     Ok(())
+}
+
+fn database_artifacts(database: &Path) -> [PathBuf; 3] {
+    let sidecar = |suffix: &str| {
+        let mut path = database.as_os_str().to_os_string();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    [database.into(), sidecar("-wal"), sidecar("-shm")]
 }
 
 pub fn current_plan(binary: &Path) -> Result<ServicePlan, String> {
