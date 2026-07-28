@@ -172,7 +172,7 @@ fn recover_workflow() -> Result<(), String> {
         // the requested removal; restore refuses changed Cash Burst-owned
         // fields, so a real conflict remains fail-closed.
         codex::restore(&codex)?;
-        service::uninstall(&receipt, journal.purge_data, &RealExecutor)?;
+        service::uninstall_locked(&receipt, journal.purge_data, &RealExecutor)?;
         if receipt_path().exists() {
             fs::remove_file(receipt_path()).map_err(|_| "unable to clear installation receipt")?;
         }
@@ -188,7 +188,7 @@ fn recover_workflow() -> Result<(), String> {
         codex::restore(codex)?;
     }
     if let Some(service) = &journal.service {
-        service::uninstall(service, false, &RealExecutor)?;
+        service::uninstall_locked(service, false, &RealExecutor)?;
     }
     clear_workflow()
 }
@@ -207,6 +207,13 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
             ExitCode::Integration.code(),
         );
     }
+    // This lock intentionally starts before workflow recovery and remains
+    // held through service, Codex, receipt and rollback work.  Service's
+    // locked variants avoid taking the same advisory lock a second time.
+    let _lifecycle_lock = match service::acquire_lifecycle_lock(&root()) {
+        Ok(lock) => lock,
+        Err(e) => return output(json, &e, serde_json::json!({"schema_version":1,"error":"lock_failed"}), ExitCode::Config.code()),
+    };
     if let Err(e) = recover_workflow() {
         return output(
             json,
@@ -247,7 +254,7 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
             ExitCode::Config.code(),
         );
     }
-    let receipt = match service::install(&ctx, &executor) {
+    let receipt = match service::install_locked(&ctx, &executor) {
         Ok(x) => x,
         Err(e) => {
             let _ = clear_workflow();
@@ -350,6 +357,10 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
     )
 }
 fn uninstall(json: bool, purge: bool) -> i32 {
+    let _lifecycle_lock = match service::acquire_lifecycle_lock(&root()) {
+        Ok(lock) => lock,
+        Err(e) => return output(json, &e, serde_json::json!({"schema_version":1,"error":"lock_failed"}), ExitCode::Config.code()),
+    };
     if let Err(e) = recover_workflow() {
         return output(
             json,

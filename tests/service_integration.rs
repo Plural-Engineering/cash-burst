@@ -2,8 +2,9 @@ use cash_burst::{
     integrations::codex,
     service::{
         CommandExecutor, Inspection, InstallContext, InstallReceipt, RealExecutor, ServiceManager,
-        acquire_lifecycle_lock, inspect_launchctl_print, inspect_systemd_show, inspect_task_xml,
-        install, linux::Linux, macos::Macos, uninstall, validate_receipt,
+        acquire_lifecycle_lock, inspect_launchctl_print, inspect_schtasks_query,
+        inspect_systemd_show, inspect_task_xml, install, linux::Linux, macos::Macos, uninstall,
+        validate_receipt,
         verify_windows_acl_output, windows::Windows, windows_acl_plan,
     },
 };
@@ -58,6 +59,7 @@ struct FsExecutor {
     log: Arc<Mutex<Vec<String>>>,
     entered: Option<mpsc::Sender<()>>,
     release: Option<Arc<Barrier>>,
+    crash_at: Option<usize>,
 }
 impl FsExecutor {
     fn map(&self, path: &Path) -> PathBuf {
@@ -74,7 +76,18 @@ impl FsExecutor {
 }
 impl CommandExecutor for FsExecutor {
     fn boundary(&self, name: &'static str) -> Result<(), String> {
-        self.log.lock().unwrap().push(name.into());
+        let index = {
+            let mut log = self.log.lock().unwrap();
+            let index = log
+                .iter()
+                .filter(|entry| entry.starts_with("install.") || entry.starts_with("uninstall."))
+                .count();
+            log.push(name.into());
+            index
+        };
+        if self.crash_at == Some(index) {
+            panic!("simulated process crash at {name}");
+        }
         if name == "install.write-journal" {
             if let Some(tx) = &self.entered {
                 tx.send(()).unwrap();
@@ -125,6 +138,24 @@ impl CommandExecutor for FsExecutor {
     fn restrict_to_user(&self, _: &Path) -> Result<(), String> {
         Ok(())
     }
+    fn restrict_directory(&self, path: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(self.map(path), std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    fn secure_executable(&self, path: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(self.map(path), std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
     fn exists(&self, path: &Path) -> bool {
         self.map(path).exists()
     }
@@ -141,6 +172,7 @@ fn concurrent_install_and_install_vs_uninstall_serialize_on_os_lock() {
             log: log.clone(),
             entered: None,
             release: None,
+            crash_at: None,
         };
         let receipt = install(
             &InstallContext {
@@ -157,12 +189,14 @@ fn concurrent_install_and_install_vs_uninstall_serialize_on_os_lock() {
             log: log.clone(),
             entered: Some(entered_tx),
             release: Some(release.clone()),
+            crash_at: None,
         };
         let second = FsExecutor {
             root: root.clone(),
             log: log.clone(),
             entered: None,
             release: None,
+            crash_at: None,
         };
         let root1 = root.clone();
         let one = std::thread::spawn(move || {
@@ -415,6 +449,65 @@ fn named_operation_matrix_covers_fresh_upgrade_and_both_uninstalls() {
         }
     }
 }
+
+/// Power-loss recovery is exercised against a real filesystem, not Fake's
+/// in-memory set.  Each crash uses a fresh executor after unwinding, so the
+/// recovery decision comes solely from the on-disk journal and artifacts.
+#[test]
+fn crash_matrix_reopens_real_filesystem_at_every_named_mutation() {
+    for flow in ["fresh", "upgrade", "uninstall"] {
+        let state = tempfile::tempdir().unwrap();
+        let root = state.path().to_path_buf();
+        let run = |executor: &FsExecutor, receipt: Option<&InstallReceipt>| match flow {
+            "fresh" | "upgrade" => install(
+                &InstallContext { root: root.clone(), source_binary: "/bin/sh".into() },
+                executor,
+            ).map(|_| ()),
+            "uninstall" => uninstall(receipt.unwrap(), false, executor),
+            _ => unreachable!(),
+        };
+        let setup_log = Arc::new(Mutex::new(Vec::new()));
+        let setup = FsExecutor { root: root.clone(), log: setup_log.clone(), entered: None, release: None, crash_at: None };
+        let receipt = if flow == "fresh" { None } else { Some(install(&InstallContext { root: root.clone(), source_binary: "/bin/sh".into() }, &setup).unwrap()) };
+        let baseline_log = Arc::new(Mutex::new(Vec::new()));
+        let baseline = FsExecutor { root: root.clone(), log: baseline_log.clone(), entered: None, release: None, crash_at: None };
+        run(&baseline, receipt.as_ref()).unwrap();
+        let boundaries = baseline_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.starts_with("install.") || entry.starts_with("uninstall."))
+            .count();
+        for crash_at in 0..boundaries {
+            let case = tempfile::tempdir().unwrap();
+            let case_root = case.path().to_path_buf();
+            let prep_log = Arc::new(Mutex::new(Vec::new()));
+            let prep = FsExecutor { root: case_root.clone(), log: prep_log, entered: None, release: None, crash_at: None };
+            let case_receipt = if flow == "fresh" { None } else { Some(install(&InstallContext { root: case_root.clone(), source_binary: "/bin/sh".into() }, &prep).unwrap()) };
+            let crash_log = Arc::new(Mutex::new(Vec::new()));
+            let crashing = FsExecutor { root: case_root.clone(), log: crash_log, entered: None, release: None, crash_at: Some(crash_at) };
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match flow {
+                    "fresh" | "upgrade" => install(&InstallContext { root: case_root.clone(), source_binary: "/bin/sh".into() }, &crashing).map(|_| ()),
+                    "uninstall" => uninstall(case_receipt.as_ref().unwrap(), false, &crashing),
+                    _ => unreachable!(),
+                }
+            }));
+            assert!(crashed.is_err(), "{flow} boundary {crash_at} did not crash");
+            let reopened = FsExecutor { root: case_root.clone(), log: Arc::new(Mutex::new(Vec::new())), entered: None, release: None, crash_at: None };
+            match flow {
+                "fresh" | "upgrade" => {
+                    install(&InstallContext { root: case_root.clone(), source_binary: "/bin/sh".into() }, &reopened).unwrap();
+                }
+                "uninstall" => {
+                    uninstall(case_receipt.as_ref().unwrap(), false, &reopened).unwrap();
+                }
+                _ => unreachable!(),
+            };
+            assert!(!case_root.join(".install-journal.json").exists(), "{flow} boundary {crash_at} left journal");
+        }
+    }
+}
 #[test]
 fn journal_commit_is_an_injectable_mutation_boundary() {
     let fake = Fake::default();
@@ -637,6 +730,44 @@ fn platform_inspectors_reject_foreign_registration_and_separate_absence() {
         ),
         Inspection::Invalid(_)
     ));
+}
+
+#[test]
+fn task_scheduler_inspection_requires_owned_running_task() {
+    let binary = Path::new(r"C:\Cash Burst\bin\cash-burst.exe");
+    let xml = r#"<Task><Actions><Exec><Command>cmd.exe</Command><Arguments>/d /c &quot;&quot;C:\Cash Burst\bin\cash-burst.exe&quot; daemon &gt;&gt; &quot;C:\Cash Burst\logs\daemon.log&quot; 2&gt;&amp;1&quot;</Arguments></Exec></Actions></Task>"#;
+    assert_eq!(
+        inspect_schtasks_query(xml, "Status: Running\n", binary),
+        Inspection::Valid
+    );
+    assert_eq!(
+        inspect_schtasks_query(xml, "Status: Ready\n", binary),
+        Inspection::NotRunning
+    );
+    assert!(matches!(
+        inspect_schtasks_query(
+            r"<Task><Actions><Exec><Command>cmd.exe</Command><Arguments>/d /c other daemon</Arguments></Exec></Actions></Task>",
+            "Status: Running\n",
+            binary
+        ),
+        Inspection::Invalid(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_binary_and_log_directory_are_private_and_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let executor = FsExecutor { root: state.path().into(), log, entered: None, release: None, crash_at: None };
+    let receipt = install(&InstallContext { root: state.path().into(), source_binary: "/bin/sh".into() }, &executor).unwrap();
+    assert_eq!(std::fs::metadata(&receipt.binary).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(state.path().join("logs")).unwrap().permissions().mode() & 0o077, 0);
+    let linux = Linux::plan_install(&receipt.binary.display().to_string()).unwrap();
+    assert!(linux.contents.contains("StartLimitBurst=5") && linux.contents.contains("logs/daemon.log"));
+    let windows = Windows::plan_install(r"C:\\Cash Burst\\bin\\cash-burst.exe").unwrap();
+    assert!(windows.contents.contains("RestartOnFailure") && windows.contents.contains("logs/daemon.log"));
 }
 
 #[cfg(unix)]

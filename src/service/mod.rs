@@ -88,7 +88,10 @@ pub fn inspect_task_xml(xml: &str, binary: &Path, running: bool) -> Inspection {
         .map(|(x, _)| x);
     match (command, arguments) {
         (Some(command), Some(arguments))
-            if command == binary.display().to_string() && arguments.trim() == "daemon" =>
+            if (command == binary.display().to_string() && arguments.trim() == "daemon")
+                || (command.eq_ignore_ascii_case("cmd.exe")
+                    && arguments.contains(&binary.display().to_string())
+                    && arguments.contains("daemon")) =>
         {
             if running {
                 Inspection::Valid
@@ -98,6 +101,18 @@ pub fn inspect_task_xml(xml: &str, binary: &Path, running: bool) -> Inspection {
         }
         _ => Inspection::Invalid("Task Scheduler task points at a foreign executable".into()),
     }
+}
+
+/// Combine the XML identity proof with the verbose Task Scheduler status.
+/// The status parser is deliberately narrow: an unknown/localized or missing
+/// status is stopped rather than being mistaken for a healthy daemon.
+pub fn inspect_schtasks_query(xml: &str, verbose: &str, binary: &Path) -> Inspection {
+    let running = verbose.lines().any(|line| {
+        let line = line.trim();
+        line.eq_ignore_ascii_case("Status: Running")
+            || line.eq_ignore_ascii_case("Status: Running ")
+    });
+    inspect_task_xml(xml, binary, running)
 }
 
 /// Inspect only the current host. Command failures are intentionally distinct
@@ -127,8 +142,26 @@ pub fn inspect_current(binary: &Path) -> Inspection {
             .args(["/Query", "/TN", "CashBurst", "/XML"])
             .output();
         match xml {
-            Ok(x) if !x.status.success() => Inspection::NotFound,
-            Ok(x) => inspect_task_xml(&String::from_utf8_lossy(&x.stdout), binary, false),
+            Ok(x) if !x.status.success() => {
+                let error = String::from_utf8_lossy(&x.stderr);
+                if windows_not_found(&error) { Inspection::NotFound }
+                else { Inspection::Invalid(format!("Task Scheduler inspection failed: {error}")) }
+            }
+            Ok(x) => match std::process::Command::new("schtasks.exe")
+                .args(["/Query", "/TN", "CashBurst", "/FO", "LIST", "/V"])
+                .output()
+            {
+                Ok(status) if status.status.success() => inspect_schtasks_query(
+                    &String::from_utf8_lossy(&x.stdout),
+                    &String::from_utf8_lossy(&status.stdout),
+                    binary,
+                ),
+                Ok(status) => Inspection::Invalid(format!(
+                    "Task Scheduler status inspection failed: {}",
+                    String::from_utf8_lossy(&status.stderr)
+                )),
+                Err(e) => Inspection::Invalid(format!("Task Scheduler status inspection failed: {e}")),
+            },
             Err(e) => Inspection::Invalid(format!("Task Scheduler inspection failed: {e}")),
         }
     }
@@ -186,6 +219,14 @@ pub trait CommandExecutor {
     fn write_replace(&self, path: &Path, bytes: &[u8]) -> Result<(), String>;
     fn sync_dir(&self, path: &Path) -> Result<(), String>;
     fn restrict_to_user(&self, path: &Path) -> Result<(), String>;
+    fn restrict_directory(&self, _path: &Path) -> Result<(), String> { Ok(()) }
+    /// Make a staged daemon executable without inheriting a potentially broad
+    /// mode from the package cache.  The postcondition is checked again after
+    /// activation, so a successful install never leaves a non-executable
+    /// binary behind.
+    fn secure_executable(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
     fn exists(&self, path: &Path) -> bool;
 }
 pub struct RealExecutor;
@@ -296,6 +337,48 @@ impl CommandExecutor for RealExecutor {
             self.run(&windows_acl_plan(path, "%USERNAME%"))?;
             let output = self.run_capture(&format!("icacls \"{}\"", path.display()))?;
             verify_windows_acl_output(&output, "%USERNAME%")?;
+        }
+        Ok(())
+    }
+    fn restrict_directory(&self, path: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .map_err(|_| "unable to secure service log directory")?;
+            if fs::metadata(path).map_err(|_| "unable to verify service log directory")?
+                .permissions().mode() & 0o077 != 0 {
+                return Err("service log directory permissions are not user-only".into());
+            }
+            sync_parent(path)?;
+        }
+        Ok(())
+    }
+    fn secure_executable(&self, path: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .map_err(|_| "unable to secure installed binary")?;
+            File::open(path)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| "unable to sync installed binary")?;
+            if fs::metadata(path)
+                .map_err(|_| "unable to verify installed binary")?
+                .permissions()
+                .mode()
+                & 0o111
+                == 0
+            {
+                return Err("installed binary is not executable".into());
+            }
+            sync_parent(path)?;
+        }
+        #[cfg(windows)]
+        {
+            if !path.is_file() {
+                return Err("installed binary is unavailable".into());
+            }
         }
         Ok(())
     }
@@ -489,7 +572,7 @@ fn recover<E: CommandExecutor>(root: &Path, executor: &E) -> Result<(), String> 
             Err("installation recovery is missing prior owned artifact".into())
         }
     };
-    let _ = deactivate(executor);
+    deactivate(executor)?;
     restore(&journal.old_binary, &journal.binary, journal.had_binary)?;
     restore(&journal.old_service, &journal.service, journal.had_service)?;
     if !journal.had_key {
@@ -573,10 +656,19 @@ fn deactivate<E: CommandExecutor>(executor: &E) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        // A missing task is the normal idempotent uninstall outcome; schtasks
-        // reports it as an error, so only real executor failures are surfaced.
-        let _ = executor.run("schtasks.exe /End /TN \"CashBurst\"");
-        let _ = executor.run("schtasks.exe /Delete /TN \"CashBurst\" /F");
+        // Only the two documented idempotent conditions are tolerated.  In
+        // particular, access denied and malformed task errors must leave the
+        // receipt and owned artifacts in place for a safe retry.
+        match executor.run("schtasks.exe /End /TN \"CashBurst\"") {
+            Ok(()) => {}
+            Err(e) if windows_not_running(&e) || windows_not_found(&e) => {}
+            Err(e) => return Err(format!("unable to stop Task Scheduler task: {e}")),
+        }
+        match executor.run("schtasks.exe /Delete /TN \"CashBurst\" /F") {
+            Ok(()) => {}
+            Err(e) if windows_not_found(&e) => {}
+            Err(e) => return Err(format!("unable to delete Task Scheduler task: {e}")),
+        }
         Ok(())
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -585,6 +677,16 @@ fn deactivate<E: CommandExecutor>(executor: &E) -> Result<(), String> {
             .run("systemctl --user disable --now cash-burst.service")
             .and_then(|_| executor.run("systemctl --user daemon-reload"))
     }
+}
+#[cfg(target_os = "windows")]
+fn windows_not_found(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("cannot find") || e.contains("not found") || e.contains("does not exist")
+}
+#[cfg(target_os = "windows")]
+fn windows_not_running(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("not running") || e.contains("not currently running")
 }
 fn activate<E: CommandExecutor>(
     plan: &ServicePlan,
@@ -608,8 +710,19 @@ pub fn install<E: CommandExecutor>(
         return Err("packaged binary is unavailable".into());
     }
     let _lock = acquire_lock(&ctx.root)?;
+    install_locked(ctx, executor)
+}
+/// Install while a caller holds `acquire_lifecycle_lock`.  The CLI uses this
+/// to cover its service, Codex and receipt transaction with one lock.
+pub fn install_locked<E: CommandExecutor>(ctx: &InstallContext, executor: &E) -> Result<InstallReceipt, String> {
+    if !ctx.source_binary.is_file() {
+        return Err("packaged binary is unavailable".into());
+    }
     recover(&ctx.root, executor)?;
     executor.create_dir_all(&ctx.root)?;
+    let logs = ctx.root.join("logs");
+    executor.create_dir_all(&logs)?;
+    executor.restrict_directory(&logs)?;
     let bin_dir = ctx.root.join("bin");
     executor.create_dir_all(&bin_dir)?;
     let binary = bin_dir.join(if cfg!(windows) {
@@ -667,6 +780,7 @@ pub fn install<E: CommandExecutor>(
     let staged = (|| {
         executor.boundary("install.stage-binary")?;
         executor.copy(&ctx.source_binary, &staged_binary)?;
+        executor.secure_executable(&staged_binary)?;
         if !plan.contents.is_empty() {
             executor.boundary("install.stage-service")?;
             executor.write(&staged_service, plan.contents.as_bytes())?;
@@ -717,6 +831,7 @@ pub fn install<E: CommandExecutor>(
         }
         executor.boundary("install.commit-binary")?;
         executor.rename(&staged_binary, &binary)?;
+        executor.secure_executable(&binary)?;
         if !plan.contents.is_empty() {
             journal.phase = "service".into();
             executor.boundary("install.journal-service")?;
@@ -762,8 +877,14 @@ pub fn install<E: CommandExecutor>(
             Err(r) => Err(format!("{e}; rollback failed: {r}")),
         };
     }
-    let _ = executor.remove_file(&old_binary);
-    let _ = executor.remove_file(&old_service);
+    let mut cleanup = Vec::new();
+    for artifact in [&old_binary, &old_service] {
+        if let Err(e) = executor.remove_file(artifact) { cleanup.push(e); }
+    }
+    if let Err(e) = executor.sync_dir(&ctx.root) { cleanup.push(e); }
+    if !cleanup.is_empty() {
+        return Err(format!("installation committed but cleanup failed: {}", cleanup.join("; ")));
+    }
     executor.remove_file(&journal_path)?;
     Ok(receipt)
 }
@@ -773,6 +894,13 @@ pub fn uninstall<E: CommandExecutor>(
     executor: &E,
 ) -> Result<(), String> {
     let _lock = acquire_lock(&receipt.root)?;
+    uninstall_locked(receipt, purge_data, executor)
+}
+pub fn uninstall_locked<E: CommandExecutor>(
+    receipt: &InstallReceipt,
+    purge_data: bool,
+    executor: &E,
+) -> Result<(), String> {
     recover(&receipt.root, executor)?;
     validate_receipt_at(receipt, &receipt.root)?;
     let journal_path = receipt.root.join(".install-journal.json");
