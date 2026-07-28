@@ -16,15 +16,20 @@ impl Scheduler {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let identity = self.next.fetch_add(1, Ordering::Relaxed);
-        if let Some((_, old)) = self.tasks.lock().await.remove(&key) {
+        let (start, armed) = tokio::sync::oneshot::channel();
+        let mut tasks = self.tasks.lock().await;
+        if let Some((_, old)) = tasks.remove(&key) {
             old.abort();
         }
-        let tasks = self.tasks.clone();
+        let cleanup_tasks = self.tasks.clone();
         let id = key.clone();
         let task = tokio::spawn(async move {
+            if armed.await.is_err() {
+                return;
+            }
             tokio::time::sleep(after).await;
             callback(generation).await;
-            let mut tasks = tasks.lock().await;
+            let mut tasks = cleanup_tasks.lock().await;
             if tasks
                 .get(&id)
                 .is_some_and(|(current, _)| *current == identity)
@@ -32,15 +37,18 @@ impl Scheduler {
                 tasks.remove(&id);
             }
         });
-        self.tasks.lock().await.insert(key, (identity, task));
+        tasks.insert(key, (identity, task));
+        let _ = start.send(());
     }
     pub async fn cancel(&self, key: &str) {
-        if let Some((_, task)) = self.tasks.lock().await.remove(key) {
+        let mut tasks = self.tasks.lock().await;
+        if let Some((_, task)) = tasks.remove(key) {
             task.abort();
         }
     }
     pub async fn cancel_all(&self) {
-        for (_, (_, task)) in self.tasks.lock().await.drain() {
+        let mut tasks = self.tasks.lock().await;
+        for (_, (_, task)) in tasks.drain() {
             task.abort();
         }
     }
