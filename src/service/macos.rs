@@ -1,4 +1,4 @@
-use super::{ServiceManager, ServicePlan};
+use super::{PlatformCommand, ServiceManager, ServicePlan};
 pub struct Macos;
 impl ServiceManager for Macos {
     fn plan_install(binary: &str) -> Result<ServicePlan, String> {
@@ -18,11 +18,38 @@ impl ServiceManager for Macos {
             // `__SERVICE_PATH__` is replaced only after the plist has been atomically
             // installed in ~/Library/LaunchAgents.  bootstrap requires both operands.
             commands: vec![
-                "launchctl bootstrap gui/$(id -u) '__SERVICE_PATH__'".into(),
-                "launchctl kickstart -k gui/$(id -u)/com.cash-burst.daemon".into(),
+                PlatformCommand {
+                    program: "launchctl".into(),
+                    args: vec![
+                        "bootstrap".into(),
+                        format!("gui/{}", current_uid()?),
+                        "__SERVICE_PATH__".into(),
+                    ],
+                },
+                PlatformCommand {
+                    program: "launchctl".into(),
+                    args: vec![
+                        "kickstart".into(),
+                        "-k".into(),
+                        format!("gui/{}/com.cash-burst.daemon", current_uid()?),
+                    ],
+                },
             ],
         })
     }
+}
+fn current_uid() -> Result<String, String> {
+    let out = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|_| "unable to determine GUI user domain")?;
+    if !out.status.success() {
+        return Err("unable to determine GUI user domain".into());
+    }
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!uid.is_empty() && uid.chars().all(|x| x.is_ascii_digit()))
+        .then_some(uid)
+        .ok_or_else(|| "unable to determine GUI user domain".into())
 }
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")

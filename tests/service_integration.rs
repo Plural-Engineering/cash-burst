@@ -1,8 +1,8 @@
 use cash_burst::{
     integrations::codex,
     service::{
-        CommandExecutor, Inspection, InstallContext, InstallReceipt, RealExecutor, ServiceManager,
-        acquire_lifecycle_lock, inspect_launchctl_print, inspect_schtasks_query,
+        CommandExecutor, Inspection, InstallContext, InstallReceipt, PlatformCommand, RealExecutor,
+        ServiceManager, acquire_lifecycle_lock, inspect_launchctl_print, inspect_schtasks_query,
         inspect_systemd_show, inspect_task_xml, install, linux::Linux, macos::Macos, uninstall,
         validate_receipt, verify_windows_acl_output, windows::Windows, windows_acl_plan,
     },
@@ -18,7 +18,7 @@ use std::{
 #[derive(Default)]
 struct Fake {
     files: RefCell<HashSet<PathBuf>>,
-    commands: RefCell<Vec<String>>,
+    commands: RefCell<Vec<PlatformCommand>>,
     fail: RefCell<Option<&'static str>>,
     operations: RefCell<Vec<&'static str>>,
     fail_operation: RefCell<Option<usize>>,
@@ -97,8 +97,11 @@ impl CommandExecutor for FsExecutor {
         }
         Ok(())
     }
-    fn run(&self, command: &str) -> Result<(), String> {
-        self.log.lock().unwrap().push(command.into());
+    fn run(&self, command: &PlatformCommand) -> Result<(), String> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("{} {:?}", command.program, command.args));
         Ok(())
     }
     fn create_dir_all(&self, path: &Path) -> Result<(), String> {
@@ -259,8 +262,8 @@ impl CommandExecutor for Fake {
         }
         Ok(())
     }
-    fn run(&self, c: &str) -> Result<(), String> {
-        self.commands.borrow_mut().push(c.into());
+    fn run(&self, c: &PlatformCommand) -> Result<(), String> {
+        self.commands.borrow_mut().push(c.clone());
         if *self.fail.borrow() == Some("run") {
             Err("failed".into())
         } else {
@@ -642,7 +645,17 @@ fn windows_acl_allow_list_is_quoted_and_fails_closed() {
     );
     assert_eq!(
         plan,
-        "icacls \"C:\\\\Cash Burst\\\\state dir\\\\install.key\" /inheritance:r /grant:r \"Alice Example:(F)\" \"SYSTEM:(F)\" \"Administrators:(F)\""
+        PlatformCommand {
+            program: "icacls".into(),
+            args: vec![
+                r"C:\\Cash Burst\\state dir\\install.key".into(),
+                "/inheritance:r".into(),
+                "/grant:r".into(),
+                "Alice Example:(F)".into(),
+                "SYSTEM:(F)".into(),
+                "Administrators:(F)".into(),
+            ],
+        }
     );
     let valid = "C:\\Cash Burst\\state dir\\install.key Alice Example:(F)\n    SYSTEM:(F)\n    Administrators:(F)\nSuccessfully processed 1 files";
     assert!(verify_windows_acl_output(valid, "Alice Example").is_ok());
@@ -711,6 +724,45 @@ fn receipt_rejects_escape_and_symlink_paths() {
         database: root.path().join("db"),
     };
     assert!(validate_receipt(&receipt).is_err());
+}
+
+#[test]
+fn hostile_recovery_journal_cannot_delete_an_unowned_path() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    let victim = outside.path().to_path_buf();
+    let journal = serde_json::json!({
+        "schema_version": 2,
+        "kind": "uninstall",
+        "binary": victim,
+        "service": "",
+        "key": "",
+        "old_binary": "",
+        "old_service": "",
+        "staged_binary": "",
+        "staged_service": "",
+        "staged_key": "",
+        "had_binary": true,
+        "had_service": false,
+        "had_key": false,
+        "service_was_active": false,
+        "purge_data": true,
+        "phase": "prepared"
+    });
+    std::fs::write(
+        root.path().join(".install-journal.json"),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    let result = install(
+        &InstallContext {
+            root: root.path().into(),
+            source_binary: "/bin/sh".into(),
+        },
+        &RealExecutor,
+    );
+    assert!(result.is_err());
+    assert!(victim.exists());
 }
 #[test]
 fn codex_restores_only_owned_fields_without_touching_comments() {
@@ -809,7 +861,7 @@ fn platform_inspectors_reject_foreign_registration_and_separate_absence() {
 #[test]
 fn task_scheduler_inspection_requires_owned_running_task() {
     let binary = Path::new(r"C:\Cash Burst\bin\cash-burst.exe");
-    let xml = r#"<Task><Actions><Exec><Command>cmd.exe</Command><Arguments>/d /c &quot;&quot;C:\Cash Burst\bin\cash-burst.exe&quot; daemon &gt;&gt; &quot;C:\Cash Burst\logs\daemon.log&quot; 2&gt;&amp;1&quot;</Arguments></Exec></Actions></Task>"#;
+    let xml = r#"<Task><Actions><Exec><Command>C:\Cash Burst\bin\cash-burst.exe</Command><Arguments>daemon</Arguments></Exec></Actions></Task>"#;
     assert_eq!(
         inspect_schtasks_query(xml, "Status: Running\n", binary),
         Inspection::Valid
@@ -820,7 +872,7 @@ fn task_scheduler_inspection_requires_owned_running_task() {
     );
     assert!(matches!(
         inspect_schtasks_query(
-            r"<Task><Actions><Exec><Command>cmd.exe</Command><Arguments>/d /c other daemon</Arguments></Exec></Actions></Task>",
+            r"<Task><Actions><Exec><Command>C:\other.exe</Command><Arguments>daemon</Arguments></Exec></Actions></Task>",
             "Status: Running\n",
             binary
         ),
@@ -870,10 +922,7 @@ fn installed_binary_and_log_directory_are_private_and_executable() {
         linux.contents.contains("StartLimitBurst=5") && linux.contents.contains("logs/daemon.log")
     );
     let windows = Windows::plan_install(r"C:\\Cash Burst\\bin\\cash-burst.exe").unwrap();
-    assert!(
-        windows.contents.contains("RestartOnFailure")
-            && windows.contents.contains("logs/daemon.log")
-    );
+    assert!(windows.contents.contains("RestartOnFailure"));
 }
 
 #[cfg(unix)]

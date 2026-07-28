@@ -58,8 +58,22 @@ fn daemon_serves_loopback_health_until_stopped() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    child.kill().unwrap();
-    let _ = child.wait();
+    #[cfg(unix)]
+    {
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(child.wait().unwrap().success());
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill().unwrap();
+        let _ = child.wait();
+    }
     assert!(response.starts_with("HTTP/1.1 200"));
     assert!(response.contains("\"persistence\":true"));
 }

@@ -42,7 +42,20 @@ pub fn inspect_systemd_show(output: &str, binary: &Path) -> Inspection {
         Some(value) => return Inspection::Invalid(format!("systemd load state: {value}")),
     }
     let exec = fields.get("ExecStart").copied().unwrap_or_default();
-    if !exec.contains(&binary.display().to_string()) || !exec.contains("daemon") {
+    let path = exec
+        .split("path=")
+        .nth(1)
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    let argv = exec
+        .split("argv[]=")
+        .nth(1)
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    let expected = format!("{} daemon", binary.display());
+    if path != Some(binary.to_string_lossy().as_ref())
+        || !argv.is_some_and(|value| value == "daemon" || value == expected)
+    {
         return Inspection::Invalid("systemd unit points at a foreign executable".into());
     }
     match fields.get("ActiveState").copied() {
@@ -59,10 +72,23 @@ pub fn inspect_launchctl_print(output: &str, binary: &Path) -> Inspection {
     if output.contains("Could not find service") {
         return Inspection::NotFound;
     }
-    if !output.contains("com.cash-burst.daemon") || !output.contains("gui/") {
+    if !output
+        .lines()
+        .any(|x| x.trim_start().starts_with("com.cash-burst.daemon ="))
+        || !output.contains("gui/")
+    {
         return Inspection::Invalid("launchd registration is not in the GUI domain".into());
     }
-    if !output.contains(&binary.display().to_string()) || !output.contains("daemon") {
+    let expected = format!("{} daemon", binary.display());
+    let program = output
+        .lines()
+        .find_map(|x| x.trim().strip_prefix("program = "));
+    let args = output
+        .lines()
+        .find_map(|x| x.trim().strip_prefix("arguments = "));
+    if !matches!((program, args), (Some(p), Some(a)) if p.trim_matches('"') == binary.display().to_string() && a.trim() == "daemon")
+        && !output.lines().any(|x| x.trim() == expected)
+    {
         return Inspection::Invalid("launchd service points at a foreign executable".into());
     }
     if output.contains("state = running") || output.contains("pid =") {
@@ -81,17 +107,14 @@ pub fn inspect_task_xml(xml: &str, binary: &Path, running: bool) -> Inspection {
     let command = xml
         .split_once("<Command>")
         .and_then(|(_, x)| x.split_once("</Command>"))
-        .map(|(x, _)| x);
+        .map(|(x, _)| xml_unescape(x));
     let arguments = xml
         .split_once("<Arguments>")
         .and_then(|(_, x)| x.split_once("</Arguments>"))
-        .map(|(x, _)| x);
+        .map(|(x, _)| xml_unescape(x));
     match (command, arguments) {
         (Some(command), Some(arguments))
-            if (command == binary.display().to_string() && arguments.trim() == "daemon")
-                || (command.eq_ignore_ascii_case("cmd.exe")
-                    && arguments.contains(&binary.display().to_string())
-                    && arguments.contains("daemon")) =>
+            if command == binary.display().to_string() && arguments.trim() == "daemon" =>
         {
             if running {
                 Inspection::Valid
@@ -101,6 +124,14 @@ pub fn inspect_task_xml(xml: &str, binary: &Path, running: bool) -> Inspection {
         }
         _ => Inspection::Invalid("Task Scheduler task points at a foreign executable".into()),
     }
+}
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
 }
 
 /// Combine the XML identity proof with the verbose Task Scheduler status.
@@ -195,7 +226,14 @@ static TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
 pub struct ServicePlan {
     pub file_name: String,
     pub contents: String,
-    pub commands: Vec<String>,
+    pub commands: Vec<PlatformCommand>,
+}
+/// Platform lifecycle commands are deliberately executable plus argv.  Service
+/// paths are data, never a shell fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformCommand {
+    pub program: String,
+    pub args: Vec<String>,
 }
 pub trait ServiceManager {
     fn plan_install(binary: &str) -> Result<ServicePlan, String>;
@@ -206,11 +244,11 @@ pub trait CommandExecutor {
     fn boundary(&self, _name: &'static str) -> Result<(), String> {
         Ok(())
     }
-    fn run(&self, command: &str) -> Result<(), String>;
+    fn run(&self, command: &PlatformCommand) -> Result<(), String>;
     /// Run a command whose output is part of the security decision.  The
     /// default keeps existing executors simple; Windows ACL verification uses
     /// the real output and therefore never accepts an empty result.
-    fn run_capture(&self, command: &str) -> Result<String, String> {
+    fn run_capture(&self, command: &PlatformCommand) -> Result<String, String> {
         self.run(command)?;
         Ok(String::new())
     }
@@ -238,33 +276,39 @@ pub trait CommandExecutor {
 }
 pub struct RealExecutor;
 impl CommandExecutor for RealExecutor {
-    fn run(&self, command: &str) -> Result<(), String> {
-        let status = if cfg!(windows) {
-            std::process::Command::new("cmd")
-                .args(["/C", command])
-                .status()
-        } else {
-            std::process::Command::new("sh")
-                .args(["-c", command])
-                .status()
+    fn run(&self, command: &PlatformCommand) -> Result<(), String> {
+        let output = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .output()
+            .map_err(|_| "service command could not start")?;
+        if output.status.success() {
+            return Ok(());
         }
-        .map_err(|_| "service command could not start")?;
-        status
-            .success()
-            .then_some(())
-            .ok_or_else(|| "service command failed".into())
+        let detail = if output.stderr.is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        Err(format!(
+            "service command failed: {}",
+            String::from_utf8_lossy(detail).trim()
+        ))
     }
-    fn run_capture(&self, command: &str) -> Result<String, String> {
-        let output = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
-            .args(if cfg!(windows) {
-                ["/C", command]
-            } else {
-                ["-c", command]
-            })
+    fn run_capture(&self, command: &PlatformCommand) -> Result<String, String> {
+        let output = std::process::Command::new(&command.program)
+            .args(&command.args)
             .output()
             .map_err(|_| "service command could not start")?;
         if !output.status.success() {
-            return Err("service command failed".into());
+            let detail = if output.stderr.is_empty() {
+                &output.stdout
+            } else {
+                &output.stderr
+            };
+            return Err(format!(
+                "service command failed: {}",
+                String::from_utf8_lossy(detail).trim()
+            ));
         }
         String::from_utf8(output.stdout)
             .map_err(|_| "service command produced invalid output".into())
@@ -342,7 +386,10 @@ impl CommandExecutor for RealExecutor {
         #[cfg(windows)]
         {
             self.run(&windows_acl_plan(path, "%USERNAME%"))?;
-            let output = self.run_capture(&format!("icacls \"{}\"", path.display()))?;
+            let output = self.run_capture(&PlatformCommand {
+                program: "icacls".into(),
+                args: vec![path.display().to_string()],
+            })?;
             verify_windows_acl_output(&output, "%USERNAME%")?;
         }
         Ok(())
@@ -402,12 +449,18 @@ impl CommandExecutor for RealExecutor {
 /// The ACL command is public so Windows behavior is testable on every host.
 /// Every principal is quoted as one icacls argument, including roots with
 /// spaces; inherited ACEs are removed before the allow-list is installed.
-pub fn windows_acl_plan(path: &Path, user: &str) -> String {
-    format!(
-        "icacls \"{}\" /inheritance:r /grant:r \"{}:(F)\" \"SYSTEM:(F)\" \"Administrators:(F)\"",
-        path.display(),
-        user
-    )
+pub fn windows_acl_plan(path: &Path, user: &str) -> PlatformCommand {
+    PlatformCommand {
+        program: "icacls".into(),
+        args: vec![
+            path.display().to_string(),
+            "/inheritance:r".into(),
+            "/grant:r".into(),
+            format!("{user}:(F)"),
+            "SYSTEM:(F)".into(),
+            "Administrators:(F)".into(),
+        ],
+    }
 }
 
 /// Accept only the three explicit full-control principals emitted by
@@ -555,9 +608,7 @@ fn recover<E: CommandExecutor>(root: &Path, executor: &E) -> Result<(), String> 
     };
     let journal: Journal =
         serde_json::from_slice(&bytes).map_err(|_| "invalid installation journal")?;
-    if journal.schema_version != 2 {
-        return Err("unsupported installation journal".into());
-    }
+    validate_journal(root, &journal)?;
     if journal.kind == "uninstall" {
         // An uninstall journal means every target is Cash Burst-owned (the
         // receipt was validated before it was written). Finish, never guess.
@@ -601,6 +652,83 @@ fn recover<E: CommandExecutor>(root: &Path, executor: &E) -> Result<(), String> 
         activate(&current_plan(&journal.binary)?, &journal.service, executor)?;
     }
     executor.remove_file(&path)?;
+    Ok(())
+}
+
+/// Journals are hostile recovery input.  Validate every path before the first
+/// service command or filesystem mutation.
+fn validate_journal(root: &Path, journal: &Journal) -> Result<(), String> {
+    if journal.schema_version != 2 || !root.is_absolute() || root == Path::new("/") {
+        return Err("invalid installation journal".into());
+    }
+    let binary = root.join("bin").join(if cfg!(windows) {
+        "cash-burst.exe"
+    } else {
+        "cash-burst"
+    });
+    let key = root.join("install.key");
+    let database = root.join("metrics.sqlite");
+    let service = discovery_path(root, &current_plan(&binary)?.file_name);
+    let valid_txn = |path: &Path, base: &Path, suffix: &str| {
+        let prefix = format!(
+            "{}.",
+            base.file_stem().unwrap_or_default().to_string_lossy()
+        );
+        path.parent() == base.parent()
+            && path
+                .file_name()
+                .is_some_and(|x| x.to_string_lossy().starts_with(&prefix))
+            && path
+                .file_name()
+                .is_some_and(|x| x.to_string_lossy().ends_with(suffix))
+    };
+    if !matches!(journal.kind.as_str(), "install" | "uninstall")
+        || !matches!(
+            journal.phase.as_str(),
+            "prepared"
+                | "deactivating"
+                | "binary"
+                | "removing-old-binary"
+                | "service"
+                | "removing-old-service"
+                | "key"
+                | "activating"
+                | "activated"
+        )
+        || journal.binary != binary
+        || journal.service != service
+        || journal.key != key
+        || !valid_txn(&journal.old_binary, &binary, ".old") && journal.kind == "install"
+        || !valid_txn(&journal.old_service, &service, ".old") && journal.kind == "install"
+        || !valid_txn(&journal.staged_binary, &binary, ".new") && journal.kind == "install"
+        || !valid_txn(&journal.staged_service, &service, ".new") && journal.kind == "install"
+        || !valid_txn(&journal.staged_key, &key, ".new") && journal.kind == "install"
+        || (journal.kind == "uninstall"
+            && (journal.old_binary != database
+                || !journal.old_service.as_os_str().is_empty()
+                || !journal.staged_binary.as_os_str().is_empty()
+                || !journal.staged_service.as_os_str().is_empty()
+                || !journal.staged_key.as_os_str().is_empty()))
+    {
+        return Err("invalid installation journal".into());
+    }
+    for path in [
+        &journal.binary,
+        &journal.key,
+        &journal.old_binary,
+        &journal.staged_binary,
+        &journal.staged_key,
+    ] {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        if path.starts_with(root) {
+            reject_symlink_ancestors(root, path)?;
+        } else {
+            return Err("installation journal escapes root".into());
+        }
+    }
+    reject_symlink_ancestors(root, &root.join(".install-journal.json"))?;
     Ok(())
 }
 
@@ -664,19 +792,42 @@ fn discovery_path(root: &Path, name: &str) -> PathBuf {
 fn deactivate<E: CommandExecutor>(executor: &E) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        executor.run("launchctl bootout gui/$(id -u)/com.cash-burst.daemon")
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map_err(|_| "unable to determine GUI user domain")?;
+        let uid = String::from_utf8_lossy(&uid.stdout).trim().to_owned();
+        match executor.run(&PlatformCommand {
+            program: "launchctl".into(),
+            args: vec!["bootout".into(), format!("gui/{uid}/com.cash-burst.daemon")],
+        }) {
+            Ok(()) => Ok(()),
+            Err(error) if service_absent_error(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
     #[cfg(target_os = "windows")]
     {
         // Only the two documented idempotent conditions are tolerated.  In
         // particular, access denied and malformed task errors must leave the
         // receipt and owned artifacts in place for a safe retry.
-        match executor.run("schtasks.exe /End /TN \"CashBurst\"") {
+        match executor.run(&PlatformCommand {
+            program: "schtasks.exe".into(),
+            args: vec!["/End".into(), "/TN".into(), "CashBurst".into()],
+        }) {
             Ok(()) => {}
             Err(e) if windows_not_running(&e) || windows_not_found(&e) => {}
             Err(e) => return Err(format!("unable to stop Task Scheduler task: {e}")),
         }
-        match executor.run("schtasks.exe /Delete /TN \"CashBurst\" /F") {
+        match executor.run(&PlatformCommand {
+            program: "schtasks.exe".into(),
+            args: vec![
+                "/Delete".into(),
+                "/TN".into(),
+                "CashBurst".into(),
+                "/F".into(),
+            ],
+        }) {
             Ok(()) => {}
             Err(e) if windows_not_found(&e) => {}
             Err(e) => return Err(format!("unable to delete Task Scheduler task: {e}")),
@@ -685,10 +836,38 @@ fn deactivate<E: CommandExecutor>(executor: &E) -> Result<(), String> {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        executor
-            .run("systemctl --user disable --now cash-burst.service")
-            .and_then(|_| executor.run("systemctl --user daemon-reload"))
+        match executor.run(&PlatformCommand {
+            program: "systemctl".into(),
+            args: vec![
+                "--user".into(),
+                "disable".into(),
+                "--now".into(),
+                "cash-burst.service".into(),
+            ],
+        }) {
+            Ok(()) => {}
+            Err(error) if service_absent_error(&error) => {}
+            Err(error) => return Err(error),
+        }
+        executor.run(&PlatformCommand {
+            program: "systemctl".into(),
+            args: vec!["--user".into(), "daemon-reload".into()],
+        })
     }
+}
+
+fn service_absent_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "could not find service",
+        "not found",
+        "no such process",
+        "not loaded",
+        "not running",
+        "does not exist",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
 }
 #[cfg(target_os = "windows")]
 fn windows_not_found(error: &str) -> bool {
@@ -706,12 +885,15 @@ fn activate<E: CommandExecutor>(
     executor: &E,
 ) -> Result<(), String> {
     for cmd in &plan.commands {
-        executor.run(&cmd.replace("__SERVICE_PATH__", &shell_quote(service)))?;
+        let mut cmd = cmd.clone();
+        for arg in &mut cmd.args {
+            if arg == "__SERVICE_PATH__" {
+                *arg = service.display().to_string();
+            }
+        }
+        executor.run(&cmd)?;
     }
     Ok(())
-}
-fn shell_quote(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "'\\\"'\\\"'")
 }
 
 pub fn install<E: CommandExecutor>(
@@ -786,7 +968,7 @@ pub fn install_locked<E: CommandExecutor>(
         // We only deactivate a registered service on upgrade.  The platform
         // command is idempotent, but recovery must not start a service that
         // was absent before this transaction.
-        service_was_active: had_service,
+        service_was_active: matches!(inspect_current(&binary), Inspection::Valid),
         purge_data: false,
         phase: "prepared".into(),
     };

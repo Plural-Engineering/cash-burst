@@ -11,11 +11,12 @@ use crate::{
 use clap::{Parser, Subcommand};
 use std::{
     fs::{self, OpenOptions},
+    future::IntoFuture,
     io::{Read, Write},
     net::TcpStream,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Parser)]
@@ -161,6 +162,7 @@ fn recover_workflow() -> Result<(), String> {
     if journal.schema_version != 2 {
         return Err("unsupported installation transaction journal".into());
     }
+    validate_workflow_journal(&journal)?;
     if journal.kind == "uninstall" {
         let receipt = journal
             .service
@@ -191,6 +193,28 @@ fn recover_workflow() -> Result<(), String> {
         service::uninstall_locked(service, false, &RealExecutor)?;
     }
     clear_workflow()
+}
+fn validate_workflow_journal(journal: &WorkflowJournal) -> Result<(), String> {
+    if !matches!(journal.kind.as_str(), "install" | "uninstall")
+        || !matches!(
+            journal.phase.as_str(),
+            "prepared" | "service" | "codex" | "committed"
+        )
+        || (journal.kind == "uninstall" && journal.phase != "prepared")
+        || (journal.kind == "install" && journal.purge_data)
+    {
+        return Err("invalid installation transaction journal".into());
+    }
+    if let Some(service) = &journal.service {
+        service::validate_receipt(service)?;
+    }
+    if let Some(codex) = &journal.codex {
+        codex::validate_receipt_paths(codex)?;
+    }
+    if journal.kind == "uninstall" && (journal.service.is_none() || journal.codex.is_none()) {
+        return Err("uninstall transaction missing receipt".into());
+    }
+    Ok(())
 }
 fn write_receipt(receipt: &Receipt) -> Result<(), String> {
     write_durable(
@@ -500,20 +524,43 @@ async fn serve_daemon(json: bool) -> i32 {
         codex_identity: true,
         persistence_healthy: Arc::new(AtomicBool::new(true)),
     };
+    let scheduler = state.scheduler.clone();
+    let store = state.store.clone();
     if json {
         println!(
             "{}",
             serde_json::json!({"schema_version":1,"healthy":true,"listening":true})
         );
     }
-    let server = axum::serve(listener, proxy::router(state));
-    tokio::select! {
-        result = server => {
-            if result.is_err() { return ExitCode::DaemonUnavailable.code(); }
+    let graceful = shutdown.clone();
+    let server = axum::serve(listener, proxy::router(state))
+        .with_graceful_shutdown(async move {
+            graceful.cancelled().await;
+        })
+        .into_future();
+    tokio::pin!(server);
+    let exit = tokio::select! {
+        result = &mut server => {
+            if result.is_err() {
+                ExitCode::DaemonUnavailable.code()
+            } else {
+                0
+            }
         }
-        _ = shutdown_signal() => { shutdown.cancel(); }
+        _ = shutdown_signal() => {
+            shutdown.cancel();
+            match tokio::time::timeout(Duration::from_secs(30), &mut server).await {
+                Ok(Ok(())) => 0,
+                Ok(Err(_)) | Err(_) => ExitCode::DaemonUnavailable.code(),
+            }
+        }
+    };
+    scheduler.cancel_all().await;
+    let closed = tokio::task::spawn_blocking(move || store.close_writer()).await;
+    if !matches!(closed, Ok(Ok(()))) {
+        return ExitCode::Persistence.code();
     }
-    0
+    exit
 }
 
 async fn shutdown_signal() {

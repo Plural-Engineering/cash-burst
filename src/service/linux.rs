@@ -1,4 +1,4 @@
-use super::{ServiceManager, ServicePlan};
+use super::{PlatformCommand, ServiceManager, ServicePlan};
 pub struct Linux;
 impl ServiceManager for Linux {
     fn plan_install(binary: &str) -> Result<ServicePlan, String> {
@@ -19,8 +19,19 @@ impl ServiceManager for Linux {
                 quote(&log.to_string_lossy())
             ),
             commands: vec![
-                "systemctl --user daemon-reload".into(),
-                "systemctl --user enable --now cash-burst.service".into(),
+                PlatformCommand {
+                    program: "systemctl".into(),
+                    args: vec!["--user".into(), "daemon-reload".into()],
+                },
+                PlatformCommand {
+                    program: "systemctl".into(),
+                    args: vec![
+                        "--user".into(),
+                        "enable".into(),
+                        "--now".into(),
+                        "cash-burst.service".into(),
+                    ],
+                },
             ],
         })
     }

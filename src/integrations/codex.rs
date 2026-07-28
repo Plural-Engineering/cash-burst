@@ -150,6 +150,24 @@ pub fn restore(receipt: &Receipt) -> Result<(), String> {
 }
 
 pub fn validate_receipt(receipt: &Receipt) -> Result<(), String> {
+    validate_receipt_paths(receipt)?;
+    let current = fs::read_to_string(&receipt.config).map_err(|_| "unable to read Codex config")?;
+    let doc = parse(&current)?;
+    if doc.get("model_provider").and_then(Item::as_str) != Some("cash_burst") {
+        return Err("Codex model_provider changed after install".into());
+    }
+    let provider = doc
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .and_then(|t| t.get("cash_burst"));
+    if provider.is_none_or(|p| !owned_provider_matches(p, receipt)) {
+        return Err("Cash Burst provider changed after install".into());
+    }
+    Ok(())
+}
+
+/// Validate only receipt-owned locations; safe before recovery mutates either.
+pub fn validate_receipt_paths(receipt: &Receipt) -> Result<(), String> {
     if receipt.config != config_path(None) || receipt.owned_model_provider != "cash_burst" {
         return Err("invalid Codex integration receipt".into());
     }
@@ -165,18 +183,6 @@ pub fn validate_receipt(receipt: &Receipt) -> Result<(), String> {
             .is_some_and(|n| n.to_string_lossy().ends_with(".backup"))
     {
         return Err("invalid Codex integration backup path".into());
-    }
-    let current = fs::read_to_string(&receipt.config).map_err(|_| "unable to read Codex config")?;
-    let doc = parse(&current)?;
-    if doc.get("model_provider").and_then(Item::as_str) != Some("cash_burst") {
-        return Err("Codex model_provider changed after install".into());
-    }
-    let provider = doc
-        .get("model_providers")
-        .and_then(Item::as_table)
-        .and_then(|t| t.get("cash_burst"));
-    if provider.is_none_or(|p| !owned_provider_matches(p, receipt)) {
-        return Err("Cash Burst provider changed after install".into());
     }
     Ok(())
 }
