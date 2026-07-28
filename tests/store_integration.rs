@@ -1,17 +1,272 @@
-use cash_burst::store::{
-    Store,
-    metrics::{MetricEvent, StatsFilter},
+use cash_burst::{
+    model::Checkpoint,
+    store::{
+        CheckpointActivation, Store, StoreOptions,
+        metrics::{MetricEvent, StatsFilter},
+    },
 };
-#[test]
-fn sqlite_records_integer_metrics() {
-    let s = Store::memory();
-    s.record_usage(MetricEvent {
+use rusqlite::Connection;
+use std::{sync::Arc, thread, time::Duration};
+
+fn event(session: &str, timestamp: i64) -> MetricEvent {
+    MetricEvent {
+        timestamp,
+        session_id: Some(session.into()),
+        provider: "openai".into(),
+        model: "gpt-test".into(),
         input_tokens: 7,
+        output_tokens: 3,
         estimated_avoided_tokens: 4,
-        estimated_net_savings_micro_usd: 3,
+        estimated_gross_savings_micro_usd: 11,
+        checkpoint_cost_micro_usd: 2,
         ..Default::default()
-    })
+    }
+}
+fn checkpoint() -> Checkpoint {
+    Checkpoint {
+        facts: vec!["fact".into()],
+        decisions: vec![],
+        constraints: vec![],
+        open_tasks: vec![],
+        artifacts: vec![],
+        recent_context: "recent".into(),
+    }
+}
+
+#[test]
+fn migrations_are_idempotent_and_wal_state_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let key = [9; 32];
+    Store::open_with_key(&path, key).unwrap();
+    let store = Store::open_with_key(&path, key).unwrap();
+    store.record_usage(event("one", 100)).unwrap();
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 1);
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn legacy_unversioned_ledger_is_migrated_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let legacy = Connection::open(&path).unwrap();
+    legacy.execute_batch("CREATE TABLE metric_events(id INTEGER PRIMARY KEY,timestamp INTEGER NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,cache_read_tokens INTEGER NOT NULL,cache_write_tokens INTEGER NOT NULL,avoided INTEGER NOT NULL,checkpoint_cost INTEGER NOT NULL,net INTEGER NOT NULL); INSERT INTO metric_events VALUES(1,7,'openai','old',2,3,4,5,6,7,8);").unwrap();
+    let store = Store::open_with_key(&path, [8; 32]).unwrap();
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(
+        (
+            report.event_count,
+            report.provider_reported_input_tokens,
+            report.estimated_net_savings_micro_usd
+        ),
+        (1, 2, 8)
+    );
+    drop(store);
+    assert_eq!(
+        Store::open_with_key(&path, [8; 32])
+            .unwrap()
+            .stats(StatsFilter::default())
+            .unwrap()
+            .event_count,
+        1
+    );
+}
+
+#[test]
+fn keyed_hashes_are_stable_per_key_and_plaintext_is_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let store = Store::open_with_key(&path, [1; 32]).unwrap();
+    let same = Store::open_with_key(&path, [1; 32]).unwrap();
+    let different = Store::open_with_key(&path, [2; 32]).unwrap();
+    assert_eq!(
+        store.session_hash("raw-session-secret"),
+        same.session_hash("raw-session-secret")
+    );
+    assert_ne!(
+        store.session_hash("raw-session-secret"),
+        different.session_hash("raw-session-secret")
+    );
+    store
+        .record_usage(event("raw-session-secret", 100))
+        .unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    assert!(
+        !bytes
+            .windows(b"raw-session-secret".len())
+            .any(|v| v == b"raw-session-secret")
+    );
+}
+
+#[test]
+fn filters_and_exact_integer_cost_accounting_work() {
+    let store = Store::memory_with_key([3; 32]);
+    store.record_usage(event("alpha", 100)).unwrap();
+    let mut other = event("beta", 200);
+    other.provider = "anthropic".into();
+    other.model = "claude".into();
+    store.record_usage(other).unwrap();
+    let report = store
+        .stats(
+            StatsFilter {
+                provider: Some("openai".into()),
+                ..Default::default()
+            }
+            .with_since(100),
+        )
+        .unwrap();
+    assert_eq!(report.event_count, 1);
+    assert_eq!(report.estimated_gross_savings_micro_usd, 11);
+    assert_eq!(report.estimated_checkpoint_cost_micro_usd, 2);
+    assert_eq!(report.estimated_net_savings_micro_usd, 9);
+    let session = store
+        .stats(StatsFilter {
+            session: Some("alpha".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(session.event_count, 1);
+}
+
+#[test]
+fn activation_is_atomic_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let key = [4; 32];
+    let store = Store::open_with_key(&path, key).unwrap();
+    let activation = CheckpointActivation {
+        session_id: "restartable".into(),
+        provider: "openai".into(),
+        model: "gpt-test".into(),
+        generation: 8,
+        created_at: 10,
+        expires_at: 1000,
+        checkpoint: checkpoint(),
+        provenance: "opaque-operation-hash".into(),
+    };
+    let active = store
+        .activate_checkpoint(activation, event("wrong-input-is-overridden", 11))
+        .unwrap();
+    assert_eq!(active.generation, 8);
+    assert_eq!(
+        store
+            .stats(StatsFilter {
+                session: Some("restartable".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .event_count,
+        1
+    );
+    drop(store);
+    let reopened = Store::open_with_key(&path, key).unwrap();
+    assert_eq!(
+        reopened
+            .checkpoint_for_session("restartable", 99)
+            .unwrap()
+            .unwrap()
+            .generation,
+        8
+    );
+    assert!(
+        reopened
+            .checkpoint_for_session("restartable", 1001)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn invalid_activation_rolls_back_without_event_or_checkpoint() {
+    let store = Store::memory();
+    let mut bad = checkpoint();
+    bad.recent_context = "Bearer secret".into();
+    let activation = CheckpointActivation {
+        session_id: "bad".into(),
+        provider: "openai".into(),
+        model: "gpt-test".into(),
+        generation: 1,
+        created_at: 1,
+        expires_at: 2,
+        checkpoint: bad,
+        provenance: "p".into(),
+    };
+    assert!(
+        store
+            .activate_checkpoint(activation, event("bad", 1))
+            .is_err()
+    );
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 0);
+    assert!(store.checkpoint_for_session("bad", 1).unwrap().is_none());
+}
+
+#[test]
+fn retention_prunes_in_bounded_batches_but_keeps_rollups() {
+    let store = Store::open_with_options(
+        std::path::Path::new(":memory:"),
+        [5; 32],
+        StoreOptions {
+            retention_days: 1,
+            ..Default::default()
+        },
+    )
     .unwrap();
-    let r = s.stats(StatsFilter::default()).unwrap();
-    assert_eq!((r.event_count, r.provider_reported_input_tokens), (1, 7));
+    for i in 0..300 {
+        store.record_usage(event("old", i)).unwrap();
+    }
+    assert_eq!(store.prune_events(200_000).unwrap(), 256);
+    assert_eq!(store.prune_events(200_000).unwrap(), 44);
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 0);
+}
+
+#[test]
+fn serialized_writers_and_readers_remain_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let store = Arc::new(Store::open_with_key(&path, [6; 32]).unwrap());
+    let workers: Vec<_> = (0..12)
+        .map(|i| {
+            let store = store.clone();
+            thread::spawn(move || store.record_usage(event(&format!("s{i}"), 100)).unwrap())
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 12);
+    let reader = Connection::open(&path).unwrap();
+    reader.busy_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        reader
+            .query_row::<i64, _, _>("SELECT count(*) FROM metric_events", [], |r| r.get(0))
+            .unwrap(),
+        12
+    );
+}
+
+#[test]
+fn a_busy_database_fails_closed_after_the_configured_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let store = Store::open_with_options(
+        &path,
+        [10; 32],
+        StoreOptions {
+            busy_timeout: Duration::from_millis(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lock = Connection::open(&path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    assert_eq!(
+        store.record_usage(event("blocked", 1)).unwrap_err(),
+        "persistence busy"
+    );
+    lock.execute_batch("ROLLBACK;").unwrap();
 }

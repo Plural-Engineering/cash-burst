@@ -98,6 +98,7 @@ pub fn run(args: Vec<String>) -> i32 {
             let report = Store::open(&db)
                 .and_then(|s| {
                     s.stats(StatsFilter {
+                        since: None,
                         provider,
                         model,
                         session,
