@@ -243,13 +243,13 @@ mod tests {
     fn facts() -> RequestFacts {
         RequestFacts {
             provider: ProviderKind::OpenAiResponses,
-            model: "gpt-5.6".into(),
+            model: "gpt-5.6-terra".into(),
             session_id: "s".into(),
             stream: false,
             ttl_secs: 1800,
             cacheable_prefix_tokens: 2048,
-            profile: model_profile(ProviderKind::OpenAiResponses, "gpt-5.6", None).unwrap(),
-            canonical: serde_json::json!({"model":"gpt-5.6","input":[]}),
+            profile: model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap(),
+            canonical: serde_json::json!({"model":"gpt-5.6-terra","input":[]}),
             recent_turns: 2,
         }
     }

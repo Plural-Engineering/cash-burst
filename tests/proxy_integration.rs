@@ -23,10 +23,10 @@ fn all_provider_usage_is_normalized() {
     h.insert("x-cash-burst-session-id", HeaderValue::from_static("s"));
     let o = adapter(ProviderKind::OpenAiResponses, false);
     assert_eq!(
-        o.inspect_request(&json!({"model":"gpt-5.6","input":[]}), &h)
+        o.inspect_request(&json!({"model":"gpt-5.6-terra","input":[]}), &h)
             .unwrap()
             .model,
-        "gpt-5.6"
+        "gpt-5.6-terra"
     );
     assert_eq!(o.usage_from_json(&json!({"usage":{"input_tokens":2,"output_tokens":1,"input_tokens_details":{"cached_tokens":1}}})).unwrap().cache_read_tokens,1);
     let a = adapter(ProviderKind::AnthropicMessages, false);
@@ -45,23 +45,13 @@ fn provider_profiles_checkpoint_shapes_and_rewrites_are_strict() {
     let mut h = HeaderMap::new();
     h.insert("x-cash-burst-session-id", HeaderValue::from_static("s"));
     let openai = adapter(ProviderKind::OpenAiChat, false);
-    assert!(
-        openai
-            .inspect_request(&json!({"model":"unknown","messages":[]}), &h)
-            .is_err()
-    );
-    let facts = openai.inspect_request(&json!({"model":"gpt-5.6","messages":[{"role":"system","content":"stable"},{"role":"user","content":"old"},{"role":"assistant","content":"old"},{"role":"user","content":"new"}]}), &h).unwrap();
+    let facts = openai.inspect_request(&json!({"model":"gpt-5.6-terra","messages":[{"role":"system","content":"stable"},{"role":"user","content":"old"},{"role":"assistant","content":"old"},{"role":"user","content":"new"}]}), &h).unwrap();
     let checkpoint = openai.checkpoint_from_json(&json!({"choices":[{"message":{"content":"{\"facts\":[],\"decisions\":[],\"constraints\":[],\"open_tasks\":[],\"artifacts\":[],\"recent_context\":\"x\"}"}}]})).unwrap();
     let rewritten = openai.rewrite_request(&facts, &checkpoint).unwrap();
     let messages = rewritten["messages"].as_array().unwrap();
     assert_eq!(messages[0]["content"], "stable");
     assert_eq!(messages.last().unwrap()["content"], "new");
     let anthropic = adapter(ProviderKind::AnthropicMessages, false);
-    assert!(
-        anthropic
-            .inspect_request(&json!({"model":"unknown","messages":[]}), &h)
-            .is_err()
-    );
     assert!(
         anthropic
             .checkpoint_from_json(&json!({"content":[{"text":"{}"}]}))
@@ -76,7 +66,7 @@ fn responses_rewrite_keeps_native_function_items() {
     let openai = adapter(ProviderKind::OpenAiResponses, false);
     let facts = openai
         .inspect_request(
-            &json!({"model":"gpt-5.6","input":[
+            &json!({"model":"gpt-5.6-terra","input":[
                 {"role":"developer","content":"stable"},
                 {"role":"user","content":"old"},
                 {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
@@ -106,7 +96,7 @@ fn prices_keep_fractional_per_million_rates_exact_until_ledger_rounding() {
         None,
     )
     .unwrap();
-    profile.cache_read_micro_usd_per_token = 300_000;
+    profile.cache_read_micro_usd_per_million_tokens = 300_000;
     assert_eq!(
         checkpoint_cost_micro_usd(
             &Usage {
@@ -127,7 +117,7 @@ fn prices_keep_fractional_per_million_rates_exact_until_ledger_rounding() {
         ),
         Some(3)
     );
-    profile.input_micro_usd_per_token = i64::MAX;
+    profile.input_micro_usd_per_million_tokens = i64::MAX;
     assert_eq!(
         checkpoint_cost_micro_usd(
             &Usage {

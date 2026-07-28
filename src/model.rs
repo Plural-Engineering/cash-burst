@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash, PartialOrd, Ord)]
 pub enum ProviderKind {
     OpenAiResponses,
     OpenAiChat,
@@ -28,13 +28,18 @@ pub struct RequestFacts {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelProfile {
-    pub name: &'static str,
+    pub name: String,
     pub ttl_secs: u64,
     pub minimum_cacheable_tokens: i64,
-    pub input_micro_usd_per_token: i64,
-    pub output_micro_usd_per_token: i64,
-    pub cache_read_micro_usd_per_token: i64,
-    pub cache_write_micro_usd_per_token: i64,
+    /// Exact micro-USD per million tokens, never a provider-reported value.
+    pub input_micro_usd_per_million_tokens: i64,
+    pub output_micro_usd_per_million_tokens: i64,
+    pub cache_read_micro_usd_per_million_tokens: i64,
+    pub cache_write_micro_usd_per_million_tokens: i64,
+    pub expected_output_tokens: i64,
+    pub expected_resume_cache_reads: i64,
+    pub required_savings_micro_usd: i64,
+    pub safety_margin_micro_usd: i64,
 }
 /// A validated checkpoint held only after a successful provider response.
 #[derive(Debug, Clone, PartialEq, Eq)]

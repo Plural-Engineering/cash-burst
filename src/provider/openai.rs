@@ -1,6 +1,6 @@
 use super::{
     ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, ttl_seconds,
-    validate_session_id,
+    unconfigured_profile, validate_session_id,
 };
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage};
 use http::HeaderMap;
@@ -57,21 +57,15 @@ impl ProviderAdapter for OpenAi {
                 },
             )?,
         };
-        let profile = model_profile(
-            if self.chat {
-                ProviderKind::OpenAiChat
-            } else {
-                ProviderKind::OpenAiResponses
-            },
-            &model,
-            ttl,
-        )?;
+        let kind = if self.chat {
+            ProviderKind::OpenAiChat
+        } else {
+            ProviderKind::OpenAiResponses
+        };
+        let profile = model_profile(kind, &model, ttl)
+            .unwrap_or_else(|_| unconfigured_profile(&model, ttl.unwrap_or(1800)));
         Ok(RequestFacts {
-            provider: if self.chat {
-                ProviderKind::OpenAiChat
-            } else {
-                ProviderKind::OpenAiResponses
-            },
+            provider: kind,
             model,
             session_id,
             stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),

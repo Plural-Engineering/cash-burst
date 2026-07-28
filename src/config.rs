@@ -1,5 +1,72 @@
+use crate::model::{ModelProfile, ProviderKind};
 use serde::Deserialize;
-use std::{net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEconomics {
+    pub provider: String,
+    pub model: String,
+    pub input_micro_usd_per_million_tokens: i64,
+    pub output_micro_usd_per_million_tokens: i64,
+    pub cache_read_micro_usd_per_million_tokens: i64,
+    pub cache_write_micro_usd_per_million_tokens: i64,
+    pub minimum_cacheable_tokens: i64,
+    pub expected_output_tokens: i64,
+    pub expected_resume_cache_reads: i64,
+    pub required_savings_micro_usd: i64,
+    pub safety_margin_micro_usd: i64,
+}
+impl ModelEconomics {
+    fn kind(&self) -> Result<ProviderKind, String> {
+        match self.provider.as_str() {
+            "openai" => Ok(ProviderKind::OpenAiResponses),
+            "anthropic" => Ok(ProviderKind::AnthropicMessages),
+            _ => Err("model profile provider must be openai or anthropic".into()),
+        }
+    }
+    fn validate(&self) -> Result<(), String> {
+        if self.model.is_empty()
+            || [
+                self.input_micro_usd_per_million_tokens,
+                self.output_micro_usd_per_million_tokens,
+                self.cache_read_micro_usd_per_million_tokens,
+                self.cache_write_micro_usd_per_million_tokens,
+                self.minimum_cacheable_tokens,
+                self.expected_output_tokens,
+                self.expected_resume_cache_reads,
+                self.required_savings_micro_usd,
+                self.safety_margin_micro_usd,
+            ]
+            .iter()
+            .any(|x| *x < 0)
+        {
+            return Err("model economics fields must be non-negative and model non-empty".into());
+        }
+        if self.minimum_cacheable_tokens == 0
+            || self.expected_output_tokens == 0
+            || self.expected_resume_cache_reads == 0
+        {
+            return Err("model economics token and resume bounds must be positive".into());
+        }
+        self.kind()?;
+        Ok(())
+    }
+    fn profile(&self, ttl_secs: u64) -> ModelProfile {
+        ModelProfile {
+            name: format!("{}:{}", self.provider, self.model),
+            ttl_secs,
+            minimum_cacheable_tokens: self.minimum_cacheable_tokens,
+            input_micro_usd_per_million_tokens: self.input_micro_usd_per_million_tokens,
+            output_micro_usd_per_million_tokens: self.output_micro_usd_per_million_tokens,
+            cache_read_micro_usd_per_million_tokens: self.cache_read_micro_usd_per_million_tokens,
+            cache_write_micro_usd_per_million_tokens: self.cache_write_micro_usd_per_million_tokens,
+            expected_output_tokens: self.expected_output_tokens,
+            expected_resume_cache_reads: self.expected_resume_cache_reads,
+            required_savings_micro_usd: self.required_savings_micro_usd,
+            safety_margin_micro_usd: self.safety_margin_micro_usd,
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: String,
@@ -13,6 +80,7 @@ pub struct Config {
     pub safety_margin_anthropic_secs: u64,
     pub recent_turns: usize,
     pub sse_partial_event_limit: usize,
+    pub model_economics: BTreeMap<(ProviderKind, String), ModelEconomics>,
     openai_ttl_explicit: bool,
     anthropic_ttl_explicit: bool,
 }
@@ -30,6 +98,7 @@ impl Default for Config {
             safety_margin_anthropic_secs: 30,
             recent_turns: 2,
             sse_partial_event_limit: 256 * 1024,
+            model_economics: BTreeMap::new(),
             openai_ttl_explicit: false,
             anthropic_ttl_explicit: false,
         }
@@ -53,6 +122,9 @@ impl Config {
         if self.sse_partial_event_limit == 0 {
             return Err("SSE partial event limit must be positive".into());
         }
+        for value in self.model_economics.values() {
+            value.validate()?;
+        }
         if self.openai_ttl_secs <= self.safety_margin_openai_secs
             || self.anthropic_ttl_secs <= self.safety_margin_anthropic_secs
         {
@@ -67,6 +139,45 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn model_economics_is_strict_and_overrides_only_by_provider_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash-burst.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[model_economics]]
+provider = "openai"
+model = "private-model"
+input_micro_usd_per_million_tokens = 1000000
+output_micro_usd_per_million_tokens = 2000000
+cache_read_micro_usd_per_million_tokens = 100000
+cache_write_micro_usd_per_million_tokens = 1250000
+minimum_cacheable_tokens = 10
+expected_output_tokens = 10
+expected_resume_cache_reads = 2
+required_savings_micro_usd = 1
+safety_margin_micro_usd = 1
+"#,
+        )
+        .unwrap();
+        let c = Config::load(Some(&path)).unwrap();
+        assert_eq!(
+            c.model_profile(ProviderKind::OpenAiResponses, "private-model", 12)
+                .unwrap()
+                .ttl_secs,
+            12
+        );
+        assert!(
+            c.model_profile(ProviderKind::AnthropicMessages, "private-model", 12)
+                .is_err()
+        );
     }
 }
 
@@ -94,6 +205,8 @@ struct FileConfig {
     safety_margin_anthropic_secs: Option<u64>,
     recent_turns: Option<usize>,
     sse_partial_event_limit: Option<usize>,
+    #[serde(default, alias = "models")]
+    model_economics: Vec<ModelEconomics>,
 }
 impl Config {
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
@@ -135,6 +248,13 @@ impl Config {
             }
             if let Some(v) = f.sse_partial_event_limit {
                 c.sse_partial_event_limit = v;
+            }
+            for model in f.model_economics {
+                model.validate()?;
+                let key = (model.kind()?, model.model.clone());
+                if c.model_economics.insert(key, model).is_some() {
+                    return Err("duplicate model economics profile".into());
+                }
             }
         }
         if let Ok(v) = std::env::var("CASH_BURST_LISTEN") {
@@ -185,5 +305,24 @@ impl Config {
             crate::model::ProviderKind::OpenAiResponses
             | crate::model::ProviderKind::OpenAiChat => self.openai_ttl_explicit,
         }
+    }
+    pub fn model_profile(
+        &self,
+        provider: ProviderKind,
+        model: &str,
+        ttl_secs: u64,
+    ) -> Result<ModelProfile, String> {
+        let key = (
+            if matches!(provider, ProviderKind::OpenAiChat) {
+                ProviderKind::OpenAiResponses
+            } else {
+                provider
+            },
+            model.to_owned(),
+        );
+        if let Some(profile) = self.model_economics.get(&key) {
+            return Ok(profile.profile(ttl_secs));
+        }
+        crate::provider::model_profile(provider, model, Some(ttl_secs))
     }
 }

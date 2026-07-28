@@ -1,5 +1,6 @@
 use super::{
     ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, ttl_seconds,
+    unconfigured_profile,
 };
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage};
 use http::HeaderMap;
@@ -27,7 +28,8 @@ impl ProviderAdapter for Anthropic {
             }
         }
         let ttl = ttls.into_iter().flatten().min();
-        let profile = model_profile(ProviderKind::AnthropicMessages, &model, ttl)?;
+        let profile = model_profile(ProviderKind::AnthropicMessages, &model, ttl)
+            .unwrap_or_else(|_| unconfigured_profile(&model, ttl.unwrap_or(300)));
         Ok(RequestFacts {
             provider: ProviderKind::AnthropicMessages,
             model,

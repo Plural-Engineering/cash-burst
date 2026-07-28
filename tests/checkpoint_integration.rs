@@ -1,5 +1,5 @@
 use cash_burst::{
-    checkpoint::{economic_gate, validate},
+    checkpoint::{economic_decision, economic_gate, validate},
     model::{Artifact, Checkpoint},
 };
 #[test]
@@ -22,4 +22,26 @@ fn gate_and_schema_are_strict() {
     assert!(validate(&b, 1024, 32).is_ok());
     let bad=b"{\"facts\":[],\"decisions\":[],\"constraints\":[],\"open_tasks\":[],\"artifacts\":[],\"recent_context\":\"Bearer fake\"}";
     assert!(validate(bad, 1024, 32).is_err());
+}
+#[test]
+fn economics_breakdown_is_deterministic_and_fails_closed_on_overflow() {
+    let mut profile = cash_burst::provider::model_profile(
+        cash_burst::model::ProviderKind::OpenAiResponses,
+        "gpt-5.6-terra",
+        None,
+    )
+    .unwrap();
+    profile.expected_output_tokens = 1;
+    profile.expected_resume_cache_reads = 2;
+    profile.required_savings_micro_usd = 1;
+    profile.safety_margin_micro_usd = 1;
+    let decision = economic_decision(10_000, &profile).unwrap();
+    assert!(decision.estimated);
+    assert_eq!(
+        decision.total_savings_micro_usd,
+        decision.per_resume_savings_micro_usd * 2
+    );
+    assert!(decision.accepted);
+    profile.expected_resume_cache_reads = i64::MAX;
+    assert!(economic_decision(i64::MAX, &profile).is_none());
 }

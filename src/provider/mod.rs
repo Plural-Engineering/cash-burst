@@ -36,41 +36,59 @@ pub fn model_profile(
     ttl_override: Option<u64>,
 ) -> Result<ModelProfile, String> {
     let profile = match (kind, model) {
-        (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-5.6") => ModelProfile {
-            name: "openai:gpt-5.6",
-            ttl_secs: 1800,
-            minimum_cacheable_tokens: 1024,
-            input_micro_usd_per_token: 2_500_000,
-            output_micro_usd_per_token: 15_000_000,
-            cache_read_micro_usd_per_token: 625_000,
-            cache_write_micro_usd_per_token: 3_125_000,
-        },
+        (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-5.6-terra") => {
+            ModelProfile {
+                name: "openai:gpt-5.6-terra".into(),
+                ttl_secs: 1800,
+                minimum_cacheable_tokens: 1024,
+                input_micro_usd_per_million_tokens: 2_500_000,
+                output_micro_usd_per_million_tokens: 15_000_000,
+                cache_read_micro_usd_per_million_tokens: 250_000,
+                cache_write_micro_usd_per_million_tokens: 3_125_000,
+                expected_output_tokens: 1024,
+                expected_resume_cache_reads: 1,
+                required_savings_micro_usd: 0,
+                safety_margin_micro_usd: 0,
+            }
+        }
         (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-4.1") => ModelProfile {
-            name: "openai:gpt-4.1",
+            name: "openai:gpt-4.1".into(),
             ttl_secs: 600,
             minimum_cacheable_tokens: 1024,
-            input_micro_usd_per_token: 2_000_000,
-            output_micro_usd_per_token: 8_000_000,
-            cache_read_micro_usd_per_token: 500_000,
-            cache_write_micro_usd_per_token: 2_500_000,
+            input_micro_usd_per_million_tokens: 2_000_000,
+            output_micro_usd_per_million_tokens: 8_000_000,
+            cache_read_micro_usd_per_million_tokens: 500_000,
+            cache_write_micro_usd_per_million_tokens: 2_500_000,
+            expected_output_tokens: 1024,
+            expected_resume_cache_reads: 1,
+            required_savings_micro_usd: 0,
+            safety_margin_micro_usd: 0,
         },
         (ProviderKind::AnthropicMessages, "claude-sonnet-4-20250514") => ModelProfile {
-            name: "anthropic:claude-sonnet-4",
+            name: "anthropic:claude-sonnet-4".into(),
             ttl_secs: 300,
             minimum_cacheable_tokens: 1024,
-            input_micro_usd_per_token: 3_000_000,
-            output_micro_usd_per_token: 15_000_000,
-            cache_read_micro_usd_per_token: 300_000,
-            cache_write_micro_usd_per_token: 3_750_000,
+            input_micro_usd_per_million_tokens: 3_000_000,
+            output_micro_usd_per_million_tokens: 15_000_000,
+            cache_read_micro_usd_per_million_tokens: 300_000,
+            cache_write_micro_usd_per_million_tokens: 3_750_000,
+            expected_output_tokens: 1024,
+            expected_resume_cache_reads: 1,
+            required_savings_micro_usd: 0,
+            safety_margin_micro_usd: 0,
         },
         (ProviderKind::AnthropicMessages, "claude-opus-4-20250514") => ModelProfile {
-            name: "anthropic:claude-opus-4",
+            name: "anthropic:claude-opus-4".into(),
             ttl_secs: 300,
             minimum_cacheable_tokens: 1024,
-            input_micro_usd_per_token: 15_000_000,
-            output_micro_usd_per_token: 75_000_000,
-            cache_read_micro_usd_per_token: 1_500_000,
-            cache_write_micro_usd_per_token: 18_750_000,
+            input_micro_usd_per_million_tokens: 15_000_000,
+            output_micro_usd_per_million_tokens: 75_000_000,
+            cache_read_micro_usd_per_million_tokens: 1_500_000,
+            cache_write_micro_usd_per_million_tokens: 18_750_000,
+            expected_output_tokens: 1024,
+            expected_resume_cache_reads: 1,
+            required_savings_micro_usd: 0,
+            safety_margin_micro_usd: 0,
         },
         _ => return Err("unknown model requires an explicit configured profile".into()),
     };
@@ -78,6 +96,23 @@ pub fn model_profile(
         ttl_secs: ttl_override.unwrap_or(profile.ttl_secs),
         ..profile
     })
+}
+/// Only used while decoding a request; `Config::model_profile` replaces this
+/// before any upstream request or economic decision is made.
+pub(crate) fn unconfigured_profile(model: &str, ttl_secs: u64) -> ModelProfile {
+    ModelProfile {
+        name: format!("unconfigured:{model}"),
+        ttl_secs,
+        minimum_cacheable_tokens: 1,
+        input_micro_usd_per_million_tokens: 0,
+        output_micro_usd_per_million_tokens: 0,
+        cache_read_micro_usd_per_million_tokens: 0,
+        cache_write_micro_usd_per_million_tokens: 0,
+        expected_output_tokens: 1,
+        expected_resume_cache_reads: 1,
+        required_savings_micro_usd: 0,
+        safety_margin_micro_usd: 0,
+    }
 }
 pub(crate) fn estimated_tokens(value: &Value) -> i64 {
     // Named conservative estimator; exact provider tokenizers are unavailable in this binary.

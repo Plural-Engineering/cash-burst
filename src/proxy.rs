@@ -1,6 +1,6 @@
 //! Loopback reverse proxy. Streaming bodies are forwarded byte-for-byte.
 use crate::{
-    checkpoint::{checkpoint_cost_micro_usd, economic_gate, validate},
+    checkpoint::{checkpoint_cost_micro_usd, economic_decision, validate},
     config::Config,
     model::{RequestFacts, Usage},
     provider::{adapter, kind_for_path},
@@ -136,6 +136,13 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         facts.ttl_secs = configured_ttl;
         facts.profile.ttl_secs = configured_ttl;
     }
+    facts.profile = match state
+        .config
+        .model_profile(facts.provider, &facts.model, facts.ttl_secs)
+    {
+        Ok(profile) => profile,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
     facts.recent_turns = state.config.recent_turns;
     state.scheduler.cancel(&facts.session_id).await;
     if !state.persistence_healthy.load(Ordering::Acquire) {
@@ -309,41 +316,10 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         return;
     };
     let profile = &facts.profile;
-    let estimated_checkpoint_cost = checkpoint_cost_micro_usd(
-        &Usage {
-            output_tokens: 1024,
-            cache_read_tokens: facts.cacheable_prefix_tokens,
-            cache_write_tokens: facts.cacheable_prefix_tokens,
-            ..Usage::default()
-        },
-        profile,
-    )
-    .unwrap_or(i64::MAX);
-    let estimated_resume_savings = checkpoint_cost_micro_usd(
-        &Usage {
-            input_tokens: facts.cacheable_prefix_tokens,
-            ..Usage::default()
-        },
-        profile,
-    )
-    .and_then(|full| {
-        checkpoint_cost_micro_usd(
-            &Usage {
-                cache_read_tokens: facts.cacheable_prefix_tokens,
-                ..Usage::default()
-            },
-            profile,
-        )
-        .and_then(|cached| full.checked_sub(cached))
-    })
-    .unwrap_or(0);
-    if !economic_gate(
-        estimated_checkpoint_cost,
-        estimated_resume_savings,
-        1,
-        facts.cacheable_prefix_tokens,
-        profile.minimum_cacheable_tokens,
-    ) {
+    let Some(decision) = economic_decision(facts.cacheable_prefix_tokens, profile) else {
+        return;
+    };
+    if !decision.accepted {
         return;
     }
     let provider = adapter(facts.provider, state.codex_identity);
@@ -401,7 +377,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     event.event_kind = "checkpoint".into();
     event.outcome = "success".into();
     event.checkpoint_cost_micro_usd = cost;
-    event.pricing_profile_version = profile.name.into();
+    event.pricing_profile_version = profile.name.clone();
     let created_at = now_secs();
     let Some((leased_facts, _)) = state.sessions.reserve_activation(&id, generation).await else {
         return;
