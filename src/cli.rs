@@ -514,10 +514,22 @@ async fn serve_daemon(json: bool) -> i32 {
         }
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
+    let sessions = match SessionRegistry::with_limits(config.max_sessions, config.max_session_bytes)
+    {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            return output(
+                json,
+                &error,
+                serde_json::json!({"schema_version":1,"healthy":false,"error":"configuration"}),
+                ExitCode::Config.code(),
+            );
+        }
+    };
     let state = ProxyState {
         config,
         client: reqwest::Client::new(),
-        sessions: SessionRegistry::default(),
+        sessions,
         scheduler: Scheduler::default(),
         store,
         shutdown: shutdown.clone(),
