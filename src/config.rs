@@ -185,10 +185,30 @@ fn default_state_dir() -> PathBuf {
     std::env::var_os("CASH_BURST_STATE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join("cash-burst")
+            #[cfg(target_os = "macos")]
+            {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/Users/Shared"))
+                    .join("Library/Application Support/cash-burst")
+            }
+            #[cfg(target_os = "windows")]
+            {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("C:\\ProgramData"))
+                    .join("CashBurst")
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                std::env::var_os("XDG_STATE_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state"))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("/var/tmp"))
+                    .join("cash-burst")
+            }
         })
 }
 

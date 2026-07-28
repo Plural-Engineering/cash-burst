@@ -1,22 +1,20 @@
-//! The managed block is intentionally appended: it leaves every pre-existing TOML
-//! byte (including comments and ordering) untouched, and gives uninstall a precise
-//! ownership boundary without a lossy TOML reformatter.
+//! Minimal TOML edits through `toml_edit`: comments, ordering and all unrelated
+//! fields stay intact. The receipt records only the exact fields we own.
 use super::IntegrationPlan;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+use toml_edit::{DocumentMut, Item, Table, value};
 
-const BEGIN: &str = "# cash-burst managed begin";
-const END: &str = "# cash-burst managed end";
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Receipt {
     pub config: PathBuf,
     pub backup: PathBuf,
-    pub managed: String,
+    pub prior_model_provider: Option<String>,
+    pub owned_model_provider: String,
+    pub provider_existed: bool,
 }
-
 pub fn plan(base_url: &str) -> Result<IntegrationPlan, String> {
     loopback(base_url)?;
     Ok(IntegrationPlan {
@@ -24,79 +22,104 @@ pub fn plan(base_url: &str) -> Result<IntegrationPlan, String> {
         reversible: true,
     })
 }
-
 pub fn config_path(home: Option<&Path>) -> PathBuf {
     home.map(PathBuf::from)
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
-        .unwrap_or_else(|| std::env::temp_dir().join("codex"))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+        .unwrap_or_else(|| PathBuf::from(".codex"))
         .join("config.toml")
 }
-
-pub fn render_existing(existing: &str, base_url: &str) -> Result<String, String> {
-    loopback(base_url)?;
-    toml::from_str::<toml::Value>(existing).map_err(|_| "invalid existing Codex TOML")?;
-    if existing.contains(BEGIN) {
-        return Err(
-            "Cash Burst Codex integration already managed; uninstall first or rerun install".into(),
-        );
-    }
-    Ok(format!(
-        "{}{}{}\n[model_providers.cash_burst]\nname = \"Cash Burst\"\nbase_url = \"{}\"\nwire_api = \"responses\"\nprompt_cache_key_identity = true\n{}\n",
-        existing,
-        if existing.is_empty() || existing.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        },
-        BEGIN,
-        base_url.replace('"', "\\\""),
-        END
-    ))
+fn parse(existing: &str) -> Result<DocumentMut, String> {
+    existing
+        .parse::<DocumentMut>()
+        .map_err(|_| "invalid existing Codex TOML".into())
 }
-
+pub fn render_existing(existing: &str, base_url: &str) -> Result<String, String> {
+    let mut doc = parse(existing)?;
+    edit(&mut doc, base_url)?;
+    Ok(doc.to_string())
+}
+fn edit(doc: &mut DocumentMut, base_url: &str) -> Result<(Option<String>, bool), String> {
+    loopback(base_url)?;
+    let prior = doc
+        .get("model_provider")
+        .and_then(Item::as_str)
+        .map(str::to_owned);
+    let existed = doc
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .is_some_and(|t| t.contains_key("cash_burst"));
+    if existed {
+        return Err("Cash Burst model provider already exists; refusing to overwrite it".into());
+    }
+    doc["model_provider"] = value("cash_burst");
+    if doc.get("model_providers").is_none() {
+        doc["model_providers"] = Item::Table(Table::new());
+    } else if !doc["model_providers"].is_table() {
+        return Err("model_providers must be a TOML table".into());
+    }
+    let mut provider = Table::new();
+    provider["name"] = value("Cash Burst");
+    provider["base_url"] = value(base_url);
+    provider["wire_api"] = value("responses");
+    provider["prompt_cache_key_identity"] = value(true);
+    doc["model_providers"]["cash_burst"] = Item::Table(provider);
+    Ok((prior, existed))
+}
 pub fn apply(path: &Path, base_url: &str) -> Result<Receipt, String> {
     let old = if path.exists() {
         fs::read_to_string(path).map_err(|_| "unable to read Codex config")?
     } else {
         String::new()
     };
-    let new = render_existing(&old, base_url)?;
+    let mut doc = parse(&old)?;
+    let (prior, existed) = edit(&mut doc, base_url)?;
     let parent = path.parent().ok_or("Codex config has no parent")?;
     fs::create_dir_all(parent).map_err(|_| "unable to create Codex config directory")?;
     let backup = path.with_extension("cash-burst.backup");
     if path.exists() {
-        fs::write(&backup, &old).map_err(|_| "unable to backup Codex config")?;
-        secure(&backup)?;
+        atomic_write(&backup, old.as_bytes())?;
     }
-    atomic_write(path, new.as_bytes())?;
-    let managed = new[new.find(BEGIN).ok_or("managed block missing")?..].to_owned();
+    atomic_write(path, doc.to_string().as_bytes())?;
     Ok(Receipt {
         config: path.into(),
         backup,
-        managed,
+        prior_model_provider: prior,
+        owned_model_provider: "cash_burst".into(),
+        provider_existed: existed,
     })
 }
-
-/// Refuse to delete a user-modified managed block.  This protects edits made after installation.
 pub fn restore(receipt: &Receipt) -> Result<(), String> {
     let current = fs::read_to_string(&receipt.config).map_err(|_| "unable to read Codex config")?;
-    if !current.ends_with(&receipt.managed) {
-        return Err("Codex config changed after install; refusing to overwrite user edits".into());
+    let mut doc = parse(&current)?;
+    if doc.get("model_provider").and_then(Item::as_str)
+        != Some(receipt.owned_model_provider.as_str())
+    {
+        return Err(
+            "Codex model_provider changed after install; refusing to overwrite user edits".into(),
+        );
     }
-    let restored = &current[..current.len() - receipt.managed.len()];
-    atomic_write(&receipt.config, restored.as_bytes())?;
-    Ok(())
-}
-pub fn atomic_backup(path: &Path) -> Result<(), String> {
-    if path.exists() {
-        let backup = path.with_extension("cash-burst.backup");
-        fs::copy(path, &backup).map_err(|_| "unable to backup Codex config")?;
-        secure(&backup)?;
+    if doc
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .is_none_or(|t| !t.contains_key("cash_burst"))
+    {
+        return Err(
+            "Cash Burst provider changed after install; refusing to overwrite user edits".into(),
+        );
     }
-    Ok(())
+    doc["model_providers"]
+        .as_table_like_mut()
+        .ok_or("invalid model_providers")?
+        .remove("cash_burst");
+    match &receipt.prior_model_provider {
+        Some(v) => doc["model_provider"] = value(v.clone()),
+        None => {
+            doc.remove("model_provider");
+        }
+    }
+    atomic_write(&receipt.config, doc.to_string().as_bytes())
 }
-
 fn loopback(url: &str) -> Result<(), String> {
     if url.starts_with("http://127.") || url.starts_with("http://[::1]") {
         Ok(())

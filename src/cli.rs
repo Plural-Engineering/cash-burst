@@ -7,6 +7,8 @@ use crate::{
 };
 use clap::{Parser, Subcommand};
 use std::{
+    fs,
+    net::TcpStream,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -93,6 +95,24 @@ fn root() -> PathBuf {
 fn receipt_path() -> PathBuf {
     root().join("install-receipt.json")
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Receipt {
+    schema_version: u32,
+    service: service::InstallReceipt,
+    codex: codex::Receipt,
+}
+fn write_receipt(receipt: &Receipt) -> Result<(), String> {
+    let path = receipt_path();
+    let parent = path.parent().ok_or("invalid receipt path")?;
+    fs::create_dir_all(parent).map_err(|_| "unable to create receipt directory")?;
+    let temporary = path.with_extension("new");
+    fs::write(
+        &temporary,
+        serde_json::to_vec(receipt).map_err(|_| "unable to encode installation receipt")?,
+    )
+    .map_err(|_| "unable to write installation receipt")?;
+    fs::rename(temporary, path).map_err(|_| "unable to commit installation receipt".to_owned())
+}
 fn install(json: bool, clients: Vec<String>) -> i32 {
     if clients.iter().any(|c| c != "codex") {
         return output(
@@ -133,6 +153,7 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
     let integration = match codex::apply(&config, "http://127.0.0.1:8787") {
         Ok(x) => x,
         Err(e) => {
+            let _ = service::uninstall(&receipt, false, &RealExecutor);
             return output(
                 json,
                 &e,
@@ -141,11 +162,15 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
             );
         }
     };
-    let data = serde_json::json!({"binary":receipt.binary,"service":receipt.service,"key":receipt.key,"database":receipt.database,"codex_config":integration.config,"codex_backup":integration.backup,"codex_managed":integration.managed});
-    if let Err(_) = std::fs::write(
-        receipt_path(),
-        serde_json::to_vec(&data).unwrap_or_default(),
-    ) {
+    if write_receipt(&Receipt {
+        schema_version: 1,
+        service: receipt.clone(),
+        codex: integration.clone(),
+    })
+    .is_err()
+    {
+        let _ = codex::restore(&integration);
+        let _ = service::uninstall(&receipt, false, &RealExecutor);
         return output(
             json,
             "unable to write installation receipt",
@@ -161,7 +186,7 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
     )
 }
 fn uninstall(json: bool, purge: bool) -> i32 {
-    let value: serde_json::Value = match std::fs::read(receipt_path())
+    let receipt: Receipt = match std::fs::read(receipt_path())
         .ok()
         .and_then(|x| serde_json::from_slice(&x).ok())
     {
@@ -175,54 +200,15 @@ fn uninstall(json: bool, purge: bool) -> i32 {
             );
         }
     };
-    let path = |name: &str| {
-        value
-            .get(name)
-            .and_then(|x| x.as_str())
-            .map(PathBuf::from)
-            .ok_or("invalid installation receipt")
-    };
-    let receipt = match (
-        path("binary"),
-        path("service"),
-        path("key"),
-        path("database"),
-    ) {
-        (Ok(binary), Ok(service), Ok(key), Ok(database)) => service::InstallReceipt {
-            binary,
-            service,
-            key,
-            database,
-        },
-        _ => {
-            return output(
-                json,
-                "invalid installation receipt",
-                serde_json::json!({"schema_version":1,"error":"receipt_invalid"}),
-                ExitCode::Config.code(),
-            );
-        }
-    };
-    let integration = match (
-        path("codex_config"),
-        path("codex_backup"),
-        value.get("codex_managed").and_then(|x| x.as_str()),
-    ) {
-        (Ok(config), Ok(backup), Some(managed)) => codex::Receipt {
-            config,
-            backup,
-            managed: managed.into(),
-        },
-        _ => {
-            return output(
-                json,
-                "invalid installation receipt",
-                serde_json::json!({"schema_version":1,"error":"receipt_invalid"}),
-                ExitCode::Config.code(),
-            );
-        }
-    };
-    if let Err(e) = codex::restore(&integration) {
+    if receipt.schema_version != 1 || service::validate_receipt(&receipt.service).is_err() {
+        return output(
+            json,
+            "invalid installation receipt",
+            serde_json::json!({"schema_version":1,"error":"receipt_invalid"}),
+            ExitCode::Config.code(),
+        );
+    }
+    if let Err(e) = codex::restore(&receipt.codex) {
         return output(
             json,
             &e,
@@ -230,7 +216,7 @@ fn uninstall(json: bool, purge: bool) -> i32 {
             ExitCode::Integration.code(),
         );
     }
-    if let Err(e) = service::uninstall(&receipt, purge, &RealExecutor) {
+    if let Err(e) = service::uninstall(&receipt.service, purge, &RealExecutor) {
         return output(
             json,
             &e,
@@ -238,7 +224,7 @@ fn uninstall(json: bool, purge: bool) -> i32 {
             ExitCode::Config.code(),
         );
     }
-    let _ = std::fs::remove_file(receipt_path());
+    fs::remove_file(receipt_path()).map_err(|_| ()).ok();
     output(
         json,
         if purge {
@@ -276,6 +262,11 @@ fn daemon(json: bool) -> i32 {
 }
 fn status(json: bool) -> i32 {
     let installed = receipt_path().exists();
+    let loopback = TcpStream::connect_timeout(
+        &"127.0.0.1:8787".parse().unwrap(),
+        std::time::Duration::from_millis(100),
+    )
+    .is_ok();
     output(
         json,
         if installed {
@@ -283,8 +274,8 @@ fn status(json: bool) -> i32 {
         } else {
             "Cash Burst is not installed."
         },
-        serde_json::json!({"schema_version":1,"installed":installed,"daemon":"unverified"}),
-        if installed {
+        serde_json::json!({"schema_version":1,"installed":installed,"loopback_healthy":loopback}),
+        if installed && loopback {
             0
         } else {
             ExitCode::DaemonUnavailable.code()
@@ -363,7 +354,13 @@ fn doctor(json: bool) -> i32 {
     let key = root().join("install.key");
     let db = root().join("metrics.sqlite");
     let config = codex::config_path(None);
-    let healthy = installed && key.exists() && db.exists() && config.exists();
+    let loopback = TcpStream::connect_timeout(
+        &"127.0.0.1:8787".parse().unwrap(),
+        std::time::Duration::from_millis(100),
+    )
+    .is_ok();
+    let migrations = Store::open(&db).is_ok();
+    let healthy = installed && key.exists() && migrations && config.exists() && loopback;
     output(
         json,
         if healthy {
@@ -371,7 +368,7 @@ fn doctor(json: bool) -> i32 {
         } else {
             "Cash Burst is not installed or incomplete; run: npx -y cash-burst install --client codex"
         },
-        serde_json::json!({"schema_version":1,"healthy":healthy,"installed":installed,"key_present":key.exists(),"database_present":db.exists(),"codex_config_present":config.exists()}),
+        serde_json::json!({"schema_version":1,"healthy":healthy,"installed":installed,"key_present":key.exists(),"database_healthy":migrations,"loopback_healthy":loopback,"codex_config_present":config.exists()}),
         if healthy {
             0
         } else {
@@ -401,8 +398,10 @@ fn parse_since(input: &str) -> Result<i64, String> {
         .map_err(|_| "--since must be Unix seconds, Nd, or Nh".into())
 }
 fn output(json: bool, human: &str, value: serde_json::Value, code: i32) -> i32 {
-    if json {
+    if json && (code == 0 || code == ExitCode::DaemonUnavailable.code()) {
         println!("{value}");
+    } else if json {
+        eprintln!("{value}");
     } else if code == 0 {
         println!("{human}");
     } else {

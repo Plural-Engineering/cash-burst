@@ -1,8 +1,8 @@
 use cash_burst::{
     integrations::codex,
     service::{
-        CommandExecutor, InstallContext, ServiceManager, install, linux::Linux, macos::Macos,
-        uninstall, windows::Windows,
+        CommandExecutor, InstallContext, InstallReceipt, ServiceManager, install, linux::Linux,
+        macos::Macos, uninstall, validate_receipt, windows::Windows,
     },
 };
 use std::{
@@ -69,10 +69,11 @@ fn every_platform_plan_escapes_hostile_path() {
             .contains("\"/a b\"")
     );
     assert!(
-        Windows::plan_install("a&b")
+        Windows::plan_install("C:\\a&b")
             .unwrap()
-            .contents
-            .contains("&amp;")
+            .commands
+            .join(" ")
+            .contains("C:\\a&b")
     );
 }
 #[test]
@@ -99,4 +100,32 @@ fn codex_preserves_unowned_bytes_and_refuses_conflict() {
     assert!(changed.starts_with(old));
     assert!(changed.contains("prompt_cache_key_identity"));
     assert!(codex::render_existing("broken = [", "http://127.0.0.1:8787").is_err());
+}
+#[test]
+fn receipt_rejects_escape_and_symlink_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let receipt = InstallReceipt {
+        schema_version: 1,
+        root: root.path().into(),
+        binary: root.path().join("../outside"),
+        service: root.path().join("service"),
+        key: root.path().join("key"),
+        database: root.path().join("db"),
+    };
+    assert!(validate_receipt(&receipt).is_err());
+}
+#[test]
+fn codex_restores_only_owned_fields_without_touching_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "# keep\nmodel_provider = \"openai\"\nother = 7\n").unwrap();
+    let receipt = codex::apply(&path, "http://127.0.0.1:8787").unwrap();
+    let changed = std::fs::read_to_string(&path).unwrap();
+    assert!(changed.contains("model_provider = \"cash_burst\""));
+    assert!(changed.contains("# keep"));
+    codex::restore(&receipt).unwrap();
+    let restored = std::fs::read_to_string(&path).unwrap();
+    assert!(restored.contains("# keep"));
+    assert!(restored.contains("model_provider = \"openai\""));
+    assert!(restored.contains("other = 7"));
 }
