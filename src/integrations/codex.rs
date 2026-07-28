@@ -69,6 +69,7 @@ fn edit(doc: &mut DocumentMut, base_url: &str) -> Result<(Option<String>, String
     Ok((prior, owned))
 }
 pub fn apply(path: &Path, base_url: &str) -> Result<Receipt, String> {
+    reject_symlink_ancestors(path)?;
     let old = if path.exists() {
         fs::read_to_string(path).map_err(|_| "unable to read Codex config")?
     } else {
@@ -93,6 +94,7 @@ pub fn apply(path: &Path, base_url: &str) -> Result<Receipt, String> {
     })
 }
 pub fn restore(receipt: &Receipt) -> Result<(), String> {
+    reject_symlink_ancestors(&receipt.config)?;
     let current = fs::read_to_string(&receipt.config).map_err(|_| "unable to read Codex config")?;
     let mut doc = parse(&current)?;
     if doc.get("model_provider").and_then(Item::as_str)
@@ -127,6 +129,10 @@ pub fn restore(receipt: &Receipt) -> Result<(), String> {
 pub fn validate_receipt(receipt: &Receipt) -> Result<(), String> {
     if receipt.config != config_path(None) || receipt.owned_model_provider != "cash_burst" {
         return Err("invalid Codex integration receipt".into());
+    }
+    reject_symlink_ancestors(&receipt.config)?;
+    if receipt.backup != receipt.config.with_extension("cash-burst.backup") {
+        return Err("invalid Codex integration backup path".into());
     }
     let current = fs::read_to_string(&receipt.config).map_err(|_| "unable to read Codex config")?;
     let doc = parse(&current)?;
@@ -164,10 +170,35 @@ fn loopback(url: &str) -> Result<(), String> {
     }
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    reject_symlink_ancestors(path)?;
     let temp = path.with_extension("cash-burst.tmp");
     fs::write(&temp, bytes).map_err(|_| "unable to write Codex config")?;
     secure(&temp)?;
     fs::rename(temp, path).map_err(|_| "unable to commit Codex config")?;
+    Ok(())
+}
+
+fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or("Codex config has no parent")?;
+    let mut cursor = PathBuf::new();
+    for component in parent.components() {
+        cursor.push(component.as_os_str());
+        match fs::symlink_metadata(&cursor) {
+            // macOS exposes /tmp and /var as OS-owned compatibility links;
+            // they are not part of the caller-controlled config path.
+            Ok(metadata)
+                if metadata.file_type().is_symlink()
+                    && cursor != Path::new("/tmp")
+                    && cursor != Path::new("/var") =>
+            {
+                return Err("Codex config contains a symlink ancestor".into());
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("Codex config is a symlink".into());
+    }
     Ok(())
 }
 fn secure(path: &Path) -> Result<(), String> {

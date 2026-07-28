@@ -335,6 +335,7 @@ fn status(json: bool) -> i32 {
         r.schema_version == 1
             && service::validate_receipt(&r.service).is_ok()
             && codex::validate_receipt(&r.codex).is_ok()
+            && service::inspect_current(&r.service.binary).is_valid()
     });
     let loopback = Config::load(None).ok().is_some_and(|c| loopback_health(&c));
     output(
@@ -427,6 +428,7 @@ fn doctor(json: bool) -> i32 {
         r.schema_version == 1
             && service::validate_receipt(&r.service).is_ok()
             && codex::validate_receipt(&r.codex).is_ok()
+            && service::inspect_current(&r.service.binary).is_valid()
     });
     let key = root().join("install.key");
     let db = root().join("metrics.sqlite");

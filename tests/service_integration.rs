@@ -1,7 +1,8 @@
 use cash_burst::{
     integrations::codex,
     service::{
-        CommandExecutor, InstallContext, InstallReceipt, ServiceManager, install, linux::Linux,
+        CommandExecutor, Inspection, InstallContext, InstallReceipt, ServiceManager,
+        inspect_launchctl_print, inspect_systemd_show, inspect_task_xml, install, linux::Linux,
         macos::Macos, uninstall, validate_receipt, windows::Windows,
     },
 };
@@ -150,4 +151,65 @@ fn codex_tolerates_unrelated_edits_but_refuses_owned_value_changes() {
         .replace("http://127.0.0.1:8787", "http://127.0.0.1:9999");
     std::fs::write(&path, changed).unwrap();
     assert!(codex::restore(&receipt).is_err());
+}
+
+#[test]
+fn platform_inspectors_reject_foreign_registration_and_separate_absence() {
+    let binary = Path::new("/tmp/cash burst/bin/cash-burst");
+    assert_eq!(
+        inspect_systemd_show("LoadState=not-found\n", binary),
+        Inspection::NotFound
+    );
+    assert_eq!(
+        inspect_systemd_show(
+            "LoadState=loaded\nActiveState=active\nExecStart={ path=/tmp/cash burst/bin/cash-burst ; argv[]=daemon ; }\n",
+            binary,
+        ),
+        Inspection::Valid
+    );
+    assert!(matches!(
+        inspect_systemd_show(
+            "LoadState=loaded\nActiveState=active\nExecStart={ path=/tmp/other ; argv[]=daemon ; }\n",
+            binary
+        ),
+        Inspection::Invalid(_)
+    ));
+    assert_eq!(
+        inspect_launchctl_print("Could not find service", binary),
+        Inspection::NotFound
+    );
+    assert!(matches!(
+        inspect_launchctl_print(
+            "gui/501/com.cash-burst.daemon\nprogram = /tmp/other daemon\nstate = running",
+            binary
+        ),
+        Inspection::Invalid(_)
+    ));
+    assert_eq!(
+        inspect_task_xml(
+            "<Task><Actions><Exec><Command>/tmp/cash burst/bin/cash-burst</Command><Arguments>daemon</Arguments></Exec></Actions></Task>",
+            binary,
+            false
+        ),
+        Inspection::NotRunning
+    );
+    assert!(matches!(
+        inspect_task_xml(
+            "<Task><Actions><Exec><Command>C:\\other.exe</Command><Arguments>daemon</Arguments></Exec></Actions></Task>",
+            binary,
+            true
+        ),
+        Inspection::Invalid(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_refuses_symlink_ancestors() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let linked = dir.path().join("linked");
+    symlink(outside.path(), &linked).unwrap();
+    assert!(codex::apply(&linked.join("config.toml"), "http://127.0.0.1:8787").is_err());
 }

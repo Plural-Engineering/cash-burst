@@ -12,6 +12,145 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// The platform registration is deliberately inspected separately from the
+/// on-disk receipt: a valid file alone must never be treated as a running
+/// Cash Burst daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inspection {
+    NotFound,
+    NotRunning,
+    Valid,
+    Invalid(String),
+}
+
+impl Inspection {
+    pub fn is_valid(&self) -> bool {
+        matches!(self, Self::Valid)
+    }
+}
+
+/// Parse the stable `systemctl show` fields used by the Linux inspector.  It
+/// is public so every host can exercise the parser without a user service.
+pub fn inspect_systemd_show(output: &str, binary: &Path) -> Inspection {
+    let fields: std::collections::BTreeMap<_, _> = output
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    match fields.get("LoadState").copied() {
+        Some("not-found") | None => return Inspection::NotFound,
+        Some("loaded") => {}
+        Some(value) => return Inspection::Invalid(format!("systemd load state: {value}")),
+    }
+    let exec = fields.get("ExecStart").copied().unwrap_or_default();
+    if !exec.contains(&binary.display().to_string()) || !exec.contains("daemon") {
+        return Inspection::Invalid("systemd unit points at a foreign executable".into());
+    }
+    match fields.get("ActiveState").copied() {
+        Some("active") => Inspection::Valid,
+        Some("inactive") | Some("failed") => Inspection::NotRunning,
+        Some(value) => Inspection::Invalid(format!("systemd active state: {value}")),
+        None => Inspection::Invalid("systemd omitted active state".into()),
+    }
+}
+
+/// Parse `launchctl print` output conservatively.  A different program or a
+/// non-GUI domain is an invalid registration, not an absent daemon.
+pub fn inspect_launchctl_print(output: &str, binary: &Path) -> Inspection {
+    if output.contains("Could not find service") {
+        return Inspection::NotFound;
+    }
+    if !output.contains("com.cash-burst.daemon") || !output.contains("gui/") {
+        return Inspection::Invalid("launchd registration is not in the GUI domain".into());
+    }
+    if !output.contains(&binary.display().to_string()) || !output.contains("daemon") {
+        return Inspection::Invalid("launchd service points at a foreign executable".into());
+    }
+    if output.contains("state = running") || output.contains("pid =") {
+        Inspection::Valid
+    } else {
+        Inspection::NotRunning
+    }
+}
+
+/// Parse the XML returned by `schtasks /Query /XML`; no substring-only
+/// acceptance is allowed because a task named CashBurst may be user-owned.
+pub fn inspect_task_xml(xml: &str, binary: &Path, running: bool) -> Inspection {
+    if xml.trim().is_empty() {
+        return Inspection::NotFound;
+    }
+    let command = xml
+        .split_once("<Command>")
+        .and_then(|(_, x)| x.split_once("</Command>"))
+        .map(|(x, _)| x);
+    let arguments = xml
+        .split_once("<Arguments>")
+        .and_then(|(_, x)| x.split_once("</Arguments>"))
+        .map(|(x, _)| x);
+    match (command, arguments) {
+        (Some(command), Some(arguments))
+            if command == binary.display().to_string() && arguments.trim() == "daemon" =>
+        {
+            if running {
+                Inspection::Valid
+            } else {
+                Inspection::NotRunning
+            }
+        }
+        _ => Inspection::Invalid("Task Scheduler task points at a foreign executable".into()),
+    }
+}
+
+/// Inspect only the current host. Command failures are intentionally distinct
+/// from an unregistered service: they are permission/syntax failures.
+pub fn inspect_current(binary: &Path) -> Inspection {
+    #[cfg(target_os = "macos")]
+    {
+        let uid = match std::process::Command::new("id").arg("-u").output() {
+            Ok(x) if x.status.success() => String::from_utf8_lossy(&x.stdout).trim().to_owned(),
+            Ok(_) => return Inspection::Invalid("unable to determine GUI user domain".into()),
+            Err(e) => {
+                return Inspection::Invalid(format!("unable to determine GUI user domain: {e}"));
+            }
+        };
+        let domain = format!("gui/{uid}/com.cash-burst.daemon");
+        match std::process::Command::new("launchctl")
+            .args(["print", &domain])
+            .output()
+        {
+            Ok(x) => inspect_launchctl_print(&String::from_utf8_lossy(&x.stdout), binary),
+            Err(e) => Inspection::Invalid(format!("launchctl inspection failed: {e}")),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let xml = std::process::Command::new("schtasks.exe")
+            .args(["/Query", "/TN", "CashBurst", "/XML"])
+            .output();
+        match xml {
+            Ok(x) if !x.status.success() => Inspection::NotFound,
+            Ok(x) => inspect_task_xml(&String::from_utf8_lossy(&x.stdout), binary, false),
+            Err(e) => Inspection::Invalid(format!("Task Scheduler inspection failed: {e}")),
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let output = std::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "cash-burst.service",
+                "--property=LoadState",
+                "--property=ActiveState",
+                "--property=ExecStart",
+            ])
+            .output();
+        match output {
+            Ok(x) => inspect_systemd_show(&String::from_utf8_lossy(&x.stdout), binary),
+            Err(e) => Inspection::Invalid(format!("systemd inspection failed: {e}")),
+        }
+    }
+}
+
 static TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,10 +528,23 @@ pub fn install<E: CommandExecutor>(
         }
         journal.phase = "binary".into();
         durable_journal(&journal_path, &journal)?;
+        // Windows rename does not replace an existing file.  The owned backup
+        // is durable before this deletion, so recovery can restore either
+        // version after a crash on every supported platform.
+        if had_binary {
+            journal.phase = "removing-old-binary".into();
+            durable_journal(&journal_path, &journal)?;
+            executor.remove_file(&binary)?;
+        }
         executor.rename(&staged_binary, &binary)?;
         if !plan.contents.is_empty() {
             journal.phase = "service".into();
             durable_journal(&journal_path, &journal)?;
+            if had_service {
+                journal.phase = "removing-old-service".into();
+                durable_journal(&journal_path, &journal)?;
+                executor.remove_file(&service)?;
+            }
             executor.rename(&staged_service, &service)?;
         }
         if !had_key {
