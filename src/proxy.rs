@@ -87,6 +87,7 @@ pub fn forward_headers(headers: &HeaderMap) -> HeaderMap {
             && !matches!(
                 name.as_str(),
                 "x-cash-burst-session-id"
+                    | "host"
                     | "connection"
                     | "keep-alive"
                     | "proxy-authenticate"
@@ -770,12 +771,14 @@ impl Stream for Tee {
 
 #[cfg(test)]
 mod tests {
-    use super::{SseParser, estimates, upstream_client};
+    use super::{SseParser, estimates, forward_headers, upstream_client};
     use crate::{
         config::Config,
         model::{ProviderKind, RequestFacts},
         provider::model_profile,
     };
+    use axum::{Router, http::header::HOST, routing::post};
+    use std::sync::{Arc, Mutex};
     #[test]
     fn fragmented_crlf_and_eof_require_terminal_event() {
         let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 1024);
@@ -850,5 +853,54 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn forwarding_strips_inbound_host_so_reqwest_uses_upstream_authority() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
+        let observed_tx = Arc::new(Mutex::new(Some(observed_tx)));
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move |headers: http::HeaderMap| {
+                let observed_tx = observed_tx.clone();
+                async move {
+                    if let Some(observed_tx) = observed_tx.lock().unwrap().take() {
+                        let _ = observed_tx.send(
+                            headers
+                                .get(HOST)
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned),
+                        );
+                    }
+                    http::StatusCode::OK
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut inbound = http::HeaderMap::new();
+        inbound.insert(HOST, http::HeaderValue::from_static("proxy.invalid"));
+        let forwarded = forward_headers(&inbound);
+        assert!(!forwarded.contains_key(HOST));
+
+        let mut config = Config::default();
+        config.allow_private_upstreams = true;
+        config.upstream_allow_hosts = vec!["127.0.0.1".into()];
+        let base = format!("http://{address}");
+        let response = upstream_client(&base, &config)
+            .await
+            .unwrap()
+            .post(format!("{base}/v1/responses"))
+            .headers(forwarded)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(observed_rx.await.unwrap(), Some(address.to_string()));
+        server.abort();
     }
 }

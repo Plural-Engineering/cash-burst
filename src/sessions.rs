@@ -347,10 +347,21 @@ impl GenerationGuard {
     pub fn complete(mut self) -> CompletedGeneration {
         self.guard.active = false;
         CompletedGeneration {
-            id: self.id,
+            id: self.id.clone(),
             generation: self.generation,
             facts: self.guard.facts.clone(),
             headers: self.guard.headers.clone(),
+        }
+    }
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        // Every request path owns a guard.  Clearing only its own generation
+        // makes errors and client disconnects evictable without ever
+        // deactivating a newer request.
+        if self.guard.generation == self.generation {
+            self.guard.active = false;
         }
     }
 }
@@ -474,6 +485,25 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn abandoned_generation_becomes_evictable_at_capacity() {
+        let sessions = SessionRegistry::with_limits(1, 1024).unwrap();
+        let abandoned = sessions
+            .begin("abandoned".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        let generation = abandoned.generation();
+        drop(abandoned);
+
+        assert!(sessions.idle_at("abandoned", generation).await);
+        let replacement = sessions
+            .begin("replacement".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(replacement.generation(), 1);
+        assert!(sessions.current("abandoned").await.is_none());
     }
 
     #[tokio::test]
