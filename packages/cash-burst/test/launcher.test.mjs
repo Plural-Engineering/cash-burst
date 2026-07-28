@@ -8,9 +8,10 @@ import { args, assemble, assertFormat, verify } from '../../../scripts/build-npm
 import { publish } from '../../../scripts/publish-npm-packages.mjs';
 import { verifyReleaseMetadata } from '../../../scripts/verify-release-metadata.mjs';
 
-function elf(machine) { const b = Buffer.alloc(20); b.write('\x7fELF'); b[4] = 2; b[5] = 1; b.writeUInt16LE(machine, 18); return b; }
-function mach(cpu) { const b = Buffer.alloc(8); b.writeUInt32BE(0xcffaedfe); b.writeUInt32LE(cpu, 4); return b; }
-function pe(machine = 0x8664) { const b = Buffer.alloc(0x86); b.write('MZ'); b.writeUInt32LE(0x80, 0x3c); b.write('PE\0\0', 0x80); b.writeUInt16LE(machine, 0x84); return b; }
+function elf(machine) { const b = Buffer.alloc(120); b.write('\x7fELF'); b[4] = 2; b[5] = 1; b[6] = 1; b.writeUInt16LE(3, 16); b.writeUInt16LE(machine, 18); b.writeUInt32LE(1, 20); b.writeBigUInt64LE(64n, 32); b.writeUInt16LE(64, 52); b.writeUInt16LE(56, 54); b.writeUInt16LE(1, 56); return b; }
+function mach(cpu) { const b = Buffer.alloc(32); b.writeUInt32BE(0xcffaedfe); b.writeUInt32LE(cpu, 4); b.writeUInt32LE(2, 12); b.writeUInt32LE(0, 16); b.writeUInt32LE(0, 20); return b; }
+function fatMach(slices) { const header = 8 + slices.length * 20; const size = Math.max(header, ...slices.map(({ offset, data }) => offset + data.length)); const b = Buffer.alloc(size); b.writeUInt32BE(0xcafebabe); b.writeUInt32BE(slices.length, 4); for (const [i, slice] of slices.entries()) { const at = 8 + i * 20; b.writeUInt32BE(slice.cpu, at); b.writeUInt32BE(0, at + 4); b.writeUInt32BE(slice.offset, at + 8); b.writeUInt32BE(slice.data.length, at + 12); b.writeUInt32BE(slice.align, at + 16); slice.data.copy(b, slice.offset); } return b; }
+function pe(machine = 0x8664) { const b = Buffer.alloc(0x400); const offset = 0x80; const optional = offset + 24; const section = optional + 112; b.write('MZ'); b.writeUInt32LE(offset, 0x3c); b.write('PE\0\0', offset); b.writeUInt16LE(machine, offset + 4); b.writeUInt16LE(1, offset + 6); b.writeUInt16LE(112, offset + 20); b.writeUInt16LE(0x0002, offset + 22); b.writeUInt16LE(0x20b, optional); b.writeUInt32LE(0x1000, optional + 16); b.writeUInt32LE(0x2000, optional + 56); b.writeUInt32LE(0x200, optional + 60); b.writeUInt32LE(0x200, section + 16); b.writeUInt32LE(0x200, section + 20); return b; }
 function binary(temp, name, contents) { const file = path.join(temp, name); writeFileSync(file, contents); return file; }
 
 test('maps every supported OS, CPU, and libc combination', () => {
@@ -90,7 +91,7 @@ test('checksum verification rejects modified tarballs', () => {
   assert.throws(() => verify(out), /checksum mismatch/);
 });
 
-test('assembler rejects corrupt and wrong-architecture Mach-O, ELF, and PE fixtures', () => {
+test('assembler structurally validates Mach-O, ELF, and PE fixtures', () => {
   const temp = mkdtempSync(path.join(tmpdir(), 'cash-burst formats '));
   const cases = [
     ['aarch64-apple-darwin', mach(0x0100000c), mach(0x01000007)],
@@ -105,9 +106,25 @@ test('assembler rejects corrupt and wrong-architecture Mach-O, ELF, and PE fixtu
     assert.throws(() => assertFormat(binary(temp, `${triple}-wrong`, bad), triple), /does not match/);
     assert.throws(() => assertFormat(binary(temp, `${triple}-corrupt`, Buffer.alloc(1)), triple), /truncated|not a/);
   }
-  const fat = Buffer.alloc(28); fat.writeUInt32BE(0xcafebabe); fat.writeUInt32BE(1, 4); fat.writeUInt32BE(0x0100000c, 8);
+  const fat = fatMach([{ cpu: 0x0100000c, offset: 0x100, data: mach(0x0100000c), align: 8 }]);
   assert.doesNotThrow(() => assertFormat(binary(temp, 'fat-arm', fat), 'aarch64-apple-darwin'));
   assert.throws(() => assertFormat(binary(temp, 'fat-missing', fat), 'x86_64-apple-darwin'), /lacks CPU/);
+
+  const truncatedMach = mach(0x0100000c).subarray(0, 31);
+  const badCommands = mach(0x0100000c); badCommands.writeUInt32LE(1, 20);
+  const truncatedElf = elf(62).subarray(0, 63);
+  const badElfTable = elf(62); badElfTable.writeBigUInt64LE(100n, 32);
+  const truncatedPe = pe().subarray(0, 0x80 + 24 + 111);
+  const badPeSection = pe(); badPeSection.writeUInt32LE(0x300, 0x80 + 24 + 112 + 16);
+  const badFatRange = fatMach([{ cpu: 0x0100000c, offset: 0x100, data: mach(0x0100000c), align: 8 }]); badFatRange.writeUInt32BE(0x1000, 8 + 12);
+  const badFatAlignment = fatMach([{ cpu: 0x0100000c, offset: 0x100, data: mach(0x0100000c), align: 8 }]); badFatAlignment.writeUInt32BE(9, 8 + 16);
+  const overlappingFat = fatMach([{ cpu: 0x0100000c, offset: 0x100, data: mach(0x0100000c), align: 8 }, { cpu: 0x0100000c, offset: 0x100, data: mach(0x0100000c), align: 8 }]);
+  for (const [name, contents, triple] of [
+    ['truncated-mach', truncatedMach, 'aarch64-apple-darwin'], ['bad-mach-commands', badCommands, 'aarch64-apple-darwin'],
+    ['truncated-elf', truncatedElf, 'x86_64-unknown-linux-gnu'], ['bad-elf-table', badElfTable, 'x86_64-unknown-linux-gnu'],
+    ['truncated-pe', truncatedPe, 'x86_64-pc-windows-msvc'], ['bad-pe-section', badPeSection, 'x86_64-pc-windows-msvc'],
+    ['bad-fat-range', badFatRange, 'aarch64-apple-darwin'], ['bad-fat-alignment', badFatAlignment, 'aarch64-apple-darwin'], ['overlapping-fat', overlappingFat, 'aarch64-apple-darwin'],
+  ]) assert.throws(() => assertFormat(binary(temp, name, contents), triple), /truncated|invalid|out-of-range|overlapping/);
 });
 
 test('publish preflight rejects conflicts and retry skips exact existing packages', () => {

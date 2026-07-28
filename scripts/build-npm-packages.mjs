@@ -26,31 +26,75 @@ export function args(argv) {
   if (!pairs.length) throw new Error(usage());
   return { pairs, out };
 }
-function need(b, length, file, format) { if (b.length < length) throw new Error(`${file} is a truncated ${format} binary`); }
+function need(b, length, file, format) { if (!Number.isSafeInteger(length) || length < 0 || b.length < length) throw new Error(`${file} is a truncated ${format} binary`); }
+function range(offset, size, limit, file, format) {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(size) || offset < 0 || size < 0 || offset > limit || size > limit - offset) throw new Error(`${file} has an out-of-range ${format}`);
+}
+function nonOverlapping(ranges, file, format) {
+  const sorted = [...ranges].sort((a, b) => a.offset - b.offset);
+  for (let i = 1; i < sorted.length; i += 1) if (sorted[i - 1].offset + sorted[i - 1].size > sorted[i].offset) throw new Error(`${file} has overlapping ${format}`);
+}
+function assertThinMachO(b, file, cpu, start = 0, size = b.length) {
+  range(start, size, b.length, file, 'Mach-O slice');
+  need(b.subarray(start, start + size), 32, file, 'Mach-O');
+  if (b.readUInt32BE(start) !== 0xcffaedfe) throw new Error(`${file} is not a 64-bit little-endian Mach-O binary`);
+  if (cpu !== undefined && b.readUInt32LE(start + 4) !== cpu) throw new Error(`${file} Mach-O CPU does not match target architecture`);
+  const commands = b.readUInt32LE(start + 20);
+  range(32, commands, size, file, 'Mach-O load commands');
+}
 function assertMachO(b, file, triple) {
   const cpu = triple.startsWith('aarch64') ? 0x0100000c : 0x01000007;
-  need(b, 8, file, 'Mach-O');
+  need(b, 4, file, 'Mach-O');
   if (b.readUInt32BE(0) === 0xcffaedfe) {
-    if (b.readUInt32LE(4) !== cpu) throw new Error(`${file} Mach-O CPU does not match ${triple}`);
+    assertThinMachO(b, file, cpu);
     return;
   }
   if (b.readUInt32BE(0) !== 0xcafebabe) throw new Error(`${file} is not a 64-bit Mach-O binary`);
   need(b, 8, file, 'Mach-O fat');
-  const count = b.readUInt32BE(4); need(b, 8 + count * 20, file, 'Mach-O fat');
-  for (let i = 0; i < count; i += 1) if (b.readUInt32BE(8 + i * 20) === cpu) return;
+  const count = b.readUInt32BE(4); const headerSize = 8 + count * 20;
+  need(b, headerSize, file, 'Mach-O fat');
+  const slices = []; let targetSlice;
+  for (let i = 0; i < count; i += 1) {
+    const offset = 8 + i * 20; const sliceCpu = b.readUInt32BE(offset); const sliceOffset = b.readUInt32BE(offset + 8); const sliceSize = b.readUInt32BE(offset + 12); const align = b.readUInt32BE(offset + 16);
+    if (align > 31 || (sliceOffset % (2 ** align)) !== 0) throw new Error(`${file} has an invalid Mach-O fat slice alignment`);
+    if (sliceOffset < headerSize) throw new Error(`${file} has an out-of-range Mach-O fat slice`);
+    range(sliceOffset, sliceSize, b.length, file, 'Mach-O fat slice');
+    const slice = { offset: sliceOffset, size: sliceSize }; slices.push(slice);
+    assertThinMachO(b, file, sliceCpu, sliceOffset, sliceSize);
+    if (sliceCpu === cpu) targetSlice = slice;
+  }
+  nonOverlapping(slices, file, 'Mach-O fat slices');
+  if (targetSlice) return;
   throw new Error(`${file} Mach-O fat binary lacks CPU for ${triple}`);
 }
 function assertElf(b, file, triple) {
-  need(b, 20, file, 'ELF');
+  need(b, 64, file, 'ELF');
   if (b.subarray(0, 4).toString() !== '\x7fELF' || b[4] !== 2 || b[5] !== 1) throw new Error(`${file} is not a 64-bit little-endian ELF binary`);
+  if (b[6] !== 1 || ![2, 3].includes(b.readUInt16LE(16)) || b.readUInt16LE(52) !== 64) throw new Error(`${file} has an invalid ELF executable header`);
   const machine = triple.startsWith('aarch64') ? 183 : 62;
   if (b.readUInt16LE(18) !== machine) throw new Error(`${file} ELF machine does not match ${triple}`);
+  const programOffset = Number(b.readBigUInt64LE(32)); const programEntrySize = b.readUInt16LE(54); const programCount = b.readUInt16LE(56);
+  if (programCount === 0 || programEntrySize < 56) throw new Error(`${file} has an invalid ELF program header table`);
+  range(programOffset, programEntrySize * programCount, b.length, file, 'ELF program header table');
 }
 function assertPe(b, file, triple) {
   need(b, 0x40, file, 'PE');
   if (b[0] !== 0x4d || b[1] !== 0x5a) throw new Error(`${file} is not a Windows PE binary`);
-  const offset = b.readUInt32LE(0x3c); need(b, offset + 6, file, 'PE');
-  if (b.subarray(offset, offset + 4).toString() !== 'PE\0\0' || b.readUInt16LE(offset + 4) !== 0x8664) throw new Error(`${file} PE machine does not match ${triple}`);
+  const offset = b.readUInt32LE(0x3c); range(offset, 24, b.length, file, 'PE header');
+  if (b.subarray(offset, offset + 4).toString() !== 'PE\0\0') throw new Error(`${file} is not a Windows PE binary`);
+  if (b.readUInt16LE(offset + 4) !== 0x8664) throw new Error(`${file} PE machine does not match ${triple}`);
+  const sections = b.readUInt16LE(offset + 6); const optionalSize = b.readUInt16LE(offset + 20); const characteristics = b.readUInt16LE(offset + 22); const optionalOffset = offset + 24;
+  if (sections === 0 || optionalSize < 112 || (characteristics & 0x0002) === 0) throw new Error(`${file} has an invalid PE executable header`);
+  range(optionalOffset, optionalSize, b.length, file, 'PE optional header');
+  if (b.readUInt16LE(optionalOffset) !== 0x20b || b.readUInt32LE(optionalOffset + 16) === 0 || b.readUInt32LE(optionalOffset + 56) === 0) throw new Error(`${file} has an invalid PE optional header`);
+  const headersSize = b.readUInt32LE(optionalOffset + 60); range(0, headersSize, b.length, file, 'PE headers');
+  const sectionOffset = optionalOffset + optionalSize; range(sectionOffset, sections * 40, b.length, file, 'PE section table');
+  const ranges = [];
+  for (let i = 0; i < sections; i += 1) {
+    const section = sectionOffset + i * 40; const rawSize = b.readUInt32LE(section + 16); const rawOffset = b.readUInt32LE(section + 20);
+    if (rawSize) { if (rawOffset < headersSize) throw new Error(`${file} has an out-of-range PE section`); range(rawOffset, rawSize, b.length, file, 'PE section'); ranges.push({ offset: rawOffset, size: rawSize }); }
+  }
+  nonOverlapping(ranges, file, 'PE sections');
 }
 export function assertFormat(file, triple) {
   const b = readFileSync(file);
@@ -72,8 +116,8 @@ function cargoVersion(root) {
   return match[1];
 }
 export function assemble({ pairs, out, root = process.cwd() }) {
-  const seen = new Set(); const stage = mkdtempSync(path.join(tmpdir(), 'cash-burst-npm-'));
-  mkdirSync(out, { recursive: true });
+  const seen = new Set(); const stage = mkdtempSync(path.join(tmpdir(), 'cash-burst-npm-')); const output = path.resolve(out);
+  mkdirSync(output, { recursive: true });
   try {
     const rootPackage = packageJson(path.join(root, 'packages/cash-burst/package.json'));
     const version = rootPackage.version;
@@ -95,16 +139,16 @@ export function assemble({ pairs, out, root = process.cwd() }) {
       if (packageJson(path.join(source, 'package.json')).version !== version) throw new Error(`platform package version differs: ${platform}`);
       const destination = path.join(stage, platform); cpSync(source, destination, { recursive: true, filter: (p) => !p.includes(`${path.sep}bin${path.sep}`) });
       const bin = path.join(destination, 'bin', binaryName(platform)); mkdirSync(path.dirname(bin), { recursive: true }); cpSync(binary, bin); utimesSync(bin, EPOCH, EPOCH);
-      const tarball = npmPack(destination, out); const tarPath = path.join(out, tarball);
+      const tarball = npmPack(destination, output); const tarPath = path.join(output, tarball);
       return { target: triple, platform, package: pkg(platform), tarball, sha256: sha256(tarPath), integrity: integrity(tarPath) };
     });
     artifacts.sort((a, b) => a.target.localeCompare(b.target));
-    const rootTarball = npmPack(path.join(root, 'packages/cash-burst'), out);
-    const rootPath = path.join(out, rootTarball);
+    const rootTarball = npmPack(path.join(root, 'packages/cash-burst'), output);
+    const rootPath = path.join(output, rootTarball);
     artifacts.push({ package: rootPackage.name, tarball: rootTarball, sha256: sha256(rootPath), integrity: integrity(rootPath) });
     const manifest = { schema_version: 1, version, artifacts };
-    writeFileSync(path.join(out, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-    writeFileSync(path.join(out, 'SHA256SUMS'), artifacts.map((a) => `${a.sha256}  ${a.tarball}`).join('\n') + '\n');
+    writeFileSync(path.join(output, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    writeFileSync(path.join(output, 'SHA256SUMS'), artifacts.map((a) => `${a.sha256}  ${a.tarball}`).join('\n') + '\n');
     return manifest;
   } finally { rmSync(stage, { recursive: true, force: true }); }
 }

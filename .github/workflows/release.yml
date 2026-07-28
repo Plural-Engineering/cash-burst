@@ -77,7 +77,7 @@ jobs:
           cargo install cargo-cyclonedx --version 0.5.9 --locked
           cargo cyclonedx --format json --output-cdx
           cp cash-burst.cdx.json dist/cash-burst.cdx.json
-      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+      - uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373
         with: { subject-path: 'dist/*' }
       - name: Publish platform packages, then launcher
         if: ${{ github.event_name == 'push' || inputs.publish }}

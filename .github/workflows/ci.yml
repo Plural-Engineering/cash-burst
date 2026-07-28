@@ -53,12 +53,25 @@ jobs:
           artifact() { node -e "const m=require('./dist/manifest.json'); const a=m.artifacts.find(x=>x.package==='$1'); if (!a) process.exit(1); process.stdout.write('dist/'+a.tarball)"; }
           temp_dir="$(mktemp -d '/tmp/cash burst.XXXXXX')"
           trap 'rm -rf "$temp_dir"' EXIT
-          cd "$temp_dir"
+          clean_home="$temp_dir/home"
+          clean_config="$temp_dir/config"
+          clean_state="$temp_dir/state"
+          clean_data="$temp_dir/data"
+          clean_codex="$temp_dir/codex"
+          clean_runtime="$temp_dir/runtime"
+          clean_tmp="$temp_dir/tmp"
+          clean_npm_cache="$temp_dir/npm-cache"
+          mkdir -p "$clean_home" "$clean_config" "$clean_state" "$clean_data" "$clean_codex" "$clean_runtime" "$clean_tmp" "$clean_npm_cache"
+          export HOME="$clean_home" XDG_CONFIG_HOME="$clean_config" XDG_STATE_HOME="$clean_state" XDG_DATA_HOME="$clean_data" CODEX_HOME="$clean_codex" XDG_RUNTIME_DIR="$clean_runtime" TMPDIR="$clean_tmp" NPM_CONFIG_CACHE="$clean_npm_cache"
+          for isolated in "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$CODEX_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" "$NPM_CONFIG_CACHE"; do case "$isolated" in "$temp_dir"/*) ;; *) echo "ambient state path: $isolated" >&2; exit 1;; esac; done
+          mkdir -p "$temp_dir/work"
+          cd "$temp_dir/work"
           npm init -y
-          npm install --ignore-scripts "$GITHUB_WORKSPACE/$(artifact cash-burst)" "$GITHUB_WORKSPACE/$(artifact cash-burst-linux-x64-gnu)"
+          npm install "$GITHUB_WORKSPACE/$(artifact cash-burst)" "$GITHUB_WORKSPACE/$(artifact cash-burst-linux-x64-gnu)"
           npx --no-install cash-burst --version
           npx --no-install cash-burst install --client codex
           npx --no-install cash-burst doctor --json
+          for isolated in "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$CODEX_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" "$NPM_CONFIG_CACHE"; do test -d "$isolated"; done
   supply-chain:
     runs-on: ubuntu-latest
     steps:
