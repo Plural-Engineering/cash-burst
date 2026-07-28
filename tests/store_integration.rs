@@ -46,7 +46,7 @@ fn migrations_are_idempotent_and_wal_state_reopens() {
     assert_eq!(
         conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        3
+        4
     );
 }
 
@@ -308,7 +308,7 @@ fn failed_v1_migration_rolls_back_and_reopens_after_repair() {
             .unwrap()
             .query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        3
+        4
     );
 }
 
@@ -526,6 +526,53 @@ fn authoritative_rollups_keep_partial_batches_exact_and_reject_inexact_filters()
             })
             .unwrap_err(),
         "session stats are unavailable for archived daily rollups"
+    );
+}
+
+#[test]
+fn negative_timestamp_rollups_survive_partial_pruning() {
+    let store = Store::open_with_options(
+        std::path::Path::new(":memory:"),
+        [20; 32],
+        StoreOptions {
+            retention_days: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for offset in 0..257 {
+        store
+            .record_usage(event(&format!("negative-{offset}"), -1))
+            .unwrap();
+    }
+
+    assert_eq!(store.prune_events(100_000).unwrap(), 256);
+    assert_eq!(
+        store.stats(StatsFilter::default()).unwrap().event_count,
+        257
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter {
+                provider: Some("openai".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .event_count,
+        257
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter::default().with_since(-86_400))
+            .unwrap()
+            .event_count,
+        257
+    );
+    assert_eq!(
+        store
+            .stats(StatsFilter::default().with_since(-1))
+            .unwrap_err(),
+        "stats since must be a UTC day boundary after archived daily rollups"
     );
 }
 

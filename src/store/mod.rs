@@ -22,10 +22,12 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const DEFAULT_RETENTION_DAYS: i64 = 90;
 const DEFAULT_QUEUE_CAPACITY: usize = 128;
 const PRUNE_BATCH: usize = 256;
+// SQLite integer division truncates toward zero; Unix days must floor negative timestamps.
+const UTC_DAY_SQL: &str = "timestamp / 86400 - (timestamp < 0 AND timestamp % 86400 != 0)";
 static MEMORY_DATABASE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -311,7 +313,7 @@ fn prune_events(conn: &mut Connection, cutoff: i64) -> Result<usize, String> {
     tx.execute(
         &format!(
             "INSERT OR IGNORE INTO archived_rollup_groups(day,provider,model) \
-             SELECT DISTINCT timestamp/86400,provider,model FROM metric_events WHERE id IN ({batch})"
+             SELECT DISTINCT {UTC_DAY_SQL},provider,model FROM metric_events WHERE id IN ({batch})"
         ),
         params![cutoff, PRUNE_BATCH as i64],
     )
@@ -423,7 +425,7 @@ CREATE INDEX IF NOT EXISTS metric_events_time_idx ON metric_events(timestamp);
 CREATE INDEX IF NOT EXISTS metric_events_session_idx ON metric_events(session_hash);
 CREATE INDEX IF NOT EXISTS metric_events_provider_model_idx ON metric_events(provider,model);").map_err(|_| "persistence migration failed")?;
             if legacy_ledger {
-                conn.execute_batch("INSERT INTO metric_events(timestamp,session_hash,provider,model,event_kind,outcome,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,uncompacted_tokens,forwarded_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings,counting_method,pricing_profile) SELECT timestamp,zeroblob(32),provider,model,'legacy','success',input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,0,0,avoided,checkpoint_cost,net+checkpoint_cost,net,'legacy','legacy' FROM metric_events_v0; INSERT INTO session_rollups SELECT session_hash,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY session_hash; INSERT INTO daily_rollups SELECT timestamp/86400,provider,model,event_kind,outcome,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY timestamp/86400,provider,model,event_kind,outcome; DROP TABLE metric_events_v0;").map_err(|_| "persistence migration failed")?;
+                conn.execute_batch(&format!("INSERT INTO metric_events(timestamp,session_hash,provider,model,event_kind,outcome,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,uncompacted_tokens,forwarded_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings,counting_method,pricing_profile) SELECT timestamp,zeroblob(32),provider,model,'legacy','success',input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,0,0,avoided,checkpoint_cost,net+checkpoint_cost,net,'legacy','legacy' FROM metric_events_v0; INSERT INTO session_rollups SELECT session_hash,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY session_hash; INSERT INTO daily_rollups SELECT {UTC_DAY_SQL},provider,model,event_kind,outcome,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY {UTC_DAY_SQL},provider,model,event_kind,outcome; DROP TABLE metric_events_v0;")).map_err(|_| "persistence migration failed")?;
             }
         } else if version == 1 {
             conn.execute_batch("ALTER TABLE checkpoints RENAME TO checkpoints_v1; ALTER TABLE daily_rollups RENAME TO daily_rollups_v1; CREATE TABLE checkpoints(session_hash BLOB PRIMARY KEY NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, generation BLOB NOT NULL CHECK(length(generation)=8), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, checkpoint_json BLOB NOT NULL, checkpoint_hash BLOB NOT NULL, provenance TEXT NOT NULL); CREATE TABLE daily_rollups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, PRIMARY KEY(day,provider,model,event_kind,outcome));").map_err(|_| "persistence migration failed")?;
@@ -467,15 +469,15 @@ CREATE INDEX IF NOT EXISTS metric_events_provider_model_idx ON metric_events(pro
             }
             conn.execute_batch("INSERT INTO daily_rollups SELECT day,provider,model,'legacy','unknown',event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings FROM daily_rollups_v1; DROP TABLE checkpoints_v1; DROP TABLE daily_rollups_v1;").map_err(|_| "persistence migration failed")?;
         }
-        if version < 3 {
+        if version < 4 {
             conn.execute_batch("CREATE TABLE IF NOT EXISTS archived_rollup_groups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(day,provider,model));")
                 .map_err(|_| "persistence migration failed")?;
             if table_has_column(conn, "metric_events", "id") {
-                conn.execute_batch("INSERT OR IGNORE INTO archived_rollup_groups(day,provider,model) SELECT d.day,d.provider,d.model FROM daily_rollups d LEFT JOIN (SELECT timestamp/86400 day,provider,model,count(*) event_count FROM metric_events GROUP BY day,provider,model) e ON e.day=d.day AND e.provider=d.provider AND e.model=d.model GROUP BY d.day,d.provider,d.model HAVING coalesce(max(e.event_count),0)<sum(d.event_count);")
+                conn.execute_batch(&format!("DELETE FROM archived_rollup_groups; INSERT INTO archived_rollup_groups(day,provider,model) SELECT d.day,d.provider,d.model FROM daily_rollups d LEFT JOIN (SELECT {UTC_DAY_SQL} day,provider,model,count(*) event_count FROM metric_events GROUP BY day,provider,model) e ON e.day=d.day AND e.provider=d.provider AND e.model=d.model GROUP BY d.day,d.provider,d.model HAVING coalesce(max(e.event_count),0)<sum(d.event_count);"))
                     .map_err(|_| "persistence migration failed")?;
             }
         }
-        conn.execute_batch("PRAGMA user_version=3; COMMIT;")
+        conn.execute_batch("PRAGMA user_version=4; COMMIT;")
             .map_err(|_| "persistence migration failed")?;
         Ok(())
     })();
@@ -550,15 +552,26 @@ fn read_stats(
             );
         }
     }
-    let ledger = "SELECT timestamp/86400 day,provider,model,event_kind,outcome,count(*) event_count,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache_read_tokens) cache_read_tokens,sum(cache_write_tokens) cache_write_tokens,sum(avoided_tokens) avoided_tokens,sum(checkpoint_cost) checkpoint_cost,sum(gross_savings) gross_savings,sum(net_savings) net_savings FROM metric_events e WHERE (?1 IS NULL OR timestamp>=?1) AND (?2 IS NULL OR provider=?2) AND (?3 IS NULL OR model=?3) AND (?4 IS NULL OR session_hash=?4) AND NOT EXISTS(SELECT 1 FROM archived_rollup_groups a WHERE a.day=e.timestamp/86400 AND a.provider=e.provider AND a.model=e.model) GROUP BY day,provider,model,event_kind,outcome";
-    let rollups = "SELECT d.day,d.provider,d.model,d.event_kind,d.outcome,d.event_count,d.input_tokens,d.output_tokens,d.cache_read_tokens,d.cache_write_tokens,d.avoided_tokens,d.checkpoint_cost,d.gross_savings,d.net_savings FROM daily_rollups d JOIN archived_rollup_groups a ON a.day=d.day AND a.provider=d.provider AND a.model=d.model WHERE ?4 IS NULL AND (?1 IS NULL OR d.day*86400>=?1) AND (?2 IS NULL OR d.provider=?2) AND (?3 IS NULL OR d.model=?3)";
+    let event_day_sql = UTC_DAY_SQL.replace("timestamp", "e.timestamp");
+    let ledger = format!(
+        "SELECT {UTC_DAY_SQL} day,provider,model,event_kind,outcome,count(*) event_count,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache_read_tokens) cache_read_tokens,sum(cache_write_tokens) cache_write_tokens,sum(avoided_tokens) avoided_tokens,sum(checkpoint_cost) checkpoint_cost,sum(gross_savings) gross_savings,sum(net_savings) net_savings FROM metric_events e WHERE (?1 IS NULL OR timestamp>=?1) AND (?2 IS NULL OR provider=?2) AND (?3 IS NULL OR model=?3) AND (?4 IS NULL OR session_hash=?4) AND NOT EXISTS(SELECT 1 FROM archived_rollup_groups a WHERE a.day={event_day_sql} AND a.provider=e.provider AND a.model=e.model) GROUP BY day,provider,model,event_kind,outcome"
+    );
+    let rollups = "SELECT d.day,d.provider,d.model,d.event_kind,d.outcome,d.event_count,d.input_tokens,d.output_tokens,d.cache_read_tokens,d.cache_write_tokens,d.avoided_tokens,d.checkpoint_cost,d.gross_savings,d.net_savings FROM daily_rollups d JOIN archived_rollup_groups a ON a.day=d.day AND a.provider=d.provider AND a.model=d.model WHERE ?4 IS NULL AND (?1 IS NULL OR d.day > ?5 OR (?6 = 0 AND d.day = ?5)) AND (?2 IS NULL OR d.provider=?2) AND (?3 IS NULL OR d.model=?3)";
     let sql = format!(
         "WITH rows AS ({ledger} UNION ALL {rollups}), totals AS (SELECT count(*) FROM rows) SELECT coalesce(sum(event_count),0),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_write_tokens),0),coalesce(sum(avoided_tokens),0),coalesce(sum(checkpoint_cost),0),coalesce(sum(gross_savings),0),coalesce(sum(net_savings),0) FROM rows"
     );
+    let since_remainder = filter.since().map(|since| since.rem_euclid(86_400));
     let mut report = conn
         .query_row(
             &sql,
-            params![filter.since(), filter.provider, filter.model, session],
+            params![
+                filter.since(),
+                filter.provider,
+                filter.model,
+                session,
+                since_day,
+                since_remainder
+            ],
             |r| {
                 Ok(StatsReport {
                     schema_version: SCHEMA_VERSION as u8,
@@ -581,7 +594,14 @@ fn read_stats(
     report.derived_cache_read_ratio = (denominator > 0)
         .then(|| report.provider_reported_cache_read_tokens as f64 / denominator as f64);
     let combined = format!("WITH rows AS ({ledger} UNION ALL {rollups}) ");
-    let aggregate_params = params![filter.since(), filter.provider, filter.model, session];
+    let aggregate_params = params![
+        filter.since(),
+        filter.provider,
+        filter.model,
+        session,
+        since_day,
+        since_remainder
+    ];
     let mut models = conn.prepare(&(combined.clone()+"SELECT provider,model,sum(event_count),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(net_savings) FROM rows GROUP BY provider,model ORDER BY provider,model")).map_err(|_| "persistence read failed")?;
     report.provider_model = models
         .query_map(aggregate_params, |r| {
@@ -602,7 +622,14 @@ fn read_stats(
     let mut outcomes = conn.prepare(&(combined+"SELECT outcome,sum(event_count) FROM rows WHERE event_kind='checkpoint' GROUP BY outcome ORDER BY outcome")).map_err(|_| "persistence read failed")?;
     report.checkpoint_outcomes = outcomes
         .query_map(
-            params![filter.since(), filter.provider, filter.model, session],
+            params![
+                filter.since(),
+                filter.provider,
+                filter.model,
+                session,
+                since_day,
+                since_remainder
+            ],
             |r| {
                 Ok(CheckpointOutcome {
                     outcome: r.get(0)?,
