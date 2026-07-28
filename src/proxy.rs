@@ -104,7 +104,10 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     let Some(kind) = kind_for_path(&path) else {
         return (StatusCode::NOT_FOUND, "unsupported endpoint").into_response();
     };
-    let headers = forward_headers(request.headers());
+    // Inspect explicit private identity before removing it from the upstream
+    // copy.  The private header must never leave the loopback proxy.
+    let request_headers = request.headers().clone();
+    let headers = forward_headers(&request_headers);
     let body = match to_bytes(request.into_body(), state.config.request_limit).await {
         Ok(v) => v,
         Err(_) => {
@@ -120,7 +123,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         Err(_) => return (StatusCode::BAD_REQUEST, "request must be JSON").into_response(),
     };
     let provider = adapter(kind, state.codex_identity);
-    let mut facts = match provider.inspect_request(&json, &headers) {
+    let mut facts = match provider.inspect_request(&json, &request_headers) {
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
@@ -246,6 +249,15 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
             .await;
         }
         return response(status, &response_headers, Body::from(bytes));
+    }
+    // A provider error is never successful activity, even if its body happens
+    // to look like an SSE terminal event.
+    if !status.is_success() {
+        return response(
+            status,
+            &response_headers,
+            Body::from_stream(upstream.bytes_stream()),
+        );
     }
     let completion = StreamCompletion {
         state: state.clone(),
@@ -448,6 +460,7 @@ struct SseParser {
     buffer: Vec<u8>,
     usage: Option<serde_json::Value>,
     terminal: bool,
+    error: bool,
     provider: crate::model::ProviderKind,
     max_partial_event_bytes: usize,
 }
@@ -457,6 +470,7 @@ impl SseParser {
             buffer: Vec::new(),
             usage: None,
             terminal: false,
+            error: false,
             provider,
             max_partial_event_bytes,
         }
@@ -483,6 +497,10 @@ impl SseParser {
                 self.terminal = matches!(self.provider, crate::model::ProviderKind::OpenAiChat);
             } else {
                 if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) {
+                    self.error |= matches!(
+                        value.get("type").and_then(serde_json::Value::as_str),
+                        Some("error" | "response.failed")
+                    );
                     self.terminal |= match self.provider {
                         crate::model::ProviderKind::AnthropicMessages => {
                             value.get("type").and_then(serde_json::Value::as_str)
@@ -578,7 +596,7 @@ impl Stream for Tee {
             }
             Poll::Ready(None) => {
                 if let Ok(mut done) = this.completion.lock() {
-                    if !done.failed && done.parser.terminal {
+                    if !done.failed && !done.parser.error && done.parser.terminal {
                         if let Some(guard) = done.guard.take() {
                             let state = done.state.clone();
                             let facts = done.facts.clone();
