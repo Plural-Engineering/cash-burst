@@ -79,21 +79,26 @@ parses a copy of response usage events for cache telemetry while forwarding the
 provider's status, headers, event ordering, payloads, and stream termination
 semantics unchanged.
 
-Every tracked request must include:
+Every tracked request must carry an explicit session identity. The portable
+form is:
 
 ```http
 X-Cash-Burst-Session-Id: session-7f3a9c
 ```
 
-The header is removed before forwarding upstream. Missing or invalid session
-identity returns a clear client error. Cash Burst does not infer identity from
-prompt text, API keys, or network addresses because accidental session
-collisions could leak context.
+The header is removed before forwarding upstream. A named integration may
+instead map a provider-native explicit conversation field to the same internal
+identity contract. The Codex adapter uses the OpenAI `prompt_cache_key`, which
+Codex derives from its thread id. The explicit header takes precedence when
+both are present. Missing, ambiguous, or invalid session identity returns a
+clear client error. Cash Burst does not infer identity from prompt text, API
+keys, or network addresses because accidental session collisions could leak
+context.
 
-Supported integrations inject this header automatically from the host's
-conversation identifier. Generic HTTP clients must set it as part of their
-one-time proxy integration. No person invokes Cash Burst when an individual
-session begins or becomes idle.
+Supported integrations inject the header or expose a documented native
+conversation identifier automatically. Generic HTTP clients must set the header
+as part of their one-time proxy integration. No person invokes Cash Burst when
+an individual session begins or becomes idle.
 
 OpenAI and Anthropic authentication headers pass through in memory and are
 never persisted. The proxy binds to loopback by default. A non-loopback bind
@@ -150,9 +155,10 @@ permissions and is reused by the daemon and CLI.
 
 Client configuration is changed only by a named adapter selected during
 installation. An adapter must be able to configure the local base URL and
-inject a stable session identifier; otherwise installation fails with an exact
-unsupported-integration error. Cash Burst never claims to cover sessions that
-bypass its loopback proxy.
+inject or expose a stable explicit session identifier; otherwise installation
+fails with an exact unsupported-integration error. Existing client
+configuration is preserved with an atomic, reversible edit. Cash Burst never
+claims to cover sessions that bypass its loopback proxy.
 
 ## Idle checkpointing
 
@@ -430,7 +436,7 @@ The first release does not:
 - send throwaway cache-warming requests
 - require a manual command when a session starts or becomes idle
 - mutate transcripts owned by Codex, Claude Code, or another client
-- infer sessions without the required header
+- infer sessions from prompt content or connection metadata
 - persist raw prompts or credentials
 - publish packages or create registry credentials
 - support providers other than OpenAI and Anthropic
@@ -441,6 +447,7 @@ The first release does not:
 - [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
 - [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 - [Codex plugin packaging](https://developers.openai.com/plugins/build/plugins)
+- [Codex Responses request construction](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs)
 - [npm package executables](https://docs.npmjs.com/cli/configuring-npm/package-json/)
 - [npm npx command](https://docs.npmjs.com/cli/v12/commands/npx/)
 - [napi-rs native package distribution](https://napi.rs/docs/deep-dive/release)
