@@ -78,7 +78,8 @@ fn every_platform_plan_escapes_hostile_path() {
 #[test]
 fn install_upgrade_and_uninstall_are_planned_through_executor() {
     let fake = Fake::default();
-    let root = cash_burst::config::Config::default().state_dir;
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().to_path_buf();
     let source = PathBuf::from("/bin/sh");
     let receipt = install(
         &InstallContext {

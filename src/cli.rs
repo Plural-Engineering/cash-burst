@@ -336,9 +336,7 @@ fn status(json: bool) -> i32 {
             && service::validate_receipt(&r.service).is_ok()
             && codex::validate_receipt(&r.codex).is_ok()
     });
-    let loopback = Config::load(None)
-        .ok()
-        .is_some_and(|c| loopback_health(&c.listen));
+    let loopback = Config::load(None).ok().is_some_and(|c| loopback_health(&c));
     output(
         json,
         if installed {
@@ -433,9 +431,7 @@ fn doctor(json: bool) -> i32 {
     let key = root().join("install.key");
     let db = root().join("metrics.sqlite");
     let config = codex::config_path(None);
-    let loopback = Config::load(None)
-        .ok()
-        .is_some_and(|c| loopback_health(&c.listen));
+    let loopback = Config::load(None).ok().is_some_and(|c| loopback_health(&c));
     let migrations = Store::open(&db).is_ok();
     let healthy = installed && key.exists() && migrations && config.exists() && loopback;
     output(
@@ -454,8 +450,8 @@ fn doctor(json: bool) -> i32 {
     )
 }
 
-fn loopback_health(listen: &str) -> bool {
-    let Ok(address) = listen.parse() else {
+fn loopback_health(config: &Config) -> bool {
+    let Ok(address) = config.listen.parse() else {
         return false;
     };
     let Ok(mut stream) =
@@ -475,6 +471,15 @@ fn loopback_health(listen: &str) -> bool {
         && response.starts_with("HTTP/1.1 200")
         && response.contains("\"persistence\":true")
         && response.contains("\"profile_ready\":true")
+        && response.contains(env!("CARGO_PKG_VERSION"))
+        && response.contains(&config.fingerprint())
+        && response.contains(
+            &config
+                .state_dir
+                .join("metrics.sqlite")
+                .display()
+                .to_string(),
+        )
 }
 fn parse_since(input: &str) -> Result<i64, String> {
     let now = SystemTime::now()

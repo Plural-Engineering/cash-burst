@@ -63,7 +63,10 @@ async fn health(State(state): State<ProxyState>) -> impl IntoResponse {
             "schema_version": 1,
             "ready": persistence,
             "persistence": persistence,
-            "profile_ready": true
+            "profile_ready": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "config_fingerprint": state.config.fingerprint(),
+            "database": state.config.state_dir.join("metrics.sqlite").display().to_string()
         })),
     )
 }

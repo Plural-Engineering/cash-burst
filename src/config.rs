@@ -105,6 +105,20 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub fn fingerprint(&self) -> String {
+        blake3::hash(
+            format!(
+                "{}|{}|{}|{}",
+                self.listen,
+                self.state_dir.display(),
+                self.openai_url,
+                self.anthropic_url
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string()
+    }
     pub fn validate(&self) -> Result<(), String> {
         let address: SocketAddr = self
             .listen
