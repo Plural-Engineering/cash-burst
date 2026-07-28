@@ -470,13 +470,7 @@ CREATE INDEX IF NOT EXISTS metric_events_provider_model_idx ON metric_events(pro
             conn.execute_batch("INSERT INTO daily_rollups SELECT day,provider,model,'legacy','unknown',event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings FROM daily_rollups_v1; DROP TABLE checkpoints_v1; DROP TABLE daily_rollups_v1;").map_err(|_| "persistence migration failed")?;
         }
         if version == 3 {
-            conn.execute_batch(&format!(
-                "ALTER TABLE daily_rollups RENAME TO daily_rollups_v3;
-CREATE TABLE daily_rollups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, PRIMARY KEY(day,provider,model,event_kind,outcome));
-INSERT INTO daily_rollups SELECT coalesce(m.day,d.day),d.provider,d.model,d.event_kind,d.outcome,sum(d.event_count),sum(d.input_tokens),sum(d.output_tokens),sum(d.cache_read_tokens),sum(d.cache_write_tokens),sum(d.avoided_tokens),sum(d.checkpoint_cost),sum(d.gross_savings),sum(d.net_savings) FROM daily_rollups_v3 d LEFT JOIN (SELECT timestamp/86400 legacy_day,{UTC_DAY_SQL} day,provider,model FROM metric_events WHERE timestamp<0 AND timestamp%86400!=0 GROUP BY legacy_day,day,provider,model) m ON m.legacy_day=d.day AND m.provider=d.provider AND m.model=d.model GROUP BY coalesce(m.day,d.day),d.provider,d.model,d.event_kind,d.outcome;
-DROP TABLE daily_rollups_v3;"
-            ))
-            .map_err(|_| "persistence migration failed")?;
+            migrate_v3_daily_rollups(conn)?;
         }
         if version < 4 {
             conn.execute_batch("CREATE TABLE IF NOT EXISTS archived_rollup_groups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(day,provider,model));")
@@ -494,6 +488,54 @@ DROP TABLE daily_rollups_v3;"
         let _ = conn.execute_batch("ROLLBACK;");
     }
     result
+}
+
+fn migrate_v3_daily_rollups(conn: &Connection) -> Result<(), String> {
+    // Before SQLite 3.42, `/` truncated negative timestamps toward zero. Every
+    // non-positive legacy day may therefore contain events from two UTC days.
+    // Rebuild only when the legacy aggregate exactly matches its live sources.
+    let incompatible: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM daily_rollups d
+                WHERE d.day <= 0
+                  AND NOT EXISTS(
+                    SELECT 1 FROM metric_events e
+                    WHERE e.timestamp / 86400 = d.day
+                      AND e.provider = d.provider
+                      AND e.model = d.model
+                      AND e.event_kind = d.event_kind
+                      AND e.outcome = d.outcome
+                    GROUP BY e.provider,e.model,e.event_kind,e.outcome
+                    HAVING count(*) = d.event_count
+                       AND sum(e.input_tokens) = d.input_tokens
+                       AND sum(e.output_tokens) = d.output_tokens
+                       AND sum(e.cache_read_tokens) = d.cache_read_tokens
+                       AND sum(e.cache_write_tokens) = d.cache_write_tokens
+                       AND sum(e.avoided_tokens) = d.avoided_tokens
+                       AND sum(e.checkpoint_cost) = d.checkpoint_cost
+                       AND sum(e.gross_savings) = d.gross_savings
+                       AND sum(e.net_savings) = d.net_savings
+                  )
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "persistence migration failed")?;
+    if incompatible != 0 {
+        return Err(
+            "incompatible legacy daily rollup: archived or missing metric_events prevent exact v3-to-v4 UTC-day reconstruction"
+                .into(),
+        );
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE daily_rollups RENAME TO daily_rollups_v3;
+CREATE TABLE daily_rollups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, PRIMARY KEY(day,provider,model,event_kind,outcome));
+INSERT INTO daily_rollups SELECT day,provider,model,event_kind,outcome,event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings FROM daily_rollups_v3 WHERE day > 0;
+INSERT INTO daily_rollups SELECT {UTC_DAY_SQL},provider,model,event_kind,outcome,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events WHERE timestamp / 86400 <= 0 GROUP BY {UTC_DAY_SQL},provider,model,event_kind,outcome;
+DROP TABLE daily_rollups_v3;"
+    ))
+    .map_err(|_| "persistence migration failed".into())
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {

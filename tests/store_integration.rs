@@ -577,7 +577,56 @@ fn negative_timestamp_rollups_survive_partial_pruning() {
 }
 
 #[test]
-fn v3_negative_archived_rollups_migrate_without_duplication() {
+fn v3_mixed_negative_and_nonnegative_rollups_rebuild_exactly_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let key = [21; 32];
+    let store = Store::open_with_key(&path, key).unwrap();
+    store.record_usage(event("negative", -1)).unwrap();
+    store.record_usage(event("nonnegative", 1)).unwrap();
+    drop(store);
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "UPDATE daily_rollups SET event_count=2,input_tokens=14,output_tokens=6,cache_read_tokens=0,cache_write_tokens=0,avoided_tokens=8,checkpoint_cost=4,gross_savings=22,net_savings=18 WHERE day=0;
+         DELETE FROM daily_rollups WHERE day=-1;
+         PRAGMA user_version=3;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = Store::open_with_key(&path, key).unwrap();
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 2);
+    drop(store);
+
+    let conn = Connection::open(&path).unwrap();
+    let days: Vec<(i64, i64)> = conn
+        .prepare("SELECT day,event_count FROM daily_rollups ORDER BY day")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(days, vec![(-1, 1), (0, 1)]);
+    assert_eq!(
+        conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap(),
+        4
+    );
+    drop(conn);
+
+    assert_eq!(
+        Store::open_with_key(&path, key)
+            .unwrap()
+            .stats(StatsFilter::default())
+            .unwrap()
+            .event_count,
+        2
+    );
+}
+
+#[test]
+fn v3_partially_archived_mixed_rollups_refuse_atomically() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metrics.sqlite");
     let key = [21; 32];
@@ -595,73 +644,52 @@ fn v3_negative_archived_rollups_migrate_without_duplication() {
             .record_usage(event(&format!("legacy-negative-{offset}"), -1))
             .unwrap();
     }
+    store.record_usage(event("legacy-nonnegative", 1)).unwrap();
     assert_eq!(store.prune_events(100_000).unwrap(), 256);
     drop(store);
 
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
-        "UPDATE daily_rollups SET day=0 WHERE day=-1;
+        "UPDATE daily_rollups SET event_count=258,input_tokens=1806,output_tokens=774,cache_read_tokens=0,cache_write_tokens=0,avoided_tokens=1032,checkpoint_cost=516,gross_savings=2838,net_savings=2322 WHERE day=0;
+         DELETE FROM daily_rollups WHERE day=-1;
          UPDATE archived_rollup_groups SET day=0 WHERE day=-1;
          PRAGMA user_version=3;",
     )
     .unwrap();
     drop(conn);
 
-    let store = Store::open_with_key(&path, key).unwrap();
-    let all_time = store.stats(StatsFilter::default()).unwrap();
-    let by_day = store
-        .stats(StatsFilter::default().with_since(-86_400))
-        .unwrap();
+    let expected = (258_i64, 1_806_i64, 2_322_i64);
+    let error = "incompatible legacy daily rollup: archived or missing metric_events prevent exact v3-to-v4 UTC-day reconstruction";
     assert_eq!(
-        (
-            all_time.event_count,
-            all_time.provider_reported_input_tokens,
-            all_time.provider_reported_output_tokens,
-            all_time.estimated_avoided_tokens,
-            all_time.estimated_checkpoint_cost_micro_usd,
-            all_time.estimated_gross_savings_micro_usd,
-            all_time.estimated_net_savings_micro_usd,
-        ),
-        (257, 1_799, 771, 1_028, 514, 2_827, 2_313)
+        Store::open_with_key(&path, key).err().as_deref(),
+        Some(error)
     );
-    assert_eq!(
-        (
-            by_day.event_count,
-            by_day.provider_reported_input_tokens,
-            by_day.estimated_net_savings_micro_usd,
-        ),
-        (257, 1_799, 2_313)
-    );
-    assert_eq!(
-        store
-            .stats(StatsFilter::default().with_since(-1))
-            .unwrap_err(),
-        "stats since must be a UTC day boundary after archived daily rollups"
-    );
-    drop(store);
 
     let conn = Connection::open(&path).unwrap();
     assert_eq!(
         conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        4
+        3
     );
     assert_eq!(
         conn.query_row::<i64, _, _>("SELECT day FROM archived_rollup_groups", [], |r| r.get(0))
             .unwrap(),
-        -1
+        0
+    );
+    assert_eq!(
+        conn.query_row::<(i64, i64, i64), _, _>(
+            "SELECT event_count,input_tokens,net_savings FROM daily_rollups",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap(),
+        expected
     );
     drop(conn);
 
-    let reopened = Store::open_with_key(&path, key).unwrap();
-    let report = reopened.stats(StatsFilter::default()).unwrap();
     assert_eq!(
-        (
-            report.event_count,
-            report.provider_reported_input_tokens,
-            report.estimated_net_savings_micro_usd,
-        ),
-        (257, 1_799, 2_313)
+        Store::open_with_key(&path, key).err().as_deref(),
+        Some(error)
     );
 }
 
