@@ -109,7 +109,9 @@ struct Receipt {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WorkflowJournal {
     schema_version: u32,
+    kind: String,
     phase: String,
+    purge_data: bool,
     service: Option<service::InstallReceipt>,
     codex: Option<codex::Receipt>,
 }
@@ -156,8 +158,28 @@ fn recover_workflow() -> Result<(), String> {
     };
     let journal: WorkflowJournal =
         serde_json::from_slice(&bytes).map_err(|_| "invalid installation transaction journal")?;
-    if journal.schema_version != 1 {
+    if journal.schema_version != 2 {
         return Err("unsupported installation transaction journal".into());
+    }
+    if journal.kind == "uninstall" {
+        let receipt = journal
+            .service
+            .ok_or("uninstall transaction missing service receipt")?;
+        let codex = journal
+            .codex
+            .ok_or("uninstall transaction missing Codex receipt")?;
+        // The journal is written before either destructive mutation.  Finish
+        // the requested removal; restore refuses changed Cash Burst-owned
+        // fields, so a real conflict remains fail-closed.
+        codex::restore(&codex)?;
+        service::uninstall(&receipt, journal.purge_data, &RealExecutor)?;
+        if receipt_path().exists() {
+            fs::remove_file(receipt_path()).map_err(|_| "unable to clear installation receipt")?;
+        }
+        return clear_workflow();
+    }
+    if journal.kind != "install" {
+        return Err("invalid installation transaction journal".into());
     }
     if journal.phase == "committed" && receipt_path().exists() {
         return clear_workflow();
@@ -210,8 +232,10 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
     };
     let executor = RealExecutor;
     let mut journal = WorkflowJournal {
-        schema_version: 1,
+        schema_version: 2,
+        kind: "install".into(),
         phase: "prepared".into(),
+        purge_data: false,
         service: None,
         codex: None,
     };
@@ -356,15 +380,23 @@ fn uninstall(json: bool, purge: bool) -> i32 {
             ExitCode::Config.code(),
         );
     }
-    if let Err(e) = codex::restore(&receipt.codex) {
+    let journal = WorkflowJournal {
+        schema_version: 2,
+        kind: "uninstall".into(),
+        phase: "prepared".into(),
+        purge_data: purge,
+        service: Some(receipt.service.clone()),
+        codex: Some(receipt.codex.clone()),
+    };
+    if let Err(e) = write_workflow(&journal) {
         return output(
             json,
             &e,
-            serde_json::json!({"schema_version":1,"error":"integration_conflict"}),
-            ExitCode::Integration.code(),
+            serde_json::json!({"schema_version":1,"error":"journal_failed"}),
+            ExitCode::Config.code(),
         );
     }
-    if let Err(e) = service::uninstall(&receipt.service, purge, &RealExecutor) {
+    if let Err(e) = recover_workflow() {
         return output(
             json,
             &e,
@@ -372,7 +404,6 @@ fn uninstall(json: bool, purge: bool) -> i32 {
             ExitCode::Config.code(),
         );
     }
-    fs::remove_file(receipt_path()).map_err(|_| ()).ok();
     output(
         json,
         if purge {

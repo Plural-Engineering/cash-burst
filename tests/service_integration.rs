@@ -2,14 +2,16 @@ use cash_burst::{
     integrations::codex,
     service::{
         CommandExecutor, Inspection, InstallContext, InstallReceipt, ServiceManager,
-        inspect_launchctl_print, inspect_systemd_show, inspect_task_xml, install, linux::Linux,
-        macos::Macos, uninstall, validate_receipt, windows::Windows,
+        acquire_lifecycle_lock, inspect_launchctl_print, inspect_systemd_show, inspect_task_xml,
+        install, linux::Linux, macos::Macos, uninstall, validate_receipt, windows::Windows,
     },
 };
 use std::{
     cell::RefCell,
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::{Arc, Barrier, mpsc},
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -17,8 +19,49 @@ struct Fake {
     files: RefCell<HashSet<PathBuf>>,
     commands: RefCell<Vec<String>>,
     fail: RefCell<Option<&'static str>>,
+    operations: RefCell<Vec<&'static str>>,
+    fail_operation: RefCell<Option<usize>>,
+    crash_operation: RefCell<Option<usize>>,
+}
+
+#[test]
+fn lifecycle_lock_is_exclusive_and_released_when_owner_drops() {
+    let root = tempfile::tempdir().unwrap().keep();
+    let barrier = Arc::new(Barrier::new(2));
+    let (released, wait) = mpsc::channel();
+    let owner_root = root.clone();
+    let owner_barrier = barrier.clone();
+    let owner = std::thread::spawn(move || {
+        let lock = acquire_lifecycle_lock(&owner_root).unwrap();
+        owner_barrier.wait();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(lock);
+        released.send(()).unwrap();
+    });
+    barrier.wait();
+    let started = Instant::now();
+    let contender = acquire_lifecycle_lock(&root).expect("contender should wait for owner");
+    assert!(
+        started.elapsed() >= Duration::from_millis(75),
+        "live lock was stolen"
+    );
+    drop(contender);
+    wait.recv_timeout(Duration::from_secs(1)).unwrap();
+    acquire_lifecycle_lock(&root).expect("dropped owner must release lock");
+    owner.join().unwrap();
 }
 impl CommandExecutor for Fake {
+    fn boundary(&self, name: &'static str) -> Result<(), String> {
+        let index = self.operations.borrow().len();
+        self.operations.borrow_mut().push(name);
+        if self.crash_operation.borrow().is_some_and(|x| x == index) {
+            return Err("simulated crash".into());
+        }
+        if self.fail_operation.borrow().is_some_and(|x| x == index) {
+            return Err("injected failure".into());
+        }
+        Ok(())
+    }
     fn run(&self, c: &str) -> Result<(), String> {
         self.commands.borrow_mut().push(c.into());
         if *self.fail.borrow() == Some("run") {
@@ -46,13 +89,15 @@ impl CommandExecutor for Fake {
     }
     fn remove_file(&self, p: &Path) -> Result<(), String> {
         self.files.borrow_mut().remove(p);
+        let _ = std::fs::remove_file(p);
         Ok(())
     }
-    fn write_replace(&self, p: &Path, _: &[u8]) -> Result<(), String> {
+    fn write_replace(&self, p: &Path, bytes: &[u8]) -> Result<(), String> {
         if *self.fail.borrow() == Some("journal") {
             return Err("failed".into());
         }
         self.files.borrow_mut().insert(p.into());
+        std::fs::write(p, bytes).map_err(|e| e.to_string())?;
         Ok(())
     }
     fn sync_dir(&self, _: &Path) -> Result<(), String> {
@@ -63,6 +108,70 @@ impl CommandExecutor for Fake {
     }
     fn exists(&self, p: &Path) -> bool {
         self.files.borrow().contains(p)
+    }
+}
+
+fn lifecycle(fake: &Fake) -> Result<InstallReceipt, String> {
+    let state = tempfile::tempdir().unwrap();
+    install(
+        &InstallContext {
+            root: state.keep(),
+            source_binary: PathBuf::from("/bin/sh"),
+        },
+        fake,
+    )
+}
+
+#[test]
+fn install_operation_matrix_is_enumerated_and_failure_safe() {
+    let baseline = Fake::default();
+    let receipt = lifecycle(&baseline).unwrap();
+    let names = baseline.operations.borrow().clone();
+    assert_eq!(names.first(), Some(&"install.write-journal"));
+    assert_eq!(names.last(), Some(&"install.journal-activated"));
+    assert_eq!(
+        names.len(),
+        13,
+        "operation snapshot changed; matrix must cover it"
+    );
+    assert!(baseline.files.borrow().contains(&receipt.binary));
+    for crash in 0..names.len() {
+        let fake = Fake::default();
+        *fake.crash_operation.borrow_mut() = Some(crash);
+        assert!(lifecycle(&fake).is_err(), "crash boundary {crash}");
+        assert!(
+            fake.files.borrow().is_empty(),
+            "crash boundary {crash} leaked transaction artifacts"
+        );
+    }
+    for failure in 0..names.len() {
+        let fake = Fake::default();
+        *fake.fail_operation.borrow_mut() = Some(failure);
+        assert!(lifecycle(&fake).is_err(), "failure boundary {failure}");
+        assert!(
+            fake.files.borrow().is_empty(),
+            "failure boundary {failure} leaked transaction artifacts"
+        );
+    }
+}
+
+#[test]
+fn uninstall_operation_matrix_retains_or_purges_database() {
+    for (purge, expected_database) in [(false, true), (true, false)] {
+        let fake = Fake::default();
+        let receipt = lifecycle(&fake).unwrap();
+        fake.files.borrow_mut().insert(receipt.database.clone());
+        fake.operations.borrow_mut().clear();
+        uninstall(&receipt, purge, &fake).unwrap();
+        let names = fake.operations.borrow().clone();
+        assert_eq!(names[0], "uninstall.write-journal");
+        assert!(names.contains(&"uninstall.remove-key"));
+        assert_eq!(
+            fake.files.borrow().contains(&receipt.database),
+            expected_database
+        );
+        assert!(!fake.files.borrow().contains(&receipt.binary));
+        assert!(!fake.files.borrow().contains(&receipt.key));
     }
 }
 #[test]

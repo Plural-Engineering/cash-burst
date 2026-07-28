@@ -163,6 +163,11 @@ pub trait ServiceManager {
     fn plan_install(binary: &str) -> Result<ServicePlan, String>;
 }
 pub trait CommandExecutor {
+    /// A durable operation boundary.  Test executors use this to inject a
+    /// failure or simulated crash before every state-changing operation.
+    fn boundary(&self, _name: &'static str) -> Result<(), String> {
+        Ok(())
+    }
     fn run(&self, command: &str) -> Result<(), String>;
     fn create_dir_all(&self, path: &Path) -> Result<(), String>;
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), String>;
@@ -299,6 +304,7 @@ pub struct InstallReceipt {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Journal {
     schema_version: u32,
+    kind: String,
     binary: PathBuf,
     service: PathBuf,
     key: PathBuf,
@@ -311,6 +317,7 @@ struct Journal {
     had_service: bool,
     had_key: bool,
     service_was_active: bool,
+    purge_data: bool,
     phase: String,
 }
 
@@ -354,6 +361,12 @@ fn acquire_lock(root: &Path) -> Result<File, String> {
     Ok(lock)
 }
 
+/// Acquires the same process-wide lifecycle lock used by install and uninstall.
+/// Kept public so integration tests can prove OS advisory-lock semantics.
+pub fn acquire_lifecycle_lock(root: &Path) -> Result<File, String> {
+    acquire_lock(root)
+}
+
 fn recover<E: CommandExecutor>(root: &Path, executor: &E) -> Result<(), String> {
     let path = root.join(".install-journal.json");
     let Ok(bytes) = fs::read(&path) else {
@@ -361,6 +374,19 @@ fn recover<E: CommandExecutor>(root: &Path, executor: &E) -> Result<(), String> 
     };
     let journal: Journal =
         serde_json::from_slice(&bytes).map_err(|_| "invalid installation journal")?;
+    if journal.schema_version != 2 {
+        return Err("unsupported installation journal".into());
+    }
+    if journal.kind == "uninstall" {
+        // An uninstall journal means every target is Cash Burst-owned (the
+        // receipt was validated before it was written). Finish, never guess.
+        complete_uninstall(&journal, executor)?;
+        executor.boundary("uninstall.clear-journal")?;
+        return executor.remove_file(&path);
+    }
+    if journal.kind != "install" {
+        return Err("invalid installation journal".into());
+    }
     // Receipt is the outer commit point. Any journal left here is rolled back;
     // its old copies are exclusively Cash Burst-owned transaction artifacts.
     let restore = |old: &Path, target: &Path, existed: bool| -> Result<(), String> {
@@ -389,6 +415,25 @@ fn recover<E: CommandExecutor>(root: &Path, executor: &E) -> Result<(), String> 
         activate(&current_plan(&journal.binary)?, &journal.service, executor)?;
     }
     executor.remove_file(&path)?;
+    Ok(())
+}
+
+fn complete_uninstall<E: CommandExecutor>(journal: &Journal, executor: &E) -> Result<(), String> {
+    executor.boundary("uninstall.deactivate")?;
+    deactivate(executor)?;
+    for (name, artifact) in [
+        ("uninstall.remove-service", &journal.service),
+        ("uninstall.remove-binary", &journal.binary),
+        ("uninstall.remove-key", &journal.key),
+    ] {
+        executor.boundary(name)?;
+        executor.remove_file(artifact)?;
+    }
+    if journal.purge_data {
+        executor.boundary("uninstall.remove-database")?;
+        // database is deliberately encoded in old_binary for the uninstall-only journal.
+        executor.remove_file(&journal.old_binary)?;
+    }
     Ok(())
 }
 
@@ -506,7 +551,8 @@ pub fn install<E: CommandExecutor>(
     let had_key = executor.exists(&key);
     let journal_path = ctx.root.join(".install-journal.json");
     let mut journal = Journal {
-        schema_version: 1,
+        schema_version: 2,
+        kind: "install".into(),
         binary: binary.clone(),
         service: service.clone(),
         key: key.clone(),
@@ -522,60 +568,90 @@ pub fn install<E: CommandExecutor>(
         // command is idempotent, but recovery must not start a service that
         // was absent before this transaction.
         service_was_active: had_service,
+        purge_data: false,
         phase: "prepared".into(),
     };
+    executor.boundary("install.write-journal")?;
     durable_journal(&journal_path, &journal, executor)?;
-    executor.copy(&ctx.source_binary, &staged_binary)?;
-    if !plan.contents.is_empty() {
-        executor.write(&staged_service, plan.contents.as_bytes())?;
-    }
-    if had_binary {
-        executor.copy(&binary, &old_binary)?;
-    }
-    if had_service {
-        executor.copy(&service, &old_service)?;
-    }
-    if !had_key {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|_| "unable to generate installation key")?;
-        executor.write(&staged_key, &bytes)?;
-        executor.restrict_to_user(&staged_key)?;
+    let staged = (|| {
+        executor.boundary("install.stage-binary")?;
+        executor.copy(&ctx.source_binary, &staged_binary)?;
+        if !plan.contents.is_empty() {
+            executor.boundary("install.stage-service")?;
+            executor.write(&staged_service, plan.contents.as_bytes())?;
+        }
+        if had_binary {
+            executor.boundary("install.backup-binary")?;
+            executor.copy(&binary, &old_binary)?;
+        }
+        if had_service {
+            executor.boundary("install.backup-service")?;
+            executor.copy(&service, &old_service)?;
+        }
+        if !had_key {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).map_err(|_| "unable to generate installation key")?;
+            executor.boundary("install.stage-key")?;
+            executor.write(&staged_key, &bytes)?;
+            executor.restrict_to_user(&staged_key)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        return match recover(&ctx.root, executor) {
+            Ok(()) => Err(e),
+            Err(r) => Err(format!("{e}; rollback failed: {r}")),
+        };
     }
     let commit = (|| {
         if had_service {
             journal.phase = "deactivating".into();
+            executor.boundary("install.journal-deactivating")?;
             durable_journal(&journal_path, &journal, executor)?;
+            executor.boundary("install.deactivate")?;
             deactivate(executor)?;
         }
         journal.phase = "binary".into();
+        executor.boundary("install.journal-binary")?;
         durable_journal(&journal_path, &journal, executor)?;
         // Windows rename does not replace an existing file.  The owned backup
         // is durable before this deletion, so recovery can restore either
         // version after a crash on every supported platform.
         if had_binary {
             journal.phase = "removing-old-binary".into();
+            executor.boundary("install.journal-remove-old-binary")?;
             durable_journal(&journal_path, &journal, executor)?;
+            executor.boundary("install.remove-old-binary")?;
             executor.remove_file(&binary)?;
         }
+        executor.boundary("install.commit-binary")?;
         executor.rename(&staged_binary, &binary)?;
         if !plan.contents.is_empty() {
             journal.phase = "service".into();
+            executor.boundary("install.journal-service")?;
             durable_journal(&journal_path, &journal, executor)?;
             if had_service {
                 journal.phase = "removing-old-service".into();
+                executor.boundary("install.journal-remove-old-service")?;
                 durable_journal(&journal_path, &journal, executor)?;
+                executor.boundary("install.remove-old-service")?;
                 executor.remove_file(&service)?;
             }
+            executor.boundary("install.commit-service")?;
             executor.rename(&staged_service, &service)?;
         }
         if !had_key {
             journal.phase = "key".into();
+            executor.boundary("install.journal-key")?;
             durable_journal(&journal_path, &journal, executor)?;
+            executor.boundary("install.commit-key")?;
             executor.rename(&staged_key, &key)?;
             executor.restrict_to_user(&key)?;
         }
         journal.phase = "activating".into();
+        executor.boundary("install.journal-activating")?;
         durable_journal(&journal_path, &journal, executor)?;
+        executor.boundary("install.activate")?;
         activate(&plan, &service, executor)
     })();
     if let Err(e) = commit {
@@ -586,7 +662,15 @@ pub fn install<E: CommandExecutor>(
         };
     }
     journal.phase = "activated".into();
-    durable_journal(&journal_path, &journal, executor)?;
+    if let Err(e) = executor
+        .boundary("install.journal-activated")
+        .and_then(|_| durable_journal(&journal_path, &journal, executor))
+    {
+        return match recover(&ctx.root, executor) {
+            Ok(()) => Err(e),
+            Err(r) => Err(format!("{e}; rollback failed: {r}")),
+        };
+    }
     let _ = executor.remove_file(&old_binary);
     let _ = executor.remove_file(&old_service);
     executor.remove_file(&journal_path)?;
@@ -600,14 +684,32 @@ pub fn uninstall<E: CommandExecutor>(
     let _lock = acquire_lock(&receipt.root)?;
     recover(&receipt.root, executor)?;
     validate_receipt_at(receipt, &receipt.root)?;
-    deactivate(executor)?;
-    executor.remove_file(&receipt.service)?;
-    executor.remove_file(&receipt.binary)?;
-    executor.remove_file(&receipt.key)?;
-    if purge_data {
-        executor.remove_file(&receipt.database)?;
-    }
-    Ok(())
+    let journal_path = receipt.root.join(".install-journal.json");
+    let journal = Journal {
+        schema_version: 2,
+        kind: "uninstall".into(),
+        binary: receipt.binary.clone(),
+        service: receipt.service.clone(),
+        key: receipt.key.clone(),
+        // Reuse an otherwise irrelevant owned path to keep the on-disk format
+        // compact; it is read only for uninstall recovery.
+        old_binary: receipt.database.clone(),
+        old_service: PathBuf::new(),
+        staged_binary: PathBuf::new(),
+        staged_service: PathBuf::new(),
+        staged_key: PathBuf::new(),
+        had_binary: false,
+        had_service: false,
+        had_key: false,
+        service_was_active: false,
+        purge_data,
+        phase: "prepared".into(),
+    };
+    executor.boundary("uninstall.write-journal")?;
+    durable_journal(&journal_path, &journal, executor)?;
+    complete_uninstall(&journal, executor)?;
+    executor.boundary("uninstall.clear-journal")?;
+    executor.remove_file(&journal_path)
 }
 pub fn validate_receipt(r: &InstallReceipt) -> Result<(), String> {
     let root = crate::config::Config::default().state_dir;
