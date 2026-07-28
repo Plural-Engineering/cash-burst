@@ -3,6 +3,8 @@
 use super::IntegrationPlan;
 use std::{
     fs,
+    fs::OpenOptions,
+    io::Write,
     path::{Path, PathBuf},
 };
 use toml_edit::{DocumentMut, Item, Table, value};
@@ -15,6 +17,14 @@ pub struct Receipt {
     pub owned_model_provider: String,
     pub owned_provider: String,
     pub owned_base_url: String,
+}
+/// A pure, inspectable Codex mutation.  The service transaction can persist
+/// this record before it changes either the backup or the configuration.
+#[derive(Debug, Clone)]
+pub struct PreparedEdit {
+    pub receipt: Receipt,
+    pub old: String,
+    pub new: String,
 }
 pub fn plan(base_url: &str) -> Result<IntegrationPlan, String> {
     loopback(base_url)?;
@@ -69,6 +79,16 @@ fn edit(doc: &mut DocumentMut, base_url: &str) -> Result<(Option<String>, String
     Ok((prior, owned))
 }
 pub fn apply(path: &Path, base_url: &str) -> Result<Receipt, String> {
+    let prepared = prepare(path, base_url)?;
+    let parent = path.parent().ok_or("Codex config has no parent")?;
+    fs::create_dir_all(parent).map_err(|_| "unable to create Codex config directory")?;
+    if path.exists() {
+        atomic_write(&prepared.receipt.backup, prepared.old.as_bytes())?;
+    }
+    atomic_write(path, prepared.new.as_bytes())?;
+    Ok(prepared.receipt)
+}
+pub fn prepare(path: &Path, base_url: &str) -> Result<PreparedEdit, String> {
     reject_symlink_ancestors(path)?;
     let old = if path.exists() {
         fs::read_to_string(path).map_err(|_| "unable to read Codex config")?
@@ -77,20 +97,18 @@ pub fn apply(path: &Path, base_url: &str) -> Result<Receipt, String> {
     };
     let mut doc = parse(&old)?;
     let (prior, owned_provider) = edit(&mut doc, base_url)?;
-    let parent = path.parent().ok_or("Codex config has no parent")?;
-    fs::create_dir_all(parent).map_err(|_| "unable to create Codex config directory")?;
-    let backup = path.with_extension("cash-burst.backup");
-    if path.exists() {
-        atomic_write(&backup, old.as_bytes())?;
-    }
-    atomic_write(path, doc.to_string().as_bytes())?;
-    Ok(Receipt {
-        config: path.into(),
-        backup,
-        prior_model_provider: prior,
-        owned_model_provider: "cash_burst".into(),
-        owned_provider,
-        owned_base_url: base_url.into(),
+    let backup = path.with_extension(format!("cash-burst.{}.backup", transaction_id()));
+    Ok(PreparedEdit {
+        receipt: Receipt {
+            config: path.into(),
+            backup,
+            prior_model_provider: prior,
+            owned_model_provider: "cash_burst".into(),
+            owned_provider,
+            owned_base_url: base_url.into(),
+        },
+        old,
+        new: doc.to_string(),
     })
 }
 pub fn restore(receipt: &Receipt) -> Result<(), String> {
@@ -123,7 +141,12 @@ pub fn restore(receipt: &Receipt) -> Result<(), String> {
             doc.remove("model_provider");
         }
     }
-    atomic_write(&receipt.config, doc.to_string().as_bytes())
+    atomic_write(&receipt.config, doc.to_string().as_bytes())?;
+    if receipt.backup.exists() {
+        fs::remove_file(&receipt.backup).map_err(|_| "unable to clear Codex backup")?;
+        sync_parent(&receipt.backup)?;
+    }
+    Ok(())
 }
 
 pub fn validate_receipt(receipt: &Receipt) -> Result<(), String> {
@@ -131,7 +154,16 @@ pub fn validate_receipt(receipt: &Receipt) -> Result<(), String> {
         return Err("invalid Codex integration receipt".into());
     }
     reject_symlink_ancestors(&receipt.config)?;
-    if receipt.backup != receipt.config.with_extension("cash-burst.backup") {
+    if receipt.backup.parent() != receipt.config.parent()
+        || !receipt
+            .backup
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("config.cash-burst."))
+        || !receipt
+            .backup
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(".backup"))
+    {
         return Err("invalid Codex integration backup path".into());
     }
     let current = fs::read_to_string(&receipt.config).map_err(|_| "unable to read Codex config")?;
@@ -171,11 +203,32 @@ fn loopback(url: &str) -> Result<(), String> {
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     reject_symlink_ancestors(path)?;
-    let temp = path.with_extension("cash-burst.tmp");
-    fs::write(&temp, bytes).map_err(|_| "unable to write Codex config")?;
+    let temp = path.with_extension(format!("cash-burst.{}.tmp", transaction_id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|_| "unable to create Codex config")?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "unable to write Codex config")?;
     secure(&temp)?;
     fs::rename(temp, path).map_err(|_| "unable to commit Codex config")?;
-    Ok(())
+    sync_parent(path)
+}
+fn transaction_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+fn sync_parent(path: &Path) -> Result<(), String> {
+    fs::File::open(path.parent().ok_or("Codex config has no parent")?)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| "unable to sync Codex config directory".to_owned())
 }
 
 fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {

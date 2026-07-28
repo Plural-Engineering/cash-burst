@@ -48,12 +48,39 @@ impl CommandExecutor for Fake {
         self.files.borrow_mut().remove(p);
         Ok(())
     }
+    fn write_replace(&self, p: &Path, _: &[u8]) -> Result<(), String> {
+        if *self.fail.borrow() == Some("journal") {
+            return Err("failed".into());
+        }
+        self.files.borrow_mut().insert(p.into());
+        Ok(())
+    }
+    fn sync_dir(&self, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
     fn restrict_to_user(&self, _: &Path) -> Result<(), String> {
         Ok(())
     }
     fn exists(&self, p: &Path) -> bool {
         self.files.borrow().contains(p)
     }
+}
+#[test]
+fn journal_commit_is_an_injectable_mutation_boundary() {
+    let fake = Fake::default();
+    *fake.fail.borrow_mut() = Some("journal");
+    let state = tempfile::tempdir().unwrap();
+    assert!(
+        install(
+            &InstallContext {
+                root: state.path().into(),
+                source_binary: PathBuf::from("/bin/sh")
+            },
+            &fake,
+        )
+        .is_err()
+    );
+    assert!(fake.files.borrow().is_empty());
 }
 #[test]
 fn every_platform_plan_escapes_hostile_path() {
@@ -129,6 +156,12 @@ fn codex_restores_only_owned_fields_without_touching_comments() {
     assert!(restored.contains("# keep"));
     assert!(restored.contains("model_provider = \"openai\""));
     assert!(restored.contains("other = 7"));
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|x| {
+        !x.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("cash-burst")
+    }));
 }
 
 #[test]

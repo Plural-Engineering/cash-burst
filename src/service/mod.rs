@@ -169,6 +169,10 @@ pub trait CommandExecutor {
     fn copy(&self, from: &Path, to: &Path) -> Result<(), String>;
     fn rename(&self, from: &Path, to: &Path) -> Result<(), String>;
     fn remove_file(&self, path: &Path) -> Result<(), String>;
+    /// Commit a journal or receipt.  Unlike `write`, this intentionally
+    /// replaces the previous durable record.
+    fn write_replace(&self, path: &Path, bytes: &[u8]) -> Result<(), String>;
+    fn sync_dir(&self, path: &Path) -> Result<(), String>;
     fn restrict_to_user(&self, path: &Path) -> Result<(), String>;
     fn exists(&self, path: &Path) -> bool;
 }
@@ -228,6 +232,22 @@ impl CommandExecutor for RealExecutor {
             Ok(())
         }
     }
+    fn write_replace(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let temporary = path.with_extension(format!("{}.new", unique_id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|_| "unable to create transaction record")?;
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "unable to write transaction record")?;
+        fs::rename(&temporary, path).map_err(|_| "unable to commit transaction record")?;
+        sync_parent(path)
+    }
+    fn sync_dir(&self, path: &Path) -> Result<(), String> {
+        sync_parent(path)
+    }
     fn restrict_to_user(&self, path: &Path) -> Result<(), String> {
         #[cfg(unix)]
         {
@@ -278,6 +298,7 @@ pub struct InstallReceipt {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Journal {
+    schema_version: u32,
     binary: PathBuf,
     service: PathBuf,
     key: PathBuf,
@@ -289,6 +310,7 @@ struct Journal {
     had_binary: bool,
     had_service: bool,
     had_key: bool,
+    service_was_active: bool,
     phase: String,
 }
 
@@ -298,19 +320,13 @@ fn sync_parent(path: &Path) -> Result<(), String> {
         .map_err(|_| "unable to sync installation directory".into())
 }
 
-fn durable_journal(path: &Path, journal: &Journal) -> Result<(), String> {
+fn durable_journal<E: CommandExecutor>(
+    path: &Path,
+    journal: &Journal,
+    executor: &E,
+) -> Result<(), String> {
     let bytes = serde_json::to_vec(journal).map_err(|_| "unable to encode installation journal")?;
-    let temporary = path.with_extension(format!("{}.new", unique_id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|_| "unable to create installation journal")?;
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| "unable to write installation journal")?;
-    fs::rename(&temporary, path).map_err(|_| "unable to commit installation journal")?;
-    sync_parent(path)
+    executor.write_replace(path, &bytes)
 }
 
 fn unique_id() -> String {
@@ -369,11 +385,11 @@ fn recover<E: CommandExecutor>(root: &Path, executor: &E) -> Result<(), String> 
     ] {
         executor.remove_file(artifact)?;
     }
-    if journal.had_service {
+    if journal.had_service && journal.service_was_active {
         activate(&current_plan(&journal.binary)?, &journal.service, executor)?;
     }
-    fs::remove_file(&path).map_err(|_| "unable to clear recovered installation journal")?;
-    sync_parent(&path)
+    executor.remove_file(&path)?;
+    Ok(())
 }
 
 pub fn current_plan(binary: &Path) -> Result<ServicePlan, String> {
@@ -490,6 +506,7 @@ pub fn install<E: CommandExecutor>(
     let had_key = executor.exists(&key);
     let journal_path = ctx.root.join(".install-journal.json");
     let mut journal = Journal {
+        schema_version: 1,
         binary: binary.clone(),
         service: service.clone(),
         key: key.clone(),
@@ -501,9 +518,13 @@ pub fn install<E: CommandExecutor>(
         had_binary,
         had_service,
         had_key,
+        // We only deactivate a registered service on upgrade.  The platform
+        // command is idempotent, but recovery must not start a service that
+        // was absent before this transaction.
+        service_was_active: had_service,
         phase: "prepared".into(),
     };
-    durable_journal(&journal_path, &journal)?;
+    durable_journal(&journal_path, &journal, executor)?;
     executor.copy(&ctx.source_binary, &staged_binary)?;
     if !plan.contents.is_empty() {
         executor.write(&staged_service, plan.contents.as_bytes())?;
@@ -523,38 +544,38 @@ pub fn install<E: CommandExecutor>(
     let commit = (|| {
         if had_service {
             journal.phase = "deactivating".into();
-            durable_journal(&journal_path, &journal)?;
+            durable_journal(&journal_path, &journal, executor)?;
             deactivate(executor)?;
         }
         journal.phase = "binary".into();
-        durable_journal(&journal_path, &journal)?;
+        durable_journal(&journal_path, &journal, executor)?;
         // Windows rename does not replace an existing file.  The owned backup
         // is durable before this deletion, so recovery can restore either
         // version after a crash on every supported platform.
         if had_binary {
             journal.phase = "removing-old-binary".into();
-            durable_journal(&journal_path, &journal)?;
+            durable_journal(&journal_path, &journal, executor)?;
             executor.remove_file(&binary)?;
         }
         executor.rename(&staged_binary, &binary)?;
         if !plan.contents.is_empty() {
             journal.phase = "service".into();
-            durable_journal(&journal_path, &journal)?;
+            durable_journal(&journal_path, &journal, executor)?;
             if had_service {
                 journal.phase = "removing-old-service".into();
-                durable_journal(&journal_path, &journal)?;
+                durable_journal(&journal_path, &journal, executor)?;
                 executor.remove_file(&service)?;
             }
             executor.rename(&staged_service, &service)?;
         }
         if !had_key {
             journal.phase = "key".into();
-            durable_journal(&journal_path, &journal)?;
+            durable_journal(&journal_path, &journal, executor)?;
             executor.rename(&staged_key, &key)?;
             executor.restrict_to_user(&key)?;
         }
         journal.phase = "activating".into();
-        durable_journal(&journal_path, &journal)?;
+        durable_journal(&journal_path, &journal, executor)?;
         activate(&plan, &service, executor)
     })();
     if let Err(e) = commit {
@@ -565,11 +586,10 @@ pub fn install<E: CommandExecutor>(
         };
     }
     journal.phase = "activated".into();
-    durable_journal(&journal_path, &journal)?;
+    durable_journal(&journal_path, &journal, executor)?;
     let _ = executor.remove_file(&old_binary);
     let _ = executor.remove_file(&old_service);
-    fs::remove_file(&journal_path).map_err(|_| "unable to clear installation journal")?;
-    sync_parent(&journal_path)?;
+    executor.remove_file(&journal_path)?;
     Ok(receipt)
 }
 pub fn uninstall<E: CommandExecutor>(

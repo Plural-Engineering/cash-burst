@@ -10,7 +10,7 @@ use crate::{
 };
 use clap::{Parser, Subcommand};
 use std::{
-    fs,
+    fs::{self, OpenOptions},
     io::{Read, Write},
     net::TcpStream,
     path::PathBuf,
@@ -100,23 +100,81 @@ fn root() -> PathBuf {
 fn receipt_path() -> PathBuf {
     root().join("install-receipt.json")
 }
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Receipt {
     schema_version: u32,
     service: service::InstallReceipt,
     codex: codex::Receipt,
 }
-fn write_receipt(receipt: &Receipt) -> Result<(), String> {
-    let path = receipt_path();
-    let parent = path.parent().ok_or("invalid receipt path")?;
-    fs::create_dir_all(parent).map_err(|_| "unable to create receipt directory")?;
-    let temporary = path.with_extension("new");
-    fs::write(
-        &temporary,
-        serde_json::to_vec(receipt).map_err(|_| "unable to encode installation receipt")?,
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkflowJournal {
+    schema_version: u32,
+    phase: String,
+    service: Option<service::InstallReceipt>,
+    codex: Option<codex::Receipt>,
+}
+fn workflow_journal_path() -> PathBuf {
+    root().join(".install-workflow-journal.json")
+}
+fn write_durable(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("invalid transaction path")?;
+    fs::create_dir_all(parent).map_err(|_| "unable to create transaction directory")?;
+    let temporary = path.with_extension(format!("{}.new", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|_| "unable to create transaction record")?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "unable to write transaction record")?;
+    fs::rename(&temporary, path).map_err(|_| "unable to commit transaction record")?;
+    fs::File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| "unable to sync transaction directory".to_owned())
+}
+fn write_workflow(journal: &WorkflowJournal) -> Result<(), String> {
+    write_durable(
+        &workflow_journal_path(),
+        &serde_json::to_vec(journal).map_err(|_| "unable to encode transaction journal")?,
     )
-    .map_err(|_| "unable to write installation receipt")?;
-    fs::rename(temporary, path).map_err(|_| "unable to commit installation receipt".to_owned())
+}
+fn clear_workflow() -> Result<(), String> {
+    let path = workflow_journal_path();
+    if path.exists() {
+        fs::remove_file(&path).map_err(|_| "unable to clear transaction journal")?;
+        fs::File::open(path.parent().ok_or("invalid transaction path")?)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| "unable to sync transaction directory")?;
+    }
+    Ok(())
+}
+fn recover_workflow() -> Result<(), String> {
+    let path = workflow_journal_path();
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(());
+    };
+    let journal: WorkflowJournal =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid installation transaction journal")?;
+    if journal.schema_version != 1 {
+        return Err("unsupported installation transaction journal".into());
+    }
+    if journal.phase == "committed" && receipt_path().exists() {
+        return clear_workflow();
+    }
+    if let Some(codex) = &journal.codex {
+        codex::restore(codex)?;
+    }
+    if let Some(service) = &journal.service {
+        service::uninstall(service, false, &RealExecutor)?;
+    }
+    clear_workflow()
+}
+fn write_receipt(receipt: &Receipt) -> Result<(), String> {
+    write_durable(
+        &receipt_path(),
+        &serde_json::to_vec(receipt).map_err(|_| "unable to encode installation receipt")?,
+    )
 }
 fn install(json: bool, clients: Vec<String>) -> i32 {
     if clients.iter().any(|c| c != "codex") {
@@ -125,6 +183,14 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
             "unsupported integration",
             serde_json::json!({"schema_version":1,"error":"unsupported_integration"}),
             ExitCode::Integration.code(),
+        );
+    }
+    if let Err(e) = recover_workflow() {
+        return output(
+            json,
+            &e,
+            serde_json::json!({"schema_version":1,"error":"recovery_failed"}),
+            ExitCode::Config.code(),
         );
     }
     let source = match std::env::current_exe() {
@@ -143,9 +209,24 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
         source_binary: source,
     };
     let executor = RealExecutor;
+    let mut journal = WorkflowJournal {
+        schema_version: 1,
+        phase: "prepared".into(),
+        service: None,
+        codex: None,
+    };
+    if let Err(e) = write_workflow(&journal) {
+        return output(
+            json,
+            &e,
+            serde_json::json!({"schema_version":1,"error":"journal_failed"}),
+            ExitCode::Config.code(),
+        );
+    }
     let receipt = match service::install(&ctx, &executor) {
         Ok(x) => x,
         Err(e) => {
+            let _ = clear_workflow();
             return output(
                 json,
                 &e,
@@ -154,19 +235,59 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
             );
         }
     };
+    journal.phase = "service".into();
+    journal.service = Some(receipt.clone());
+    if let Err(e) = write_workflow(&journal) {
+        let rollback = recover_workflow();
+        return output(
+            json,
+            &format!(
+                "{e}{}",
+                rollback
+                    .err()
+                    .map(|r| format!("; rollback failed: {r}"))
+                    .unwrap_or_default()
+            ),
+            serde_json::json!({"schema_version":1,"error":"journal_failed"}),
+            ExitCode::Config.code(),
+        );
+    }
     let config = codex::config_path(None);
     let integration = match codex::apply(&config, "http://127.0.0.1:8787") {
         Ok(x) => x,
         Err(e) => {
-            let _ = service::uninstall(&receipt, false, &RealExecutor);
+            let rollback = recover_workflow();
             return output(
                 json,
-                &e,
+                &format!(
+                    "{e}{}",
+                    rollback
+                        .err()
+                        .map(|r| format!("; rollback failed: {r}"))
+                        .unwrap_or_default()
+                ),
                 serde_json::json!({"schema_version":1,"error":"integration_failed"}),
                 ExitCode::Integration.code(),
             );
         }
     };
+    journal.phase = "codex".into();
+    journal.codex = Some(integration.clone());
+    if let Err(e) = write_workflow(&journal) {
+        let rollback = recover_workflow();
+        return output(
+            json,
+            &format!(
+                "{e}{}",
+                rollback
+                    .err()
+                    .map(|r| format!("; rollback failed: {r}"))
+                    .unwrap_or_default()
+            ),
+            serde_json::json!({"schema_version":1,"error":"journal_failed"}),
+            ExitCode::Config.code(),
+        );
+    }
     if write_receipt(&Receipt {
         schema_version: 1,
         service: receipt.clone(),
@@ -174,12 +295,26 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
     })
     .is_err()
     {
-        let _ = codex::restore(&integration);
-        let _ = service::uninstall(&receipt, false, &RealExecutor);
+        let rollback = recover_workflow();
         return output(
             json,
-            "unable to write installation receipt",
+            &format!(
+                "unable to write installation receipt{}",
+                rollback
+                    .err()
+                    .map(|r| format!("; rollback failed: {r}"))
+                    .unwrap_or_default()
+            ),
             serde_json::json!({"schema_version":1,"error":"receipt_failed"}),
+            ExitCode::Config.code(),
+        );
+    }
+    journal.phase = "committed".into();
+    if let Err(e) = write_workflow(&journal).and_then(|_| clear_workflow()) {
+        return output(
+            json,
+            &e,
+            serde_json::json!({"schema_version":1,"error":"commit_failed"}),
             ExitCode::Config.code(),
         );
     }
@@ -191,6 +326,14 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
     )
 }
 fn uninstall(json: bool, purge: bool) -> i32 {
+    if let Err(e) = recover_workflow() {
+        return output(
+            json,
+            &e,
+            serde_json::json!({"schema_version":1,"error":"recovery_failed"}),
+            ExitCode::Config.code(),
+        );
+    }
     let receipt: Receipt = match std::fs::read(receipt_path())
         .ok()
         .and_then(|x| serde_json::from_slice(&x).ok())
