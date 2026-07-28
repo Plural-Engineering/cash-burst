@@ -56,6 +56,11 @@ jobs:
         with: { toolchain: '1.85' }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with: { path: release-binaries }
+      - name: Assert tag and package versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/verify-release-metadata.mjs "$GITHUB_REF_NAME"
       - name: Assemble and verify packages
         shell: bash
         run: |
@@ -69,17 +74,13 @@ jobs:
             --target x86_64-pc-windows-msvc --binary release-binaries/x86_64-pc-windows-msvc/cash-burst.exe \
             --out dist
           node scripts/build-npm-packages.mjs --verify dist
-          cargo install cargo-cyclonedx --locked
+          cargo install cargo-cyclonedx --version 0.5.9 --locked
           cargo cyclonedx --format json --output-cdx
           cp cash-burst.cdx.json dist/cash-burst.cdx.json
       - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
         with: { subject-path: 'dist/*' }
       - name: Publish platform packages, then launcher
         if: ${{ github.event_name == 'push' || inputs.publish }}
-        run: |
-          set -euo pipefail
-          node -e "const m=require('./dist/manifest.json'); for (const a of m.artifacts.filter(a=>a.package !== 'cash-burst')) console.log(a.tarball)" | while read -r tarball; do npm publish "dist/$tarball" --provenance --access public; done
-          root_tarball="$(node -e 'const m=require("./dist/manifest.json"); console.log(m.artifacts.find(a=>a.package === "cash-burst").tarball)')"
-          npm publish "dist/$root_tarball" --provenance --access public
+        run: node scripts/publish-npm-packages.mjs dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with: { name: release-artifacts, path: dist }

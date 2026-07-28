@@ -4,7 +4,14 @@ import { readFileSync, mkdtempSync, writeFileSync, appendFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { binaryName, detectLibc, run, SUPPORTED_TARGETS, target } from '../bin/cash-burst.js';
-import { args, assemble, verify } from '../../../scripts/build-npm-packages.mjs';
+import { args, assemble, assertFormat, verify } from '../../../scripts/build-npm-packages.mjs';
+import { publish } from '../../../scripts/publish-npm-packages.mjs';
+import { verifyReleaseMetadata } from '../../../scripts/verify-release-metadata.mjs';
+
+function elf(machine) { const b = Buffer.alloc(20); b.write('\x7fELF'); b[4] = 2; b[5] = 1; b.writeUInt16LE(machine, 18); return b; }
+function mach(cpu) { const b = Buffer.alloc(8); b.writeUInt32BE(0xcffaedfe); b.writeUInt32LE(cpu, 4); return b; }
+function pe(machine = 0x8664) { const b = Buffer.alloc(0x86); b.write('MZ'); b.writeUInt32LE(0x80, 0x3c); b.write('PE\0\0', 0x80); b.writeUInt16LE(machine, 0x84); return b; }
+function binary(temp, name, contents) { const file = path.join(temp, name); writeFileSync(file, contents); return file; }
 
 test('maps every supported OS, CPU, and libc combination', () => {
   assert.equal(target('darwin', 'arm64'), 'cash-burst-darwin-arm64');
@@ -60,7 +67,7 @@ test('package metadata, plugin, and skill have the public contract', () => {
 
 test('assembler writes stable manifest and checksums from an explicit binary', () => {
   const temp = mkdtempSync(path.join(tmpdir(), 'cash-burst assembler '));
-  const binary = path.join(temp, 'cash-burst'); writeFileSync(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]));
+  const binary = path.join(temp, 'cash-burst'); writeFileSync(binary, elf(62));
   const root = path.resolve(new URL('../../..', import.meta.url).pathname);
   const first = assemble({ pairs: [{ triple: 'x86_64-unknown-linux-gnu', binary }], out: path.join(temp, 'one'), root });
   const second = assemble({ pairs: [{ triple: 'x86_64-unknown-linux-gnu', binary }], out: path.join(temp, 'two'), root });
@@ -76,9 +83,57 @@ test('assembler parses repeated target/binary pairs and rejects incomplete pairs
 
 test('checksum verification rejects modified tarballs', () => {
   const temp = mkdtempSync(path.join(tmpdir(), 'cash-burst checksum '));
-  const binary = path.join(temp, 'cash-burst'); writeFileSync(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]));
+  const binary = path.join(temp, 'cash-burst'); writeFileSync(binary, elf(62));
   const root = path.resolve(new URL('../../..', import.meta.url).pathname);
   const out = path.join(temp, 'out'); const manifest = assemble({ pairs: [{ triple: 'x86_64-unknown-linux-gnu', binary }], out, root });
   appendFileSync(path.join(out, manifest.artifacts[0].tarball), 'corrupt');
   assert.throws(() => verify(out), /checksum mismatch/);
+});
+
+test('assembler rejects corrupt and wrong-architecture Mach-O, ELF, and PE fixtures', () => {
+  const temp = mkdtempSync(path.join(tmpdir(), 'cash-burst formats '));
+  const cases = [
+    ['aarch64-apple-darwin', mach(0x0100000c), mach(0x01000007)],
+    ['x86_64-apple-darwin', mach(0x01000007), mach(0x0100000c)],
+    ['aarch64-unknown-linux-gnu', elf(183), elf(62)],
+    ['x86_64-unknown-linux-gnu', elf(62), elf(183)],
+    ['x86_64-unknown-linux-musl', elf(62), elf(183)],
+    ['x86_64-pc-windows-msvc', pe(), pe(0xaa64)],
+  ];
+  for (const [triple, good, bad] of cases) {
+    assert.doesNotThrow(() => assertFormat(binary(temp, `${triple}-good`, good), triple));
+    assert.throws(() => assertFormat(binary(temp, `${triple}-wrong`, bad), triple), /does not match/);
+    assert.throws(() => assertFormat(binary(temp, `${triple}-corrupt`, Buffer.alloc(1)), triple), /truncated|not a/);
+  }
+  const fat = Buffer.alloc(28); fat.writeUInt32BE(0xcafebabe); fat.writeUInt32BE(1, 4); fat.writeUInt32BE(0x0100000c, 8);
+  assert.doesNotThrow(() => assertFormat(binary(temp, 'fat-arm', fat), 'aarch64-apple-darwin'));
+  assert.throws(() => assertFormat(binary(temp, 'fat-missing', fat), 'x86_64-apple-darwin'), /lacks CPU/);
+});
+
+test('publish preflight rejects conflicts and retry skips exact existing packages', () => {
+  const temp = mkdtempSync(path.join(tmpdir(), 'cash-burst publish '));
+  const out = path.join(temp, 'out'); const root = path.resolve(new URL('../../..', import.meta.url).pathname);
+  const manifest = assemble({ pairs: [{ triple: 'x86_64-unknown-linux-gnu', binary: binary(temp, 'cash burst', elf(62)) }], out, root });
+  const registry = new Map(); const calls = [];
+  const runner = (argv) => {
+    calls.push(argv); const [command, spec] = argv;
+    if (command === 'view') { const [name] = spec.split('@'); return registry.has(name) ? { status: 0, stdout: JSON.stringify(registry.get(name)) } : { status: 1, stderr: 'E404' }; }
+    if (command === 'publish') { const artifact = manifest.artifacts.find((a) => argv[1].endsWith(a.tarball)); registry.set(artifact.package, artifact.integrity); return { status: 0, stdout: '' }; }
+    throw new Error(`unexpected npm command ${command}`);
+  };
+  registry.set(manifest.artifacts[0].package, 'sha512-not-the-local-tarball');
+  assert.throws(() => publish({ out, runner }), /registry conflict/);
+  assert.equal(calls.some((call) => call[0] === 'publish'), false);
+  calls.length = 0; registry.clear();
+  for (const artifact of manifest.artifacts) registry.set(artifact.package, artifact.integrity);
+  const state = publish({ out, runner });
+  assert.equal(calls.some((call) => call[0] === 'publish'), false);
+  assert.equal(Object.values(state.packages).every((entry) => entry.status === 'verified-existing'), true);
+});
+
+test('release metadata requires an exact tag matching every package version', () => {
+  const root = path.resolve(new URL('../../..', import.meta.url).pathname);
+  assert.equal(verifyReleaseMetadata('v0.1.0', root), '0.1.0');
+  assert.throws(() => verifyReleaseMetadata('v0.1.1', root), /tag\/Cargo\/npm version mismatch/);
+  assert.throws(() => verifyReleaseMetadata('release-0.1.0', root), /exact v<version> tag/);
 });
