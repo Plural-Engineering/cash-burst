@@ -212,7 +212,14 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
     // locked variants avoid taking the same advisory lock a second time.
     let _lifecycle_lock = match service::acquire_lifecycle_lock(&root()) {
         Ok(lock) => lock,
-        Err(e) => return output(json, &e, serde_json::json!({"schema_version":1,"error":"lock_failed"}), ExitCode::Config.code()),
+        Err(e) => {
+            return output(
+                json,
+                &e,
+                serde_json::json!({"schema_version":1,"error":"lock_failed"}),
+                ExitCode::Config.code(),
+            );
+        }
     };
     if let Err(e) = recover_workflow() {
         return output(
@@ -359,7 +366,14 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
 fn uninstall(json: bool, purge: bool) -> i32 {
     let _lifecycle_lock = match service::acquire_lifecycle_lock(&root()) {
         Ok(lock) => lock,
-        Err(e) => return output(json, &e, serde_json::json!({"schema_version":1,"error":"lock_failed"}), ExitCode::Config.code()),
+        Err(e) => {
+            return output(
+                json,
+                &e,
+                serde_json::json!({"schema_version":1,"error":"lock_failed"}),
+                ExitCode::Config.code(),
+            );
+        }
     };
     if let Err(e) = recover_workflow() {
         return output(

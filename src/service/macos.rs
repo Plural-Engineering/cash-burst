@@ -2,7 +2,9 @@ use super::{ServiceManager, ServicePlan};
 pub struct Macos;
 impl ServiceManager for Macos {
     fn plan_install(binary: &str) -> Result<ServicePlan, String> {
-        let state = std::path::Path::new(binary).parent().and_then(|p| p.parent())
+        let state = std::path::Path::new(binary)
+            .parent()
+            .and_then(|p| p.parent())
             .unwrap_or_else(|| std::path::Path::new("."));
         let log = state.join("logs/daemon.log");
         Ok(ServicePlan {

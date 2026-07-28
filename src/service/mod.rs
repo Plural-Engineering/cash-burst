@@ -144,8 +144,11 @@ pub fn inspect_current(binary: &Path) -> Inspection {
         match xml {
             Ok(x) if !x.status.success() => {
                 let error = String::from_utf8_lossy(&x.stderr);
-                if windows_not_found(&error) { Inspection::NotFound }
-                else { Inspection::Invalid(format!("Task Scheduler inspection failed: {error}")) }
+                if windows_not_found(&error) {
+                    Inspection::NotFound
+                } else {
+                    Inspection::Invalid(format!("Task Scheduler inspection failed: {error}"))
+                }
             }
             Ok(x) => match std::process::Command::new("schtasks.exe")
                 .args(["/Query", "/TN", "CashBurst", "/FO", "LIST", "/V"])
@@ -160,7 +163,9 @@ pub fn inspect_current(binary: &Path) -> Inspection {
                     "Task Scheduler status inspection failed: {}",
                     String::from_utf8_lossy(&status.stderr)
                 )),
-                Err(e) => Inspection::Invalid(format!("Task Scheduler status inspection failed: {e}")),
+                Err(e) => {
+                    Inspection::Invalid(format!("Task Scheduler status inspection failed: {e}"))
+                }
             },
             Err(e) => Inspection::Invalid(format!("Task Scheduler inspection failed: {e}")),
         }
@@ -219,7 +224,9 @@ pub trait CommandExecutor {
     fn write_replace(&self, path: &Path, bytes: &[u8]) -> Result<(), String>;
     fn sync_dir(&self, path: &Path) -> Result<(), String>;
     fn restrict_to_user(&self, path: &Path) -> Result<(), String>;
-    fn restrict_directory(&self, _path: &Path) -> Result<(), String> { Ok(()) }
+    fn restrict_directory(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
     /// Make a staged daemon executable without inheriting a potentially broad
     /// mode from the package cache.  The postcondition is checked again after
     /// activation, so a successful install never leaves a non-executable
@@ -346,8 +353,13 @@ impl CommandExecutor for RealExecutor {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))
                 .map_err(|_| "unable to secure service log directory")?;
-            if fs::metadata(path).map_err(|_| "unable to verify service log directory")?
-                .permissions().mode() & 0o077 != 0 {
+            if fs::metadata(path)
+                .map_err(|_| "unable to verify service log directory")?
+                .permissions()
+                .mode()
+                & 0o077
+                != 0
+            {
                 return Err("service log directory permissions are not user-only".into());
             }
             sync_parent(path)?;
@@ -714,7 +726,10 @@ pub fn install<E: CommandExecutor>(
 }
 /// Install while a caller holds `acquire_lifecycle_lock`.  The CLI uses this
 /// to cover its service, Codex and receipt transaction with one lock.
-pub fn install_locked<E: CommandExecutor>(ctx: &InstallContext, executor: &E) -> Result<InstallReceipt, String> {
+pub fn install_locked<E: CommandExecutor>(
+    ctx: &InstallContext,
+    executor: &E,
+) -> Result<InstallReceipt, String> {
     if !ctx.source_binary.is_file() {
         return Err("packaged binary is unavailable".into());
     }
@@ -879,11 +894,18 @@ pub fn install_locked<E: CommandExecutor>(ctx: &InstallContext, executor: &E) ->
     }
     let mut cleanup = Vec::new();
     for artifact in [&old_binary, &old_service] {
-        if let Err(e) = executor.remove_file(artifact) { cleanup.push(e); }
+        if let Err(e) = executor.remove_file(artifact) {
+            cleanup.push(e);
+        }
     }
-    if let Err(e) = executor.sync_dir(&ctx.root) { cleanup.push(e); }
+    if let Err(e) = executor.sync_dir(&ctx.root) {
+        cleanup.push(e);
+    }
     if !cleanup.is_empty() {
-        return Err(format!("installation committed but cleanup failed: {}", cleanup.join("; ")));
+        return Err(format!(
+            "installation committed but cleanup failed: {}",
+            cleanup.join("; ")
+        ));
     }
     executor.remove_file(&journal_path)?;
     Ok(receipt)

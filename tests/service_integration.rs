@@ -4,8 +4,7 @@ use cash_burst::{
         CommandExecutor, Inspection, InstallContext, InstallReceipt, RealExecutor, ServiceManager,
         acquire_lifecycle_lock, inspect_launchctl_print, inspect_schtasks_query,
         inspect_systemd_show, inspect_task_xml, install, linux::Linux, macos::Macos, uninstall,
-        validate_receipt,
-        verify_windows_acl_output, windows::Windows, windows_acl_plan,
+        validate_receipt, verify_windows_acl_output, windows::Windows, windows_acl_plan,
     },
 };
 use std::{
@@ -460,17 +459,46 @@ fn crash_matrix_reopens_real_filesystem_at_every_named_mutation() {
         let root = state.path().to_path_buf();
         let run = |executor: &FsExecutor, receipt: Option<&InstallReceipt>| match flow {
             "fresh" | "upgrade" => install(
-                &InstallContext { root: root.clone(), source_binary: "/bin/sh".into() },
+                &InstallContext {
+                    root: root.clone(),
+                    source_binary: "/bin/sh".into(),
+                },
                 executor,
-            ).map(|_| ()),
+            )
+            .map(|_| ()),
             "uninstall" => uninstall(receipt.unwrap(), false, executor),
             _ => unreachable!(),
         };
         let setup_log = Arc::new(Mutex::new(Vec::new()));
-        let setup = FsExecutor { root: root.clone(), log: setup_log.clone(), entered: None, release: None, crash_at: None };
-        let receipt = if flow == "fresh" { None } else { Some(install(&InstallContext { root: root.clone(), source_binary: "/bin/sh".into() }, &setup).unwrap()) };
+        let setup = FsExecutor {
+            root: root.clone(),
+            log: setup_log.clone(),
+            entered: None,
+            release: None,
+            crash_at: None,
+        };
+        let receipt = if flow == "fresh" {
+            None
+        } else {
+            Some(
+                install(
+                    &InstallContext {
+                        root: root.clone(),
+                        source_binary: "/bin/sh".into(),
+                    },
+                    &setup,
+                )
+                .unwrap(),
+            )
+        };
         let baseline_log = Arc::new(Mutex::new(Vec::new()));
-        let baseline = FsExecutor { root: root.clone(), log: baseline_log.clone(), entered: None, release: None, crash_at: None };
+        let baseline = FsExecutor {
+            root: root.clone(),
+            log: baseline_log.clone(),
+            entered: None,
+            release: None,
+            crash_at: None,
+        };
         run(&baseline, receipt.as_ref()).unwrap();
         let boundaries = baseline_log
             .lock()
@@ -482,29 +510,75 @@ fn crash_matrix_reopens_real_filesystem_at_every_named_mutation() {
             let case = tempfile::tempdir().unwrap();
             let case_root = case.path().to_path_buf();
             let prep_log = Arc::new(Mutex::new(Vec::new()));
-            let prep = FsExecutor { root: case_root.clone(), log: prep_log, entered: None, release: None, crash_at: None };
-            let case_receipt = if flow == "fresh" { None } else { Some(install(&InstallContext { root: case_root.clone(), source_binary: "/bin/sh".into() }, &prep).unwrap()) };
+            let prep = FsExecutor {
+                root: case_root.clone(),
+                log: prep_log,
+                entered: None,
+                release: None,
+                crash_at: None,
+            };
+            let case_receipt = if flow == "fresh" {
+                None
+            } else {
+                Some(
+                    install(
+                        &InstallContext {
+                            root: case_root.clone(),
+                            source_binary: "/bin/sh".into(),
+                        },
+                        &prep,
+                    )
+                    .unwrap(),
+                )
+            };
             let crash_log = Arc::new(Mutex::new(Vec::new()));
-            let crashing = FsExecutor { root: case_root.clone(), log: crash_log, entered: None, release: None, crash_at: Some(crash_at) };
-            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match flow {
-                    "fresh" | "upgrade" => install(&InstallContext { root: case_root.clone(), source_binary: "/bin/sh".into() }, &crashing).map(|_| ()),
-                    "uninstall" => uninstall(case_receipt.as_ref().unwrap(), false, &crashing),
-                    _ => unreachable!(),
-                }
+            let crashing = FsExecutor {
+                root: case_root.clone(),
+                log: crash_log,
+                entered: None,
+                release: None,
+                crash_at: Some(crash_at),
+            };
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match flow {
+                "fresh" | "upgrade" => install(
+                    &InstallContext {
+                        root: case_root.clone(),
+                        source_binary: "/bin/sh".into(),
+                    },
+                    &crashing,
+                )
+                .map(|_| ()),
+                "uninstall" => uninstall(case_receipt.as_ref().unwrap(), false, &crashing),
+                _ => unreachable!(),
             }));
             assert!(crashed.is_err(), "{flow} boundary {crash_at} did not crash");
-            let reopened = FsExecutor { root: case_root.clone(), log: Arc::new(Mutex::new(Vec::new())), entered: None, release: None, crash_at: None };
+            let reopened = FsExecutor {
+                root: case_root.clone(),
+                log: Arc::new(Mutex::new(Vec::new())),
+                entered: None,
+                release: None,
+                crash_at: None,
+            };
             match flow {
                 "fresh" | "upgrade" => {
-                    install(&InstallContext { root: case_root.clone(), source_binary: "/bin/sh".into() }, &reopened).unwrap();
+                    install(
+                        &InstallContext {
+                            root: case_root.clone(),
+                            source_binary: "/bin/sh".into(),
+                        },
+                        &reopened,
+                    )
+                    .unwrap();
                 }
                 "uninstall" => {
                     uninstall(case_receipt.as_ref().unwrap(), false, &reopened).unwrap();
                 }
                 _ => unreachable!(),
             };
-            assert!(!case_root.join(".install-journal.json").exists(), "{flow} boundary {crash_at} left journal");
+            assert!(
+                !case_root.join(".install-journal.json").exists(),
+                "{flow} boundary {crash_at} left journal"
+            );
         }
     }
 }
@@ -760,14 +834,46 @@ fn installed_binary_and_log_directory_are_private_and_executable() {
     use std::os::unix::fs::PermissionsExt;
     let state = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
-    let executor = FsExecutor { root: state.path().into(), log, entered: None, release: None, crash_at: None };
-    let receipt = install(&InstallContext { root: state.path().into(), source_binary: "/bin/sh".into() }, &executor).unwrap();
-    assert_eq!(std::fs::metadata(&receipt.binary).unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(std::fs::metadata(state.path().join("logs")).unwrap().permissions().mode() & 0o077, 0);
+    let executor = FsExecutor {
+        root: state.path().into(),
+        log,
+        entered: None,
+        release: None,
+        crash_at: None,
+    };
+    let receipt = install(
+        &InstallContext {
+            root: state.path().into(),
+            source_binary: "/bin/sh".into(),
+        },
+        &executor,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::metadata(&receipt.binary)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(state.path().join("logs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077,
+        0
+    );
     let linux = Linux::plan_install(&receipt.binary.display().to_string()).unwrap();
-    assert!(linux.contents.contains("StartLimitBurst=5") && linux.contents.contains("logs/daemon.log"));
+    assert!(
+        linux.contents.contains("StartLimitBurst=5") && linux.contents.contains("logs/daemon.log")
+    );
     let windows = Windows::plan_install(r"C:\\Cash Burst\\bin\\cash-burst.exe").unwrap();
-    assert!(windows.contents.contains("RestartOnFailure") && windows.contents.contains("logs/daemon.log"));
+    assert!(
+        windows.contents.contains("RestartOnFailure")
+            && windows.contents.contains("logs/daemon.log")
+    );
 }
 
 #[cfg(unix)]
