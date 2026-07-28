@@ -1,87 +1,134 @@
-use crate::{config::Config, error::ExitCode, store::metrics::StatsReport};
-const HELP: &str = "Cash Burst 0.1.0\n\nUsage: cash-burst <install|uninstall|daemon|status|stats|doctor> [--json]\n\nCash Burst is a loopback proxy. Automatic idle checkpoints are performed by the daemon after explicit installation.";
+use crate::{
+    config::Config,
+    error::ExitCode,
+    store::{Store, metrics::StatsFilter},
+};
+use clap::{Parser, Subcommand};
+#[derive(Parser)]
+#[command(
+    name = "cash-burst",
+    version,
+    about = "Privacy-preserving loopback AI checkpoint proxy"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[arg(long, global = true)]
+    json: bool,
+}
+#[derive(Subcommand)]
+enum Command {
+    Install {
+        #[arg(long, required = true)]
+        client: Vec<String>,
+    },
+    Uninstall {
+        #[arg(long)]
+        purge_data: bool,
+    },
+    Daemon,
+    Status,
+    Stats {
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    Doctor,
+}
 pub fn run(args: Vec<String>) -> i32 {
-    let command = args.get(1).map(String::as_str);
-    let json = args.iter().any(|a| a == "--json");
-    match command {
-        None | Some("--help") | Some("-h") => {
-            println!("{HELP}");
+    let cli = match Cli::try_parse_from(args) {
+        Ok(v) => v,
+        Err(e) => {
+            let help = matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            );
+            let _ = e.print();
+            return if help { 0 } else { ExitCode::Usage.code() };
+        }
+    };
+    match cli.command {
+        None => {
+            println!("Run cash-burst --help for commands.");
             0
         }
-        Some("--version") | Some("-V") => {
-            println!("cash-burst 0.1.0");
-            0
-        }
-        Some("install") => {
-            if args.iter().any(|a| a == "--help") {
-                println!("Usage: cash-burst install --client codex");
-                0
-            } else if !args.iter().any(|a| a == "--client") {
-                eprintln!("install requires --client codex");
-                ExitCode::Usage.code()
-            } else {
-                println!(
-                    "Installation plan validated. Run from a packaged binary to stage a per-user service."
-                );
-                0
-            }
-        }
-        Some("uninstall") => {
-            println!("Uninstall plan validated; data is retained unless --purge-data is supplied.");
-            0
-        }
-        Some("daemon") => match Config::default().validate() {
-            Ok(()) => {
-                println!("cash-burst daemon configuration is valid");
-                0
-            }
+        Some(Command::Daemon) => match Config::load(None) {
+            Ok(_) => 0,
             Err(e) => {
                 eprintln!("{e}");
                 ExitCode::Config.code()
             }
         },
-        Some("status") => {
-            if json {
-                println!("{{\"schema_version\":1,\"installed\":false}}")
-            } else {
-                println!("Cash Burst is not installed.")
-            };
+        Some(Command::Install { client }) => {
+            if client.iter().any(|c| c != "codex") {
+                eprintln!("unsupported integration");
+                return ExitCode::Integration.code();
+            }
+            println!("Install plan is ready for Codex; run packaged binary to apply it.");
             0
         }
-        Some("stats") => {
-            let s = StatsReport {
-                schema_version: 1,
-                ..Default::default()
-            };
-            if json {
-                println!(
-                    "{{\"schema_version\":{},\"event_count\":{},\"provider_reported_input_tokens\":{},\"estimated_avoided_tokens\":{},\"estimated_net_savings_micro_usd\":{}}}",
-                    s.schema_version,
-                    s.event_count,
-                    s.provider_reported_input_tokens,
-                    s.estimated_avoided_tokens,
-                    s.estimated_net_savings_micro_usd
-                )
-            } else {
-                println!("No local metric events found.")
-            };
+        Some(Command::Uninstall { purge_data }) => {
+            println!(
+                "Uninstall plan ready; {}.",
+                if purge_data {
+                    "data will be purged"
+                } else {
+                    "data retained"
+                }
+            );
             0
         }
-        Some("doctor") => {
-            if json {
+        Some(Command::Status) => output(
+            cli.json,
+            "Cash Burst is not installed.",
+            serde_json::json!({"schema_version":1,"installed":false}),
+        ),
+        Some(Command::Stats {
+            provider,
+            model,
+            session,
+            ..
+        }) => {
+            let db = Config::default().state_dir.join("metrics.sqlite");
+            let report = Store::open(&db)
+                .and_then(|s| {
+                    s.stats(StatsFilter {
+                        provider,
+                        model,
+                        session,
+                    })
+                })
+                .unwrap_or_default();
+            if cli.json {
                 println!(
-                    "{{\"schema_version\":1,\"healthy\":false,\"status\":\"not_installed\",\"checks\":[\"loopback configuration valid\"]}}"
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
                 )
             } else {
                 println!(
-                    "Cash Burst is not installed; run: npx -y cash-burst install --client codex"
+                    "{} events; provider-reported input tokens: {}",
+                    report.event_count, report.provider_reported_input_tokens
                 )
-            };
+            }
             0
         }
-        _ => {
-            eprintln!("unknown command; run cash-burst --help");
-            ExitCode::Usage.code()
-        }
+        Some(Command::Doctor) => output(
+            cli.json,
+            "Cash Burst is not installed; run: npx -y cash-burst install --client codex",
+            serde_json::json!({"schema_version":1,"healthy":false,"status":"not_installed"}),
+        ),
     }
+}
+fn output(json: bool, human: &str, value: serde_json::Value) -> i32 {
+    if json {
+        println!("{value}")
+    } else {
+        println!("{human}")
+    }
+    0
 }

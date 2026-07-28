@@ -1,10 +1,12 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum ProviderKind {
     OpenAiResponses,
     OpenAiChat,
     AnthropicMessages,
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -19,8 +21,11 @@ pub struct RequestFacts {
     pub stream: bool,
     pub ttl_secs: u64,
     pub cacheable_prefix_tokens: i64,
+    pub canonical: serde_json::Value,
+    pub recent_turns: usize,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Checkpoint {
     pub facts: Vec<String>,
     pub decisions: Vec<String>,
@@ -29,7 +34,7 @@ pub struct Checkpoint {
     pub artifacts: Vec<Artifact>,
     pub recent_context: String,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artifact {
     pub name: String,
     pub reference: String,

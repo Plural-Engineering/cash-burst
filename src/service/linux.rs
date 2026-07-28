@@ -5,7 +5,7 @@ impl ServiceManager for Linux {
         Ok(ServicePlan {
             file_name: "cash-burst.service".into(),
             contents: format!(
-                "[Service]\nExecStart={binary} daemon\nRestart=on-failure\nRestartSec=5"
+                "[Unit]\nDescription=Cash Burst\n[Service]\nExecStart={binary} daemon\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=true\n[Install]\nWantedBy=default.target"
             ),
             commands: vec!["systemctl --user enable --now cash-burst".into()],
         })

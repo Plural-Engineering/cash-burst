@@ -1,18 +1,29 @@
-use std::collections::HashMap;
-#[derive(Default)]
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{sync::Mutex, task::JoinHandle};
+#[derive(Default, Clone)]
 pub struct Scheduler {
-    deadlines: HashMap<String, (u64, u64)>,
+    tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
 }
 impl Scheduler {
-    pub fn schedule(&mut self, key: String, generation: u64, deadline_secs: u64) {
-        self.deadlines.insert(key, (generation, deadline_secs));
+    pub async fn schedule<F>(&self, key: String, generation: u64, after: Duration, callback: F)
+    where
+        F: FnOnce(u64) + Send + 'static,
+    {
+        if let Some(old) = self.tasks.lock().await.remove(&key) {
+            old.abort()
+        }
+        let tasks = self.tasks.clone();
+        let id = key.clone();
+        let h = tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            callback(generation);
+            tasks.lock().await.remove(&id);
+        });
+        self.tasks.lock().await.insert(key, h);
     }
-    pub fn due(&self, key: &str, generation: u64, now: u64) -> bool {
-        self.deadlines
-            .get(key)
-            .is_some_and(|(g, d)| *g == generation && now >= *d)
-    }
-    pub fn cancel(&mut self, key: &str) {
-        self.deadlines.remove(key);
+    pub async fn cancel(&self, key: &str) {
+        if let Some(h) = self.tasks.lock().await.remove(key) {
+            h.abort()
+        }
     }
 }

@@ -10,3 +10,6 @@ pub struct ServicePlan {
 pub trait ServiceManager {
     fn plan_install(binary: &str) -> Result<ServicePlan, String>;
 }
+pub trait CommandExecutor {
+    fn run(&self, command: &str) -> Result<(), String>;
+}

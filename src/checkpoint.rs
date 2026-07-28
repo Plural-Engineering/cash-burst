@@ -1,17 +1,40 @@
 use crate::model::Checkpoint;
-pub fn economic_gate(
-    checkpoint_cost_micro_usd: i64,
-    resume_savings_micro_usd: i64,
-    resumes: i64,
-    prefix_tokens: i64,
-    minimum_prefix_tokens: i64,
-) -> bool {
-    prefix_tokens >= minimum_prefix_tokens
-        && checkpoint_cost_micro_usd < resume_savings_micro_usd.saturating_mul(resumes)
+pub fn economic_gate(cost: i64, savings: i64, resumes: i64, prefix: i64, minimum: i64) -> bool {
+    prefix >= minimum && cost >= 0 && savings >= 0 && cost < savings.saturating_mul(resumes.max(1))
 }
-pub fn secret_free(checkpoint: &Checkpoint) -> bool {
-    let text = format!("{:?}", checkpoint).to_ascii_lowercase();
-    !["bearer ", "api_key=", "-----begin private key", "sk-"]
+pub fn validate(bytes: &[u8], max_bytes: usize, max_item: usize) -> Result<Checkpoint, String> {
+    if bytes.len() > max_bytes {
+        return Err("checkpoint exceeds size limit".into());
+    }
+    let c: Checkpoint = serde_json::from_slice(bytes).map_err(|_| "checkpoint schema invalid")?;
+    for s in c
+        .facts
         .iter()
-        .any(|needle| text.contains(needle))
+        .chain(&c.decisions)
+        .chain(&c.constraints)
+        .chain(&c.open_tasks)
+        .chain(std::iter::once(&c.recent_context))
+    {
+        if s.len() > max_item {
+            return Err("checkpoint field exceeds size limit".into());
+        }
+    }
+    if !secret_free(&c) {
+        return Err("checkpoint contains sensitive value".into());
+    }
+    Ok(c)
+}
+pub fn secret_free(c: &Checkpoint) -> bool {
+    let text = serde_json::to_string(c)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let patterns = [
+        "bearer ",
+        "api_key=",
+        "api-key=",
+        "-----begin private key",
+        "sk-",
+        "xoxb-",
+    ];
+    !patterns.iter().any(|p| text.contains(p))
 }
