@@ -46,7 +46,7 @@ fn migrations_are_idempotent_and_wal_state_reopens() {
     assert_eq!(
         conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        1
+        2
     );
 }
 
@@ -163,6 +163,9 @@ fn activation_is_atomic_and_survives_restart() {
             .event_count,
         1
     );
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.checkpoint_outcomes[0].outcome, "success");
+    assert_eq!(report.checkpoint_outcomes[0].event_count, 1);
     drop(store);
     let reopened = Store::open_with_key(&path, key).unwrap();
     assert_eq!(
@@ -219,6 +222,174 @@ fn checkpoint_generation_is_compare_and_set_and_equal_retries_are_idempotent() {
 }
 
 #[test]
+fn checkpoint_generations_use_unsigned_lexicographic_blobs() {
+    let store = Store::memory_with_key([14; 32]);
+    let activation = |generation, context: &str| CheckpointActivation {
+        session_id: "u64".into(),
+        provider: "openai".into(),
+        model: "gpt-test".into(),
+        generation,
+        created_at: 1,
+        expires_at: 10,
+        checkpoint: Checkpoint {
+            recent_context: context.into(),
+            ..checkpoint()
+        },
+        provenance: "p".into(),
+    };
+    store
+        .activate_checkpoint(activation(u64::MAX - 1, "first"), event("u64", 1))
+        .unwrap();
+    assert_eq!(
+        store
+            .activate_checkpoint(activation(u64::MAX - 1, "different"), event("u64", 1))
+            .unwrap_err(),
+        "stale checkpoint activation"
+    );
+    store
+        .activate_checkpoint(activation(u64::MAX, "last"), event("u64", 2))
+        .unwrap();
+    assert_eq!(
+        store
+            .checkpoint_for_session("u64", 2)
+            .unwrap()
+            .unwrap()
+            .generation,
+        u64::MAX
+    );
+}
+
+#[test]
+fn corrupted_checkpoint_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let store = Store::open_with_key(&path, [17; 32]).unwrap();
+    let activation = CheckpointActivation {
+        session_id: "corrupt".into(),
+        provider: "openai".into(),
+        model: "gpt-test".into(),
+        generation: 1,
+        created_at: 1,
+        expires_at: 10,
+        checkpoint: checkpoint(),
+        provenance: "p".into(),
+    };
+    store
+        .activate_checkpoint(activation, event("corrupt", 1))
+        .unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE checkpoints SET checkpoint_json=x'00'", [])
+        .unwrap();
+    assert_eq!(
+        store.checkpoint_for_session("corrupt", 2).unwrap_err(),
+        "stored checkpoint corrupted"
+    );
+}
+
+#[test]
+fn failed_v1_migration_rolls_back_and_reopens_after_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE checkpoints(session_hash BLOB PRIMARY KEY NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL,generation INTEGER NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,checkpoint_json BLOB NOT NULL,checkpoint_hash BLOB NOT NULL,provenance TEXT NOT NULL); PRAGMA user_version=1;").unwrap();
+    assert!(Store::open_with_key(&path, [18; 32]).is_err());
+    assert_eq!(
+        conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap(),
+        1
+    );
+    assert!(conn.prepare("SELECT generation FROM checkpoints").is_ok());
+    conn.execute_batch("CREATE TABLE daily_rollups(day INTEGER NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL,event_count INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,cache_read_tokens INTEGER NOT NULL,cache_write_tokens INTEGER NOT NULL,avoided_tokens INTEGER NOT NULL,checkpoint_cost INTEGER NOT NULL,gross_savings INTEGER NOT NULL,net_savings INTEGER NOT NULL,PRIMARY KEY(day,provider,model));").unwrap();
+    let store = Store::open_with_key(&path, [18; 32]).unwrap();
+    drop(store);
+    assert_eq!(
+        Connection::open(&path)
+            .unwrap()
+            .query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn report_json_is_stable_and_ratio_is_absent_without_cache_data() {
+    let store = Store::memory();
+    store.record_usage(event("json", 1)).unwrap();
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.derived_cache_read_ratio, None);
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(json.contains("\"derived_cache_read_ratio\":null"));
+    assert!(!json.contains("provider_reported_cache_hit_ratio"));
+}
+
+#[test]
+fn writer_queue_saturates_and_closed_writer_fails_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let store = Arc::new(
+        Store::open_with_options(
+            &path,
+            [15; 32],
+            StoreOptions {
+                busy_timeout: Duration::from_millis(300),
+                writer_queue_capacity: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let lock = Connection::open(&path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let first = {
+        let store = store.clone();
+        thread::spawn(move || store.record_usage(event("one", 1)))
+    };
+    thread::sleep(Duration::from_millis(20));
+    let second = {
+        let store = store.clone();
+        thread::spawn(move || store.record_usage(event("two", 2)))
+    };
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(
+        store.record_usage(event("three", 3)).unwrap_err(),
+        "persistence queue saturated"
+    );
+    lock.execute_batch("ROLLBACK;").unwrap();
+    first.join().unwrap().unwrap();
+    second.join().unwrap().unwrap();
+    store.close_writer().unwrap();
+    assert_eq!(
+        store.record_usage(event("closed", 4)).unwrap_err(),
+        "persistence writer closed"
+    );
+}
+
+#[tokio::test]
+async fn async_writer_api_and_wal_readers_work_while_writes_are_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let store = Arc::new(Store::open_with_key(&path, [16; 32]).unwrap());
+    let writer = {
+        let store = store.clone();
+        thread::spawn(move || {
+            for i in 0..100 {
+                store.record_usage(event("wal", i)).unwrap();
+            }
+        })
+    };
+    store.record_usage_async(event("async", 101)).await.unwrap();
+    while !writer.is_finished() {
+        let _ = store.stats(StatsFilter::default()).unwrap();
+    }
+    writer.join().unwrap();
+    assert_eq!(
+        store.stats(StatsFilter::default()).unwrap().event_count,
+        101
+    );
+}
+
+#[test]
 fn stats_break_down_provider_model_and_keep_session_opaque() {
     let store = Store::memory_with_key([13; 32]);
     let mut first = event("secret-session", 10);
@@ -230,8 +401,14 @@ fn stats_break_down_provider_model_and_keep_session_opaque() {
     store.record_usage(second).unwrap();
     let report = store.stats(StatsFilter::default()).unwrap();
     assert_eq!(report.provider_model.len(), 2);
-    assert_eq!(report.provider_reported_cache_hit_ratio, Some(0.75));
-    assert!(report.sessions.is_empty());
+    assert_eq!(report.derived_cache_read_ratio, Some(0.75));
+    assert_eq!(report.sessions.len(), 2);
+    assert!(
+        report
+            .sessions
+            .iter()
+            .all(|session| session.session_hash.len() == 64)
+    );
 }
 
 #[test]
@@ -274,7 +451,9 @@ fn retention_prunes_in_bounded_batches_but_keeps_rollups() {
     }
     assert_eq!(store.prune_events(200_000).unwrap(), 256);
     assert_eq!(store.prune_events(200_000).unwrap(), 44);
-    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 0);
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.event_count, 300);
+    assert_eq!(report.provider_reported_input_tokens, 2_100);
 }
 
 #[test]

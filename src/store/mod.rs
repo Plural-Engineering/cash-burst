@@ -1,39 +1,49 @@
-//! Durable, privacy-preserving local state.  SQLite is the single writer;
-//! callers are serialized by a bounded mutex rather than an unbounded queue.
+//! Durable, privacy-preserving local state.
+//!
+//! A dedicated thread owns SQLite writes. Reads use independent read-only
+//! connections, so WAL readers never contend on the writer queue.
 pub mod metrics;
 
 use crate::{
     checkpoint,
     model::{ActiveCheckpoint, Checkpoint},
-    store::metrics::{MetricEvent, StatsFilter, StatsReport},
+    store::metrics::{
+        CheckpointOutcome, MetricEvent, ProviderModelStats, SessionStats, StatsFilter, StatsReport,
+    },
 };
 use blake3::Hash;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
+    },
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const DEFAULT_RETENTION_DAYS: i64 = 90;
+const DEFAULT_QUEUE_CAPACITY: usize = 128;
 const PRUNE_BATCH: usize = 256;
+static MEMORY_DATABASE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
     pub retention_days: i64,
     pub busy_timeout: Duration,
+    pub writer_queue_capacity: usize,
 }
 impl Default for StoreOptions {
     fn default() -> Self {
         Self {
             retention_days: DEFAULT_RETENTION_DAYS,
             busy_timeout: Duration::from_secs(5),
+            writer_queue_capacity: DEFAULT_QUEUE_CAPACITY,
         }
     }
 }
 
-/// Data accepted only after checkpoint validation has succeeded.
 #[derive(Debug, Clone)]
 pub struct CheckpointActivation {
     pub session_id: String,
@@ -43,19 +53,34 @@ pub struct CheckpointActivation {
     pub created_at: i64,
     pub expires_at: i64,
     pub checkpoint: Checkpoint,
-    /// Hash or opaque identifier of the provider operation that produced it.
     pub provenance: String,
+}
+
+enum Command {
+    Record(Box<MetricEvent>, mpsc::Sender<Result<(), String>>),
+    Activate(Box<ActivationCommand>),
+    Prune(i64, mpsc::Sender<Result<usize, String>>),
+    Close(mpsc::Sender<()>),
+}
+
+struct ActivationCommand {
+    activation: CheckpointActivation,
+    event: MetricEvent,
+    bytes: Vec<u8>,
+    checkpoint_hash: Hash,
+    reply: mpsc::Sender<Result<ActiveCheckpoint, String>>,
 }
 
 #[derive(Clone)]
 pub struct Store {
-    conn: Arc<Mutex<Connection>>,
+    writer: SyncSender<Command>,
+    database: String,
+    uri: bool,
     install_key: [u8; 32],
-    retention_days: i64,
+    busy_timeout: Duration,
 }
 
 impl Store {
-    /// Opens a state database using the explicit installation-scoped key.
     pub fn open_with_key(path: &Path, install_key: [u8; 32]) -> Result<Self, String> {
         Self::open_with_options(path, install_key, StoreOptions::default())
     }
@@ -65,52 +90,70 @@ impl Store {
         install_key: [u8; 32],
         options: StoreOptions,
     ) -> Result<Self, String> {
-        if options.retention_days < 0 {
-            return Err("retention days must be non-negative".into());
+        if options.retention_days < 0 || options.writer_queue_capacity == 0 {
+            return Err("invalid store options".into());
         }
-        let conn = Connection::open(path).map_err(|_| "persistence unavailable")?;
+        let (database, uri) = if path == Path::new(":memory:") {
+            (
+                format!(
+                    "file:cash-burst-memory-{}?mode=memory&cache=shared",
+                    MEMORY_DATABASE.fetch_add(1, Ordering::Relaxed)
+                ),
+                true,
+            )
+        } else {
+            (path.to_string_lossy().into_owned(), false)
+        };
+        let conn = open_writer(&database, uri)?;
         configure(&conn, options.busy_timeout)?;
         migrate(&conn)?;
+        let (writer, receiver) = mpsc::sync_channel(options.writer_queue_capacity);
+        let retention_days = options.retention_days;
+        std::thread::Builder::new()
+            .name("cash-burst-store".into())
+            .spawn(move || writer_loop(conn, receiver, install_key, retention_days))
+            .map_err(|_| "persistence unavailable")?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            writer,
+            database,
+            uri,
             install_key,
-            retention_days: options.retention_days,
+            busy_timeout: options.busy_timeout,
         })
     }
 
-    /// Compatibility constructor. Production callers must provision the adjacent
-    /// 32-byte installation key during installation before opening the database.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let key_path = key_path(path);
-        let key = std::fs::read(key_path).map_err(|_| "installation key unavailable")?;
-        let key: [u8; 32] = key.try_into().map_err(|_| "installation key invalid")?;
+        let key: [u8; 32] = std::fs::read(key_path(path))
+            .map_err(|_| "installation key unavailable")?
+            .try_into()
+            .map_err(|_| "installation key invalid")?;
         Self::open_with_key(path, key)
     }
-
     pub fn memory() -> Self {
         Self::memory_with_key([7; 32])
     }
     pub fn memory_with_key(install_key: [u8; 32]) -> Self {
         Self::open_with_key(Path::new(":memory:"), install_key).expect("in-memory sqlite must open")
     }
-
     pub fn session_hash(&self, session_id: &str) -> String {
         self.hash(session_id).to_hex().to_string()
     }
 
-    /// Writes one event and both rollup dimensions atomically.
     pub fn record_usage(&self, event: MetricEvent) -> Result<(), String> {
         let event = event.normalized()?;
-        self.write_event(event)
+        self.call(|reply| Command::Record(Box::new(event), reply))
+    }
+    pub async fn record_usage_async(&self, event: MetricEvent) -> Result<(), String> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.record_usage(event))
+            .await
+            .map_err(|_| "persistence writer closed")?
     }
 
-    /// Atomically persists a validated checkpoint, its provenance, its checkpoint
-    /// cost event, and the corresponding rollups.  An activatable value is never
-    /// returned if any durable write failed.
     pub fn activate_checkpoint(
         &self,
         activation: CheckpointActivation,
-        event: MetricEvent,
+        mut event: MetricEvent,
     ) -> Result<ActiveCheckpoint, String> {
         if activation.session_id.is_empty()
             || activation.provider.is_empty()
@@ -122,56 +165,46 @@ impl Store {
         let checkpoint_bytes = serde_json::to_vec(&activation.checkpoint)
             .map_err(|_| "checkpoint serialization failed")?;
         checkpoint::validate(&checkpoint_bytes, 256 * 1024, 16 * 1024)?;
-        let mut event = event.normalized()?;
+        event = event.normalized()?;
         event.session_id = Some(activation.session_id.clone());
-        let session_hash = self.hash(&activation.session_id);
-        let checkpoint_hash = blake3::hash(&checkpoint_bytes);
-        let mut conn = self.conn.lock().map_err(|_| "persistence unavailable")?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| "persistence busy")?;
-        let changed = tx.execute("INSERT INTO checkpoints(session_hash,provider,model,generation,created_at,expires_at,checkpoint_json,checkpoint_hash,provenance) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(session_hash) DO UPDATE SET provider=excluded.provider,model=excluded.model,generation=excluded.generation,created_at=excluded.created_at,expires_at=excluded.expires_at,checkpoint_json=excluded.checkpoint_json,checkpoint_hash=excluded.checkpoint_hash,provenance=excluded.provenance WHERE excluded.generation > checkpoints.generation",
-            params![session_hash.as_bytes(), activation.provider, activation.model, activation.generation as i64, activation.created_at, activation.expires_at, checkpoint_bytes, checkpoint_hash.as_bytes(), activation.provenance]).map_err(|_| "checkpoint persistence failed")?;
-        if changed == 0 {
-            let existing: Option<(i64, Vec<u8>)> = tx
-                .query_row(
-                    "SELECT generation,checkpoint_hash FROM checkpoints WHERE session_hash=?1",
-                    params![session_hash.as_bytes()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|_| "checkpoint persistence failed")?;
-            if matches!(existing, Some((generation, hash)) if generation == activation.generation as i64 && hash == checkpoint_hash.as_bytes())
-            {
-                return Ok(ActiveCheckpoint {
-                    generation: activation.generation,
-                    value: activation.checkpoint,
-                });
-            }
-            return Err("stale checkpoint activation".into());
-        }
-        insert_event_and_rollups(&tx, &self.hash_for_event(&event), &event)?;
-        tx.commit().map_err(|_| "checkpoint activation failed")?;
-        Ok(ActiveCheckpoint {
-            generation: activation.generation,
-            value: activation.checkpoint,
+        event.event_kind = "checkpoint".into();
+        self.call(|reply| {
+            Command::Activate(Box::new(ActivationCommand {
+                activation,
+                event,
+                bytes: checkpoint_bytes.clone(),
+                checkpoint_hash: blake3::hash(&checkpoint_bytes),
+                reply,
+            }))
         })
     }
+    /// Async callers can await persistence without blocking a Tokio worker.
+    pub async fn activate_checkpoint_async(
+        &self,
+        activation: CheckpointActivation,
+        event: MetricEvent,
+    ) -> Result<ActiveCheckpoint, String> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.activate_checkpoint(activation, event))
+            .await
+            .map_err(|_| "persistence writer closed")?
+    }
 
-    /// Restores only a non-expired validated checkpoint.  The plaintext session
-    /// identifier is hashed before the read and never reaches SQLite.
     pub fn checkpoint_for_session(
         &self,
         session_id: &str,
         now: i64,
     ) -> Result<Option<ActiveCheckpoint>, String> {
         let hash = self.hash(session_id);
-        let conn = self.conn.lock().map_err(|_| "persistence unavailable")?;
-        let row: Option<(i64, Vec<u8>)> = conn.query_row("SELECT generation,checkpoint_json FROM checkpoints WHERE session_hash=?1 AND expires_at>=?2", params![hash.as_bytes(), now], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(|_| "persistence read failed")?;
+        let conn = self.read_connection()?;
+        let row: Option<(Vec<u8>, Vec<u8>)> = conn.query_row("SELECT generation,checkpoint_json FROM checkpoints WHERE session_hash=?1 AND expires_at>=?2", params![hash.as_bytes(), now], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(|_| "persistence read failed")?;
         row.map(|(generation, bytes)| {
+            let generation: [u8; 8] = generation
+                .try_into()
+                .map_err(|_| "stored checkpoint corrupted")?;
             serde_json::from_slice::<Checkpoint>(&bytes)
                 .map(|value| ActiveCheckpoint {
-                    generation: generation as u64,
+                    generation: u64::from_be_bytes(generation),
                     value,
                 })
                 .map_err(|_| "stored checkpoint corrupted".into())
@@ -179,68 +212,158 @@ impl Store {
         .transpose()
     }
 
-    /// Deletes at most one small batch; callers can run this opportunistically.
     pub fn prune_events(&self, now: i64) -> Result<usize, String> {
-        let cutoff = now.saturating_sub(self.retention_days.saturating_mul(86_400));
-        let conn = self.conn.lock().map_err(|_| "persistence unavailable")?;
-        conn.execute("DELETE FROM metric_events WHERE id IN (SELECT id FROM metric_events WHERE timestamp < ?1 ORDER BY id LIMIT ?2)", params![cutoff, PRUNE_BATCH as i64]).map_err(|_| "retention prune failed".to_string())
+        self.call(|reply| Command::Prune(now, reply))
     }
-
     pub fn stats(&self, filter: StatsFilter) -> Result<StatsReport, String> {
-        let session_hash = filter.session.as_deref().map(|id| self.hash(id));
-        let conn = self.conn.lock().map_err(|_| "persistence unavailable")?;
-        let mut report = conn.query_row("SELECT count(*),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_write_tokens),0),coalesce(sum(avoided_tokens),0),coalesce(sum(checkpoint_cost),0),coalesce(sum(gross_savings),0),coalesce(sum(net_savings),0) FROM metric_events WHERE (?1 IS NULL OR timestamp >= ?1) AND (?2 IS NULL OR provider = ?2) AND (?3 IS NULL OR model = ?3) AND (?4 IS NULL OR session_hash = ?4)", params![filter.since(), filter.provider, filter.model, session_hash.as_ref().map(Hash::as_bytes)], |r| Ok(StatsReport { schema_version: 1, event_count: r.get::<_, i64>(0)? as usize, provider_reported_input_tokens: r.get(1)?, provider_reported_output_tokens: r.get(2)?, provider_reported_cache_read_tokens: r.get(3)?, provider_reported_cache_write_tokens: r.get(4)?, estimated_avoided_tokens: r.get(5)?, estimated_checkpoint_cost_micro_usd: r.get(6)?, estimated_gross_savings_micro_usd: r.get(7)?, estimated_net_savings_micro_usd: r.get(8)?, ..StatsReport::default() })).map_err(|_| "persistence read failed")?;
-        let denominator = report.provider_reported_cache_read_tokens
-            + report.provider_reported_cache_write_tokens;
-        report.provider_reported_cache_hit_ratio = (denominator > 0)
-            .then(|| report.provider_reported_cache_read_tokens as f64 / denominator as f64);
-        let mut statement = conn.prepare("SELECT provider,model,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(net_savings) FROM metric_events WHERE (?1 IS NULL OR timestamp >= ?1) AND (?2 IS NULL OR provider = ?2) AND (?3 IS NULL OR model = ?3) AND (?4 IS NULL OR session_hash = ?4) GROUP BY provider,model ORDER BY provider,model").map_err(|_| "persistence read failed")?;
-        report.provider_model = statement
-            .query_map(
-                params![
-                    filter.since(),
-                    filter.provider,
-                    filter.model,
-                    session_hash.as_ref().map(Hash::as_bytes)
-                ],
-                |r| {
-                    Ok(crate::store::metrics::ProviderModelStats {
-                        provider: r.get(0)?,
-                        model: r.get(1)?,
-                        event_count: r.get::<_, i64>(2)? as usize,
-                        provider_reported_input_tokens: r.get(3)?,
-                        provider_reported_output_tokens: r.get(4)?,
-                        provider_reported_cache_read_tokens: r.get(5)?,
-                        provider_reported_cache_write_tokens: r.get(6)?,
-                        estimated_net_savings_micro_usd: r.get(7)?,
-                    })
-                },
-            )
-            .map_err(|_| "persistence read failed")?
-            .collect::<Result<_, _>>()
-            .map_err(|_| "persistence read failed")?;
-        Ok(report)
+        read_stats(
+            &self.read_connection()?,
+            &filter,
+            filter.session.as_deref().map(|id| self.hash(id)),
+        )
+    }
+    pub fn close_writer(&self) -> Result<(), String> {
+        let (reply, done) = mpsc::channel();
+        match self.writer.try_send(Command::Close(reply)) {
+            Ok(()) => done.recv().map_err(|_| "persistence writer closed".into()),
+            Err(mpsc::TrySendError::Full(_)) => Err("persistence queue saturated".into()),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err("persistence writer closed".into()),
+        }
     }
 
-    fn write_event(&self, event: MetricEvent) -> Result<(), String> {
-        let hash = self.hash_for_event(&event);
-        let mut conn = self.conn.lock().map_err(|_| "persistence unavailable")?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| "persistence busy")?;
-        insert_event_and_rollups(&tx, &hash, &event)?;
-        tx.commit().map_err(|_| "persistence write failed".into())
+    fn read_connection(&self) -> Result<Connection, String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | if self.uri {
+                OpenFlags::SQLITE_OPEN_URI
+            } else {
+                OpenFlags::empty()
+            };
+        let conn = Connection::open_with_flags(&self.database, flags)
+            .map_err(|_| "persistence read failed")?;
+        conn.busy_timeout(self.busy_timeout)
+            .map_err(|_| "persistence read failed")?;
+        Ok(conn)
+    }
+    fn call<T>(
+        &self,
+        make: impl FnOnce(mpsc::Sender<Result<T, String>>) -> Command,
+    ) -> Result<T, String> {
+        let (reply, result) = mpsc::channel();
+        match self.writer.try_send(make(reply)) {
+            Ok(()) => result.recv().map_err(|_| "persistence writer closed")?,
+            Err(mpsc::TrySendError::Full(_)) => Err("persistence queue saturated".into()),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err("persistence writer closed".into()),
+        }
     }
     fn hash(&self, session_id: &str) -> Hash {
         blake3::keyed_hash(&self.install_key, session_id.as_bytes())
     }
-    fn hash_for_event(&self, event: &MetricEvent) -> Hash {
-        self.hash(event.session_id.as_deref().unwrap_or(""))
+}
+
+fn writer_loop(
+    mut conn: Connection,
+    receiver: mpsc::Receiver<Command>,
+    key: [u8; 32],
+    retention_days: i64,
+) {
+    while let Ok(command) = receiver.recv() {
+        match command {
+            Command::Record(event, reply) => {
+                let hash =
+                    blake3::keyed_hash(&key, event.session_id.as_deref().unwrap_or("").as_bytes());
+                let _ = reply.send(write_event(&mut conn, &hash, &event));
+            }
+            Command::Activate(command) => {
+                let ActivationCommand {
+                    activation,
+                    event,
+                    bytes,
+                    checkpoint_hash,
+                    reply,
+                } = *command;
+                let hash = blake3::keyed_hash(&key, activation.session_id.as_bytes());
+                let _ = reply.send(write_activation(
+                    &mut conn,
+                    activation,
+                    event,
+                    hash,
+                    bytes,
+                    checkpoint_hash,
+                ));
+            }
+            Command::Prune(now, reply) => {
+                let cutoff = now.saturating_sub(retention_days.saturating_mul(86_400));
+                let _ = reply.send(conn.execute("DELETE FROM metric_events WHERE id IN (SELECT id FROM metric_events WHERE timestamp < ?1 ORDER BY id LIMIT ?2)", params![cutoff, PRUNE_BATCH as i64]).map_err(|_| "retention prune failed".into()));
+            }
+            Command::Close(reply) => {
+                let _ = reply.send(());
+                break;
+            }
+        }
     }
+}
+
+fn write_event(conn: &mut Connection, hash: &Hash, event: &MetricEvent) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| "persistence busy")?;
+    insert_event_and_rollups(&tx, hash, event)?;
+    tx.commit().map_err(|_| "persistence write failed".into())
+}
+fn write_activation(
+    conn: &mut Connection,
+    activation: CheckpointActivation,
+    event: MetricEvent,
+    hash: Hash,
+    bytes: Vec<u8>,
+    checkpoint_hash: Hash,
+) -> Result<ActiveCheckpoint, String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| "persistence busy")?;
+    let generation = activation.generation.to_be_bytes();
+    let changed = tx.execute("INSERT INTO checkpoints(session_hash,provider,model,generation,created_at,expires_at,checkpoint_json,checkpoint_hash,provenance) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(session_hash) DO UPDATE SET provider=excluded.provider,model=excluded.model,generation=excluded.generation,created_at=excluded.created_at,expires_at=excluded.expires_at,checkpoint_json=excluded.checkpoint_json,checkpoint_hash=excluded.checkpoint_hash,provenance=excluded.provenance WHERE excluded.generation > checkpoints.generation", params![hash.as_bytes(), activation.provider, activation.model, generation.as_slice(), activation.created_at, activation.expires_at, bytes, checkpoint_hash.as_bytes(), activation.provenance]).map_err(|_| "checkpoint persistence failed")?;
+    if changed == 0 {
+        let existing: Option<(Vec<u8>, Vec<u8>)> = tx
+            .query_row(
+                "SELECT generation,checkpoint_hash FROM checkpoints WHERE session_hash=?1",
+                params![hash.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| "checkpoint persistence failed")?;
+        if matches!(existing, Some((ref existing_generation, ref existing_hash)) if existing_generation == &generation && existing_hash == checkpoint_hash.as_bytes())
+        {
+            return Ok(ActiveCheckpoint {
+                generation: activation.generation,
+                value: activation.checkpoint,
+            });
+        }
+        return Err("stale checkpoint activation".into());
+    }
+    insert_event_and_rollups(&tx, &hash, &event)?;
+    tx.commit().map_err(|_| "checkpoint activation failed")?;
+    Ok(ActiveCheckpoint {
+        generation: activation.generation,
+        value: activation.checkpoint,
+    })
 }
 
 fn key_path(db: &Path) -> PathBuf {
     PathBuf::from(format!("{}.key", db.display()))
+}
+fn open_writer(database: &str, uri: bool) -> Result<Connection, String> {
+    Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | if uri {
+                OpenFlags::SQLITE_OPEN_URI
+            } else {
+                OpenFlags::empty()
+            },
+    )
+    .map_err(|_| "persistence unavailable".into())
 }
 fn configure(conn: &Connection, timeout: Duration) -> Result<(), String> {
     conn.busy_timeout(timeout)
@@ -248,7 +371,7 @@ fn configure(conn: &Connection, timeout: Duration) -> Result<(), String> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
     )
-    .map_err(|_| "persistence unavailable".to_string())
+    .map_err(|_| "persistence unavailable".into())
 }
 fn migrate(conn: &Connection) -> Result<(), String> {
     let version: i64 = conn
@@ -257,50 +380,92 @@ fn migrate(conn: &Connection) -> Result<(), String> {
     if version > SCHEMA_VERSION {
         return Err("persistence schema is newer than this binary".into());
     }
-    if version == 0 {
-        let legacy_ledger = table_has_column(conn, "metric_events", "id")
-            && !table_has_column(conn, "metric_events", "session_hash");
-        // Everything, including copying and retiring the old ledger, is one
-        // transaction. A crash therefore retries the migration safely.
-        conn.execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|_| "persistence migration failed")?;
-        if legacy_ledger {
-            conn.execute_batch("ALTER TABLE metric_events RENAME TO metric_events_v0;")
-                .map_err(|_| migration_rollback(conn))?;
-        }
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS checkpoints(session_hash BLOB PRIMARY KEY NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, generation INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, checkpoint_json BLOB NOT NULL, checkpoint_hash BLOB NOT NULL, provenance TEXT NOT NULL);
+    let legacy_ledger = version == 0
+        && table_has_column(conn, "metric_events", "id")
+        && !table_has_column(conn, "metric_events", "session_hash");
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|_| "persistence migration failed")?;
+    let result = (|| {
+        if version == 0 {
+            if legacy_ledger {
+                conn.execute_batch("ALTER TABLE metric_events RENAME TO metric_events_v0;")
+                    .map_err(|_| "persistence migration failed")?;
+            }
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS checkpoints(session_hash BLOB PRIMARY KEY NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, generation BLOB NOT NULL CHECK(length(generation)=8), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, checkpoint_json BLOB NOT NULL, checkpoint_hash BLOB NOT NULL, provenance TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS metric_events(id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, session_hash BLOB NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, uncompacted_tokens INTEGER NOT NULL, forwarded_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, counting_method TEXT NOT NULL, pricing_profile TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS session_rollups(session_hash BLOB PRIMARY KEY NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS daily_rollups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, PRIMARY KEY(day,provider,model));
+CREATE TABLE IF NOT EXISTS daily_rollups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, PRIMARY KEY(day,provider,model,event_kind,outcome));
 CREATE INDEX IF NOT EXISTS metric_events_time_idx ON metric_events(timestamp);
 CREATE INDEX IF NOT EXISTS metric_events_session_idx ON metric_events(session_hash);
-CREATE INDEX IF NOT EXISTS metric_events_provider_model_idx ON metric_events(provider,model);
- ").map_err(|_| migration_rollback(conn))?;
-        if legacy_ledger {
-            conn.execute_batch("INSERT INTO metric_events(timestamp,session_hash,provider,model,event_kind,outcome,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,uncompacted_tokens,forwarded_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings,counting_method,pricing_profile) SELECT timestamp,zeroblob(32),provider,model,'legacy','success',input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,0,0,avoided,checkpoint_cost,net+checkpoint_cost,net,'legacy','legacy' FROM metric_events_v0;
-INSERT INTO session_rollups SELECT session_hash,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY session_hash;
-INSERT INTO daily_rollups SELECT timestamp / 86400,provider,model,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY timestamp / 86400,provider,model;
-DROP TABLE metric_events_v0;").map_err(|_| migration_rollback(conn))?;
+CREATE INDEX IF NOT EXISTS metric_events_provider_model_idx ON metric_events(provider,model);").map_err(|_| "persistence migration failed")?;
+            if legacy_ledger {
+                conn.execute_batch("INSERT INTO metric_events(timestamp,session_hash,provider,model,event_kind,outcome,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,uncompacted_tokens,forwarded_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings,counting_method,pricing_profile) SELECT timestamp,zeroblob(32),provider,model,'legacy','success',input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,0,0,avoided,checkpoint_cost,net+checkpoint_cost,net,'legacy','legacy' FROM metric_events_v0; INSERT INTO session_rollups SELECT session_hash,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY session_hash; INSERT INTO daily_rollups SELECT timestamp/86400,provider,model,event_kind,outcome,count(*),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(avoided_tokens),sum(checkpoint_cost),sum(gross_savings),sum(net_savings) FROM metric_events GROUP BY timestamp/86400,provider,model,event_kind,outcome; DROP TABLE metric_events_v0;").map_err(|_| "persistence migration failed")?;
+            }
+        } else if version == 1 {
+            conn.execute_batch("ALTER TABLE checkpoints RENAME TO checkpoints_v1; ALTER TABLE daily_rollups RENAME TO daily_rollups_v1; CREATE TABLE checkpoints(session_hash BLOB PRIMARY KEY NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, generation BLOB NOT NULL CHECK(length(generation)=8), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, checkpoint_json BLOB NOT NULL, checkpoint_hash BLOB NOT NULL, provenance TEXT NOT NULL); CREATE TABLE daily_rollups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, PRIMARY KEY(day,provider,model,event_kind,outcome));").map_err(|_| "persistence migration failed")?;
+            let mut source = conn.prepare("SELECT session_hash,provider,model,generation,created_at,expires_at,checkpoint_json,checkpoint_hash,provenance FROM checkpoints_v1").map_err(|_| "persistence migration failed")?;
+            let rows = source
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Vec<u8>>(6)?,
+                        r.get::<_, Vec<u8>>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                })
+                .map_err(|_| "persistence migration failed")?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "persistence migration failed")?;
+            drop(source);
+            for (session, provider, model, generation, created, expires, json, hash, provenance) in
+                rows
+            {
+                conn.execute(
+                    "INSERT INTO checkpoints VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![
+                        session,
+                        provider,
+                        model,
+                        generation.to_be_bytes().as_slice(),
+                        created,
+                        expires,
+                        json,
+                        hash,
+                        provenance
+                    ],
+                )
+                .map_err(|_| "persistence migration failed")?;
+            }
+            conn.execute_batch("INSERT INTO daily_rollups SELECT day,provider,model,'legacy','unknown',event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings FROM daily_rollups_v1; DROP TABLE checkpoints_v1; DROP TABLE daily_rollups_v1;").map_err(|_| "persistence migration failed")?;
         }
-        conn.execute_batch("PRAGMA user_version=1; COMMIT;")
-            .map_err(|_| migration_rollback(conn))?;
+        conn.execute_batch("PRAGMA user_version=2; COMMIT;")
+            .map_err(|_| "persistence migration failed")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK;");
     }
-    Ok(())
+    result
 }
-fn migration_rollback(conn: &Connection) -> String {
-    let _ = conn.execute_batch("ROLLBACK;");
-    "persistence migration failed".into()
-}
+
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
-    let query = format!("PRAGMA table_info({table})");
-    let Ok(mut statement) = conn.prepare(&query) else {
+    let Ok(mut statement) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
         return false;
     };
-    let Ok(columns) = statement.query_map([], |row| row.get::<_, String>(1)) else {
-        return false;
-    };
-    columns.filter_map(Result::ok).any(|name| name == column)
+    statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|name| name == column)
 }
+
 fn insert_event_and_rollups(
     tx: &rusqlite::Transaction<'_>,
     hash: &Hash,
@@ -308,18 +473,100 @@ fn insert_event_and_rollups(
 ) -> Result<(), String> {
     let day = event.timestamp.div_euclid(86_400);
     tx.execute("INSERT INTO metric_events(timestamp,session_hash,provider,model,event_kind,outcome,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,uncompacted_tokens,forwarded_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings,counting_method,pricing_profile) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)", params![event.timestamp,hash.as_bytes(),event.provider,event.model,event.event_kind,event.outcome,event.input_tokens,event.output_tokens,event.cache_read_tokens,event.cache_write_tokens,event.estimated_uncompacted_input_tokens,event.estimated_forwarded_input_tokens,event.estimated_avoided_tokens,event.checkpoint_cost_micro_usd,event.estimated_gross_savings_micro_usd,event.estimated_net_savings_micro_usd,event.counting_method,event.pricing_profile_version]).map_err(|_| "persistence write failed")?;
-    let values = params![
-        hash.as_bytes(),
-        event.input_tokens,
-        event.output_tokens,
-        event.cache_read_tokens,
-        event.cache_write_tokens,
-        event.estimated_avoided_tokens,
-        event.checkpoint_cost_micro_usd,
-        event.estimated_gross_savings_micro_usd,
-        event.estimated_net_savings_micro_usd
-    ];
-    tx.execute("INSERT INTO session_rollups(session_hash,event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings) VALUES(?1,1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(session_hash) DO UPDATE SET event_count=event_count+1,input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,avoided_tokens=avoided_tokens+excluded.avoided_tokens,checkpoint_cost=checkpoint_cost+excluded.checkpoint_cost,gross_savings=gross_savings+excluded.gross_savings,net_savings=net_savings+excluded.net_savings", values).map_err(|_| "rollup write failed")?;
-    tx.execute("INSERT INTO daily_rollups(day,provider,model,event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings) VALUES(?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(day,provider,model) DO UPDATE SET event_count=event_count+1,input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,avoided_tokens=avoided_tokens+excluded.avoided_tokens,checkpoint_cost=checkpoint_cost+excluded.checkpoint_cost,gross_savings=gross_savings+excluded.gross_savings,net_savings=net_savings+excluded.net_savings", params![day,event.provider,event.model,event.input_tokens,event.output_tokens,event.cache_read_tokens,event.cache_write_tokens,event.estimated_avoided_tokens,event.checkpoint_cost_micro_usd,event.estimated_gross_savings_micro_usd,event.estimated_net_savings_micro_usd]).map_err(|_| "rollup write failed")?;
+    tx.execute("INSERT INTO session_rollups(session_hash,event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings) VALUES(?1,1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(session_hash) DO UPDATE SET event_count=event_count+1,input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,avoided_tokens=avoided_tokens+excluded.avoided_tokens,checkpoint_cost=checkpoint_cost+excluded.checkpoint_cost,gross_savings=gross_savings+excluded.gross_savings,net_savings=net_savings+excluded.net_savings", params![hash.as_bytes(),event.input_tokens,event.output_tokens,event.cache_read_tokens,event.cache_write_tokens,event.estimated_avoided_tokens,event.checkpoint_cost_micro_usd,event.estimated_gross_savings_micro_usd,event.estimated_net_savings_micro_usd]).map_err(|_| "rollup write failed")?;
+    tx.execute("INSERT INTO daily_rollups(day,provider,model,event_kind,outcome,event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings) VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(day,provider,model,event_kind,outcome) DO UPDATE SET event_count=event_count+1,input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,avoided_tokens=avoided_tokens+excluded.avoided_tokens,checkpoint_cost=checkpoint_cost+excluded.checkpoint_cost,gross_savings=gross_savings+excluded.gross_savings,net_savings=net_savings+excluded.net_savings", params![day,event.provider,event.model,event.event_kind,event.outcome,event.input_tokens,event.output_tokens,event.cache_read_tokens,event.cache_write_tokens,event.estimated_avoided_tokens,event.checkpoint_cost_micro_usd,event.estimated_gross_savings_micro_usd,event.estimated_net_savings_micro_usd]).map_err(|_| "rollup write failed")?;
     Ok(())
+}
+
+fn read_stats(
+    conn: &Connection,
+    filter: &StatsFilter,
+    session_hash: Option<Hash>,
+) -> Result<StatsReport, String> {
+    let session = session_hash.as_ref().map(Hash::as_bytes);
+    let ledger = "SELECT timestamp/86400 day,provider,model,event_kind,outcome,count(*) event_count,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cache_read_tokens) cache_read_tokens,sum(cache_write_tokens) cache_write_tokens,sum(avoided_tokens) avoided_tokens,sum(checkpoint_cost) checkpoint_cost,sum(gross_savings) gross_savings,sum(net_savings) net_savings FROM metric_events WHERE (?1 IS NULL OR timestamp>=?1) AND (?2 IS NULL OR provider=?2) AND (?3 IS NULL OR model=?3) AND (?4 IS NULL OR session_hash=?4) GROUP BY day,provider,model,event_kind,outcome";
+    let rollups = "SELECT day,provider,model,event_kind,outcome,event_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,avoided_tokens,checkpoint_cost,gross_savings,net_savings FROM daily_rollups d WHERE ?4 IS NULL AND (?1 IS NULL OR d.day*86400>=?1) AND (?2 IS NULL OR d.provider=?2) AND (?3 IS NULL OR d.model=?3) AND NOT EXISTS(SELECT 1 FROM metric_events e WHERE e.timestamp>=d.day*86400 AND e.timestamp<(d.day+1)*86400)";
+    let sql = format!(
+        "WITH rows AS ({ledger} UNION ALL {rollups}), totals AS (SELECT count(*) FROM rows) SELECT coalesce(sum(event_count),0),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_write_tokens),0),coalesce(sum(avoided_tokens),0),coalesce(sum(checkpoint_cost),0),coalesce(sum(gross_savings),0),coalesce(sum(net_savings),0) FROM rows"
+    );
+    let mut report = conn
+        .query_row(
+            &sql,
+            params![filter.since(), filter.provider, filter.model, session],
+            |r| {
+                Ok(StatsReport {
+                    schema_version: SCHEMA_VERSION as u8,
+                    event_count: r.get::<_, i64>(0)? as usize,
+                    provider_reported_input_tokens: r.get(1)?,
+                    provider_reported_output_tokens: r.get(2)?,
+                    provider_reported_cache_read_tokens: r.get(3)?,
+                    provider_reported_cache_write_tokens: r.get(4)?,
+                    estimated_avoided_tokens: r.get(5)?,
+                    estimated_checkpoint_cost_micro_usd: r.get(6)?,
+                    estimated_gross_savings_micro_usd: r.get(7)?,
+                    estimated_net_savings_micro_usd: r.get(8)?,
+                    ..Default::default()
+                })
+            },
+        )
+        .map_err(|_| "persistence read failed")?;
+    let denominator =
+        report.provider_reported_cache_read_tokens + report.provider_reported_cache_write_tokens;
+    report.derived_cache_read_ratio = (denominator > 0)
+        .then(|| report.provider_reported_cache_read_tokens as f64 / denominator as f64);
+    let combined = format!("WITH rows AS ({ledger} UNION ALL {rollups}) ");
+    let aggregate_params = params![filter.since(), filter.provider, filter.model, session];
+    let mut models = conn.prepare(&(combined.clone()+"SELECT provider,model,sum(event_count),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens),sum(cache_write_tokens),sum(net_savings) FROM rows GROUP BY provider,model ORDER BY provider,model")).map_err(|_| "persistence read failed")?;
+    report.provider_model = models
+        .query_map(aggregate_params, |r| {
+            Ok(ProviderModelStats {
+                provider: r.get(0)?,
+                model: r.get(1)?,
+                event_count: r.get::<_, i64>(2)? as usize,
+                provider_reported_input_tokens: r.get(3)?,
+                provider_reported_output_tokens: r.get(4)?,
+                provider_reported_cache_read_tokens: r.get(5)?,
+                provider_reported_cache_write_tokens: r.get(6)?,
+                estimated_net_savings_micro_usd: r.get(7)?,
+            })
+        })
+        .map_err(|_| "persistence read failed")?
+        .collect::<Result<_, _>>()
+        .map_err(|_| "persistence read failed")?;
+    let mut outcomes = conn.prepare(&(combined+"SELECT outcome,sum(event_count) FROM rows WHERE event_kind='checkpoint' GROUP BY outcome ORDER BY outcome")).map_err(|_| "persistence read failed")?;
+    report.checkpoint_outcomes = outcomes
+        .query_map(
+            params![filter.since(), filter.provider, filter.model, session],
+            |r| {
+                Ok(CheckpointOutcome {
+                    outcome: r.get(0)?,
+                    event_count: r.get::<_, i64>(1)? as usize,
+                })
+            },
+        )
+        .map_err(|_| "persistence read failed")?
+        .collect::<Result<_, _>>()
+        .map_err(|_| "persistence read failed")?;
+    if filter.session.is_none()
+        && filter.since.is_none()
+        && filter.provider.is_none()
+        && filter.model.is_none()
+    {
+        let mut sessions = conn
+            .prepare(
+                "SELECT hex(session_hash),event_count FROM session_rollups ORDER BY session_hash",
+            )
+            .map_err(|_| "persistence read failed")?;
+        report.sessions = sessions
+            .query_map([], |r| {
+                Ok(SessionStats {
+                    session_hash: r.get(0)?,
+                    event_count: r.get::<_, i64>(1)? as usize,
+                })
+            })
+            .map_err(|_| "persistence read failed")?
+            .collect::<Result<_, _>>()
+            .map_err(|_| "persistence read failed")?;
+    }
+    Ok(report)
 }

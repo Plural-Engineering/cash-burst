@@ -118,8 +118,9 @@ pub struct StatsReport {
     pub estimated_checkpoint_cost_micro_usd: i64,
     pub estimated_gross_savings_micro_usd: i64,
     pub estimated_net_savings_micro_usd: i64,
-    /// `Some(read / (read + write))` when cache activity was reported.
-    pub provider_reported_cache_hit_ratio: Option<f64>,
+    /// Locally derived from provider-reported cache token counters; absent
+    /// when neither counter was supplied. This is not provider-reported.
+    pub derived_cache_read_ratio: Option<f64>,
     pub provider_model: Vec<ProviderModelStats>,
     pub checkpoint_outcomes: Vec<CheckpointOutcome>,
     /// Opaque keyed hashes only; plaintext session ids are never returned.
