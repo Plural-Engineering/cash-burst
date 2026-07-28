@@ -1,0 +1,4 @@
+[advisories]
+unmaintained = "workspace"
+[licenses]
+unlicensed = "deny"

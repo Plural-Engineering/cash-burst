@@ -1,0 +1,2 @@
+import test from 'node:test'; import assert from 'node:assert/strict'; import { target, binaryName } from '../bin/cash-burst.js';
+test('maps supported targets',()=>{assert.equal(target('darwin','arm64'),'cash-burst-darwin-arm64');assert.equal(target('linux','x64','musl'),'cash-burst-linux-x64-musl');assert.equal(target('win32','x64'),'cash-burst-win32-x64-msvc');assert.equal(target('freebsd','x64'),null);assert.equal(binaryName('win32'),'cash-burst.exe');});

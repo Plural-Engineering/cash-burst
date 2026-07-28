@@ -1,0 +1,7 @@
+#!/usr/bin/env node
+import { createHash } from 'node:crypto'; import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'; import path from 'node:path';
+const targets={"aarch64-apple-darwin":"darwin-arm64","x86_64-apple-darwin":"darwin-x64","aarch64-unknown-linux-gnu":"linux-arm64-gnu","x86_64-unknown-linux-gnu":"linux-x64-gnu","x86_64-unknown-linux-musl":"linux-x64-musl","x86_64-pc-windows-msvc":"win32-x64-msvc"};
+if(process.argv.includes('--help')){console.log('Usage: build-npm-packages.mjs --target <triple> --binary <already-built binary> [--out <dir>]');process.exit(0)}
+const value=(n)=>{const i=process.argv.indexOf(n);return i<0?null:process.argv[i+1]}; const triple=value('--target'), binary=value('--binary'), out=value('--out')||'dist';
+if(!triple||!binary||!targets[triple]) throw new Error('provide a supported --target and --binary'); if(!existsSync(binary)||!statSync(binary).isFile())throw new Error('binary must be an existing regular file');
+const platform=targets[triple], destination=path.join('packages/platform',platform,'bin',platform.startsWith('win32')?'cash-burst.exe':'cash-burst');mkdirSync(path.dirname(destination),{recursive:true});cpSync(binary,destination);mkdirSync(out,{recursive:true});const digest=createHash('sha256').update(readFileSync(destination)).digest('hex');writeFileSync(path.join(out,`${platform}.json`),JSON.stringify({target:triple,package:`cash-burst-${platform}`,sha256:digest},null,2)+'\n');console.log(JSON.stringify({target:triple,sha256:digest}));

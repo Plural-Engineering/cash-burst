@@ -1,0 +1,11 @@
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "Publishing requires an explicitly configured npm environment."
