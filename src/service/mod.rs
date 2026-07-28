@@ -169,6 +169,13 @@ pub trait CommandExecutor {
         Ok(())
     }
     fn run(&self, command: &str) -> Result<(), String>;
+    /// Run a command whose output is part of the security decision.  The
+    /// default keeps existing executors simple; Windows ACL verification uses
+    /// the real output and therefore never accepts an empty result.
+    fn run_capture(&self, command: &str) -> Result<String, String> {
+        self.run(command)?;
+        Ok(String::new())
+    }
     fn create_dir_all(&self, path: &Path) -> Result<(), String>;
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), String>;
     fn copy(&self, from: &Path, to: &Path) -> Result<(), String>;
@@ -198,6 +205,21 @@ impl CommandExecutor for RealExecutor {
             .success()
             .then_some(())
             .ok_or_else(|| "service command failed".into())
+    }
+    fn run_capture(&self, command: &str) -> Result<String, String> {
+        let output = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+            .args(if cfg!(windows) {
+                ["/C", command]
+            } else {
+                ["-c", command]
+            })
+            .output()
+            .map_err(|_| "service command could not start")?;
+        if !output.status.success() {
+            return Err("service command failed".into());
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|_| "service command produced invalid output".into())
     }
     fn create_dir_all(&self, path: &Path) -> Result<(), String> {
         fs::create_dir_all(path).map_err(|_| "unable to create install directory".into())
@@ -271,20 +293,84 @@ impl CommandExecutor for RealExecutor {
         }
         #[cfg(windows)]
         {
-            self.run(&format!(
-                "icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:F\"",
-                path.display()
-            ))?;
-            self.run(&format!(
-                "icacls \"{}\" | findstr /I /C:\"%USERNAME%\" >nul",
-                path.display()
-            ))?;
+            self.run(&windows_acl_plan(path, "%USERNAME%"))?;
+            let output = self.run_capture(&format!("icacls \"{}\"", path.display()))?;
+            verify_windows_acl_output(&output, "%USERNAME%")?;
         }
         Ok(())
     }
     fn exists(&self, path: &Path) -> bool {
         path.exists()
     }
+}
+
+/// The ACL command is public so Windows behavior is testable on every host.
+/// Every principal is quoted as one icacls argument, including roots with
+/// spaces; inherited ACEs are removed before the allow-list is installed.
+pub fn windows_acl_plan(path: &Path, user: &str) -> String {
+    format!(
+        "icacls \"{}\" /inheritance:r /grant:r \"{}:(F)\" \"SYSTEM:(F)\" \"Administrators:(F)\"",
+        path.display(),
+        user
+    )
+}
+
+/// Accept only the three explicit full-control principals emitted by
+/// `windows_acl_plan`.  icacls output is intentionally treated as evidence:
+/// an empty, localized/ambiguous, inherited, deny, or foreign ACE fails
+/// closed rather than allowing activation to continue.
+pub fn verify_windows_acl_output(output: &str, user: &str) -> Result<(), String> {
+    let mut principals = std::collections::BTreeSet::new();
+    let mut inheritance_removed = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("Successfully processed") || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("(I)") || trimmed.contains(":(DENY)") {
+            return Err("installation key ACL contains inherited or deny access".into());
+        }
+        let Some((principal, rights)) = trimmed.split_once(":(") else {
+            return Err("installation key ACL output is ambiguous".into());
+        };
+        if !rights.starts_with("F)") {
+            return Err("installation key ACL is not full-control allow-list".into());
+        }
+        // icacls prefixes the first ACE with the queried path; subsequent
+        // entries are indented.  The principal is always the final token.
+        let mut principal = principal
+            .split_whitespace()
+            .last()
+            .unwrap_or_default()
+            .trim_matches('"');
+        // A user name may itself contain spaces, and the first ACE has the
+        // queried path prefix.  Preserve the complete configured principal.
+        if principal != user
+            && trimmed.contains(user)
+            && principal.ends_with(user.split_whitespace().last().unwrap_or_default())
+        {
+            principal = user;
+        }
+        if principal.eq_ignore_ascii_case(user)
+            || principal.eq_ignore_ascii_case("SYSTEM")
+            || principal.eq_ignore_ascii_case("BUILTIN\\Administrators")
+            || principal.eq_ignore_ascii_case("Administrators")
+        {
+            principals.insert(principal.to_ascii_lowercase());
+            inheritance_removed = true;
+        } else {
+            return Err("installation key ACL contains a foreign principal".into());
+        }
+    }
+    let expected = [user, "SYSTEM", "Administrators"];
+    if !inheritance_removed
+        || !expected
+            .iter()
+            .all(|p| principals.iter().any(|x| x == &p.to_ascii_lowercase()))
+    {
+        return Err("installation key ACL verification is incomplete".into());
+    }
+    Ok(())
 }
 #[derive(Debug, Clone)]
 pub struct InstallContext {
@@ -392,6 +478,11 @@ fn recover<E: CommandExecutor>(root: &Path, executor: &E) -> Result<(), String> 
     let restore = |old: &Path, target: &Path, existed: bool| -> Result<(), String> {
         if existed && executor.exists(old) {
             executor.rename(old, target)
+        } else if existed && executor.exists(target) {
+            // A journal is written before staging/backups.  If power fails
+            // before the owned backup exists, the untouched live artifact is
+            // already the valid old state.
+            Ok(())
         } else if !existed {
             executor.remove_file(target)
         } else {
@@ -707,9 +798,18 @@ pub fn uninstall<E: CommandExecutor>(
     };
     executor.boundary("uninstall.write-journal")?;
     durable_journal(&journal_path, &journal, executor)?;
-    complete_uninstall(&journal, executor)?;
-    executor.boundary("uninstall.clear-journal")?;
-    executor.remove_file(&journal_path)
+    let commit = (|| {
+        complete_uninstall(&journal, executor)?;
+        executor.boundary("uninstall.clear-journal")?;
+        executor.remove_file(&journal_path)
+    })();
+    match commit {
+        Ok(()) => Ok(()),
+        Err(error) => match recover(&receipt.root, executor) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(format!("{error}; rollback failed: {rollback}")),
+        },
+    }
 }
 pub fn validate_receipt(r: &InstallReceipt) -> Result<(), String> {
     let root = crate::config::Config::default().state_dir;

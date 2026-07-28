@@ -1,16 +1,17 @@
 use cash_burst::{
     integrations::codex,
     service::{
-        CommandExecutor, Inspection, InstallContext, InstallReceipt, ServiceManager,
+        CommandExecutor, Inspection, InstallContext, InstallReceipt, RealExecutor, ServiceManager,
         acquire_lifecycle_lock, inspect_launchctl_print, inspect_systemd_show, inspect_task_xml,
-        install, linux::Linux, macos::Macos, uninstall, validate_receipt, windows::Windows,
+        install, linux::Linux, macos::Macos, uninstall, validate_receipt,
+        verify_windows_acl_output, windows::Windows, windows_acl_plan,
     },
 };
 use std::{
     cell::RefCell,
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Barrier, mpsc},
+    sync::{Arc, Barrier, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -50,12 +51,175 @@ fn lifecycle_lock_is_exclusive_and_released_when_owner_drops() {
     acquire_lifecycle_lock(&root).expect("dropped owner must release lock");
     owner.join().unwrap();
 }
+
+#[derive(Clone)]
+struct FsExecutor {
+    root: PathBuf,
+    log: Arc<Mutex<Vec<String>>>,
+    entered: Option<mpsc::Sender<()>>,
+    release: Option<Arc<Barrier>>,
+}
+impl FsExecutor {
+    fn map(&self, path: &Path) -> PathBuf {
+        if path.starts_with(&self.root) {
+            path.into()
+        } else if path.file_name().is_some_and(|x| x == "LaunchAgents") {
+            self.root.join(".test-service")
+        } else {
+            self.root
+                .join(".test-service")
+                .join(path.file_name().unwrap_or_default())
+        }
+    }
+}
+impl CommandExecutor for FsExecutor {
+    fn boundary(&self, name: &'static str) -> Result<(), String> {
+        self.log.lock().unwrap().push(name.into());
+        if name == "install.write-journal" {
+            if let Some(tx) = &self.entered {
+                tx.send(()).unwrap();
+            }
+            if let Some(barrier) = &self.release {
+                barrier.wait();
+            }
+        }
+        Ok(())
+    }
+    fn run(&self, command: &str) -> Result<(), String> {
+        self.log.lock().unwrap().push(command.into());
+        Ok(())
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(self.map(path)).map_err(|e| e.to_string())
+    }
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        std::fs::write(self.map(path), bytes).map_err(|e| e.to_string())
+    }
+    fn copy(&self, from: &Path, to: &Path) -> Result<(), String> {
+        let from = if from == Path::new("/bin/sh") {
+            from.into()
+        } else {
+            self.map(from)
+        };
+        std::fs::copy(from, self.map(to))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), String> {
+        std::fs::rename(self.map(from), self.map(to)).map_err(|e| e.to_string())
+    }
+    fn remove_file(&self, path: &Path) -> Result<(), String> {
+        let path = self.map(path);
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        }
+    }
+    fn write_replace(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        std::fs::write(self.map(path), bytes).map_err(|e| e.to_string())
+    }
+    fn sync_dir(&self, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn restrict_to_user(&self, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.map(path).exists()
+    }
+}
+
+#[test]
+fn concurrent_install_and_install_vs_uninstall_serialize_on_os_lock() {
+    for uninstall_after in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let root = state.path().to_path_buf();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let base = FsExecutor {
+            root: root.clone(),
+            log: log.clone(),
+            entered: None,
+            release: None,
+        };
+        let receipt = install(
+            &InstallContext {
+                root: root.clone(),
+                source_binary: PathBuf::from("/bin/sh"),
+            },
+            &base,
+        )
+        .unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let release = Arc::new(Barrier::new(2));
+        let first = FsExecutor {
+            root: root.clone(),
+            log: log.clone(),
+            entered: Some(entered_tx),
+            release: Some(release.clone()),
+        };
+        let second = FsExecutor {
+            root: root.clone(),
+            log: log.clone(),
+            entered: None,
+            release: None,
+        };
+        let root1 = root.clone();
+        let one = std::thread::spawn(move || {
+            install(
+                &InstallContext {
+                    root: root1,
+                    source_binary: PathBuf::from("/bin/sh"),
+                },
+                &first,
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let receipt2 = receipt.clone();
+        let two = std::thread::spawn(move || {
+            if uninstall_after {
+                uninstall(&receipt2, false, &second)
+            } else {
+                install(
+                    &InstallContext {
+                        root: receipt2.root.clone(),
+                        source_binary: PathBuf::from("/bin/sh"),
+                    },
+                    &second,
+                )
+                .map(|_| ())
+            }
+        });
+        std::thread::sleep(Duration::from_millis(75));
+        assert!(
+            !two.is_finished(),
+            "second lifecycle operation stole the live OS lock"
+        );
+        release.wait();
+        one.join().unwrap().unwrap();
+        two.join().unwrap().unwrap();
+        let events = log.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .filter(|x| x.as_str() == "install.write-journal")
+                .count()
+                >= 2
+        );
+        if uninstall_after {
+            assert!(!receipt.binary.exists() && !receipt.key.exists());
+        } else {
+            assert!(receipt.binary.exists() && receipt.key.exists());
+        }
+        assert!(!root.join(".install-journal.json").exists());
+    }
+}
 impl CommandExecutor for Fake {
     fn boundary(&self, name: &'static str) -> Result<(), String> {
         let index = self.operations.borrow().len();
         self.operations.borrow_mut().push(name);
         if self.crash_operation.borrow().is_some_and(|x| x == index) {
-            return Err("simulated crash".into());
+            panic!("simulated crash");
         }
         if self.fail_operation.borrow().is_some_and(|x| x == index) {
             return Err("injected failure".into());
@@ -111,67 +275,144 @@ impl CommandExecutor for Fake {
     }
 }
 
-fn lifecycle(fake: &Fake) -> Result<InstallReceipt, String> {
-    let state = tempfile::tempdir().unwrap();
+fn lifecycle_at(root: PathBuf, fake: &Fake) -> Result<InstallReceipt, String> {
     install(
         &InstallContext {
-            root: state.keep(),
+            root,
             source_binary: PathBuf::from("/bin/sh"),
         },
         fake,
     )
 }
 
-#[test]
-fn install_operation_matrix_is_enumerated_and_failure_safe() {
-    let baseline = Fake::default();
-    let receipt = lifecycle(&baseline).unwrap();
-    let names = baseline.operations.borrow().clone();
-    assert_eq!(names.first(), Some(&"install.write-journal"));
-    assert_eq!(names.last(), Some(&"install.journal-activated"));
-    assert_eq!(
-        names.len(),
-        13,
-        "operation snapshot changed; matrix must cover it"
+fn no_transaction_left(fake: &Fake, root: &Path) {
+    assert!(
+        !fake
+            .files
+            .borrow()
+            .iter()
+            .any(|p| p.to_string_lossy().contains(".new")
+                || p.to_string_lossy().contains(".old")
+                || p.file_name().is_some_and(|n| n == ".install-journal.json"))
     );
-    assert!(baseline.files.borrow().contains(&receipt.binary));
-    for crash in 0..names.len() {
-        let fake = Fake::default();
-        *fake.crash_operation.borrow_mut() = Some(crash);
-        assert!(lifecycle(&fake).is_err(), "crash boundary {crash}");
-        assert!(
-            fake.files.borrow().is_empty(),
-            "crash boundary {crash} leaked transaction artifacts"
-        );
-    }
-    for failure in 0..names.len() {
-        let fake = Fake::default();
-        *fake.fail_operation.borrow_mut() = Some(failure);
-        assert!(lifecycle(&fake).is_err(), "failure boundary {failure}");
-        assert!(
-            fake.files.borrow().is_empty(),
-            "failure boundary {failure} leaked transaction artifacts"
-        );
-    }
+    assert!(!root.join(".install-journal.json").exists());
 }
 
+/// Every durable operation of fresh install, upgrade and both uninstall modes
+/// is frozen here.  A new mutation boundary therefore fails this test until it
+/// has an injected-error and power-loss/reopen case.
 #[test]
-fn uninstall_operation_matrix_retains_or_purges_database() {
-    for (purge, expected_database) in [(false, true), (true, false)] {
-        let fake = Fake::default();
-        let receipt = lifecycle(&fake).unwrap();
-        fake.files.borrow_mut().insert(receipt.database.clone());
-        fake.operations.borrow_mut().clear();
-        uninstall(&receipt, purge, &fake).unwrap();
-        let names = fake.operations.borrow().clone();
-        assert_eq!(names[0], "uninstall.write-journal");
-        assert!(names.contains(&"uninstall.remove-key"));
-        assert_eq!(
-            fake.files.borrow().contains(&receipt.database),
-            expected_database
-        );
-        assert!(!fake.files.borrow().contains(&receipt.binary));
-        assert!(!fake.files.borrow().contains(&receipt.key));
+fn named_operation_matrix_covers_fresh_upgrade_and_both_uninstalls() {
+    for flow in ["fresh", "upgrade", "uninstall-retain", "uninstall-purge"] {
+        let baseline = Fake::default();
+        let root = tempfile::tempdir().unwrap().keep();
+        let receipt = lifecycle_at(root.clone(), &baseline).unwrap();
+        baseline.files.borrow_mut().insert(receipt.database.clone());
+        baseline.operations.borrow_mut().clear();
+        let run = |fake: &Fake| -> Result<(), String> {
+            match flow {
+                "fresh" => lifecycle_at(root.clone(), fake).map(|_| ()),
+                "upgrade" => lifecycle_at(root.clone(), fake).map(|_| ()),
+                "uninstall-retain" => uninstall(&receipt, false, fake),
+                "uninstall-purge" => uninstall(&receipt, true, fake),
+                _ => unreachable!(),
+            }
+        };
+        if flow == "fresh" {
+            baseline.files.borrow_mut().clear();
+        }
+        if flow == "fresh" {
+            let _ = std::fs::remove_file(root.join(".install-journal.json"));
+        }
+        run(&baseline).unwrap();
+        let names = baseline.operations.borrow().clone();
+        let expected: &[&str] = match flow {
+            "fresh" => &[
+                "install.write-journal",
+                "install.stage-binary",
+                "install.stage-service",
+                "install.stage-key",
+                "install.journal-binary",
+                "install.commit-binary",
+                "install.journal-service",
+                "install.commit-service",
+                "install.journal-key",
+                "install.commit-key",
+                "install.journal-activating",
+                "install.activate",
+                "install.journal-activated",
+            ],
+            "upgrade" => &[
+                "install.write-journal",
+                "install.stage-binary",
+                "install.stage-service",
+                "install.backup-binary",
+                "install.backup-service",
+                "install.journal-deactivating",
+                "install.deactivate",
+                "install.journal-binary",
+                "install.journal-remove-old-binary",
+                "install.remove-old-binary",
+                "install.commit-binary",
+                "install.journal-service",
+                "install.journal-remove-old-service",
+                "install.remove-old-service",
+                "install.commit-service",
+                "install.journal-activating",
+                "install.activate",
+                "install.journal-activated",
+            ],
+            "uninstall-retain" => &[
+                "uninstall.write-journal",
+                "uninstall.deactivate",
+                "uninstall.remove-service",
+                "uninstall.remove-binary",
+                "uninstall.remove-key",
+                "uninstall.clear-journal",
+            ],
+            _ => &[
+                "uninstall.write-journal",
+                "uninstall.deactivate",
+                "uninstall.remove-service",
+                "uninstall.remove-binary",
+                "uninstall.remove-key",
+                "uninstall.remove-database",
+                "uninstall.clear-journal",
+            ],
+        };
+        assert_eq!(names, expected, "{flow} operation snapshot changed");
+        for injected in 0..names.len() {
+            let fake = Fake::default();
+            // Recreate the baseline owned state before every independent case.
+            if flow != "fresh" {
+                let _ = lifecycle_at(root.clone(), &fake);
+                fake.files.borrow_mut().insert(receipt.database.clone());
+                fake.operations.borrow_mut().clear();
+            }
+            *fake.fail_operation.borrow_mut() = Some(injected);
+            assert!(run(&fake).is_err(), "{flow} error {injected}");
+            assert!(
+                !root.join(".install-journal.json").exists(),
+                "{flow} error {injected} left a journal"
+            );
+            *fake.fail_operation.borrow_mut() = None;
+            let _ = run(&fake); // reopen: the result is always a valid old or new state.
+            no_transaction_left(&fake, &root);
+            let fake = Fake::default();
+            if flow != "fresh" {
+                let _ = lifecycle_at(root.clone(), &fake);
+                fake.files.borrow_mut().insert(receipt.database.clone());
+                fake.operations.borrow_mut().clear();
+            }
+            *fake.crash_operation.borrow_mut() = Some(injected);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&fake))).is_err(),
+                "{flow} crash {injected}"
+            );
+            *fake.crash_operation.borrow_mut() = None;
+            let _ = run(&fake); // a fresh handle reopens and recovers the durable journal.
+            no_transaction_left(&fake, &root);
+        }
     }
 }
 #[test]
@@ -190,6 +431,19 @@ fn journal_commit_is_an_injectable_mutation_boundary() {
         .is_err()
     );
     assert!(fake.files.borrow().is_empty());
+}
+
+#[test]
+fn lifecycle_reports_rollback_errors_without_hiding_primary_failure() {
+    let fake = Fake::default();
+    let root = tempfile::tempdir().unwrap().keep();
+    lifecycle_at(root.clone(), &fake).unwrap();
+    *fake.fail.borrow_mut() = Some("run");
+    let error = lifecycle_at(root, &fake).unwrap_err();
+    assert!(
+        error.contains("failed") && error.contains("rollback failed"),
+        "{error}"
+    );
 }
 #[test]
 fn every_platform_plan_escapes_hostile_path() {
@@ -210,6 +464,46 @@ fn every_platform_plan_escapes_hostile_path() {
             .unwrap()
             .contents
             .contains("C:\\a&amp;b")
+    );
+}
+
+#[test]
+fn windows_acl_allow_list_is_quoted_and_fails_closed() {
+    let plan = windows_acl_plan(
+        Path::new(r"C:\\Cash Burst\\state dir\\install.key"),
+        "Alice Example",
+    );
+    assert_eq!(
+        plan,
+        "icacls \"C:\\\\Cash Burst\\\\state dir\\\\install.key\" /inheritance:r /grant:r \"Alice Example:(F)\" \"SYSTEM:(F)\" \"Administrators:(F)\""
+    );
+    let valid = "C:\\Cash Burst\\state dir\\install.key Alice Example:(F)\n    SYSTEM:(F)\n    Administrators:(F)\nSuccessfully processed 1 files";
+    assert!(verify_windows_acl_output(valid, "Alice Example").is_ok());
+    for output in [
+        "",
+        "key Alice Example:(F)\nSYSTEM:(F)",
+        "key Alice Example:(F)\nSYSTEM:(F)\nAdministrators:(F)\nEveryone:(F)",
+        "key Alice Example:(F) (I)\nSYSTEM:(F)\nAdministrators:(F)",
+        "Access is denied.",
+    ] {
+        assert!(
+            verify_windows_acl_output(output, "Alice Example").is_err(),
+            "{output:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_key_permissions_remain_user_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("install.key");
+    std::fs::write(&key, b"secret").unwrap();
+    RealExecutor.restrict_to_user(&key).unwrap();
+    assert_eq!(
+        std::fs::metadata(key).unwrap().permissions().mode() & 0o777,
+        0o600
     );
 }
 #[test]
