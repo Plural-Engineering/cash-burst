@@ -1,6 +1,10 @@
 use crate::model::{ModelProfile, ProviderKind};
 use serde::Deserialize;
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEconomics {
@@ -72,10 +76,16 @@ pub struct Config {
     pub listen: String,
     pub state_dir: PathBuf,
     pub request_limit: usize,
+    pub response_limit: usize,
+    pub checkpoint_response_limit: usize,
+    pub max_sessions: usize,
+    pub max_session_bytes: usize,
     pub openai_ttl_secs: u64,
     pub anthropic_ttl_secs: u64,
     pub openai_url: String,
     pub anthropic_url: String,
+    pub upstream_allow_hosts: Vec<String>,
+    pub allow_private_upstreams: bool,
     pub safety_margin_openai_secs: u64,
     pub safety_margin_anthropic_secs: u64,
     pub recent_turns: usize,
@@ -90,10 +100,16 @@ impl Default for Config {
             listen: "127.0.0.1:8787".into(),
             state_dir: default_state_dir(),
             request_limit: 8 * 1024 * 1024,
+            response_limit: 8 * 1024 * 1024,
+            checkpoint_response_limit: 256 * 1024,
+            max_sessions: 64,
+            max_session_bytes: 8 * 1024 * 1024,
             openai_ttl_secs: 1800,
             anthropic_ttl_secs: 300,
             openai_url: "https://api.openai.com".into(),
             anthropic_url: "https://api.anthropic.com".into(),
+            upstream_allow_hosts: Vec::new(),
+            allow_private_upstreams: false,
             safety_margin_openai_secs: 120,
             safety_margin_anthropic_secs: 30,
             recent_turns: 2,
@@ -108,11 +124,15 @@ impl Config {
     pub fn fingerprint(&self) -> String {
         blake3::hash(
             format!(
-                "{}|{}|{}|{}",
+                "{}|{}|{}|{}|{:?}|{}|{}|{}",
                 self.listen,
                 self.state_dir.display(),
                 self.openai_url,
-                self.anthropic_url
+                self.anthropic_url,
+                self.upstream_allow_hosts,
+                self.allow_private_upstreams,
+                self.max_sessions,
+                self.max_session_bytes,
             )
             .as_bytes(),
         )
@@ -130,9 +150,17 @@ impl Config {
         if !self.state_dir.is_absolute() {
             return Err("state path must be absolute".into());
         };
-        if self.request_limit == 0 {
-            return Err("request limit must be positive".into());
+        if self.request_limit == 0
+            || self.response_limit == 0
+            || self.checkpoint_response_limit == 0
+            || self.max_sessions == 0
+            || self.max_session_bytes == 0
+        {
+            return Err("request, response, and session limits must be positive".into());
         };
+        self.max_sessions
+            .checked_mul(self.max_session_bytes)
+            .ok_or("session memory bound overflows")?;
         if self.sse_partial_event_limit == 0 {
             return Err("SSE partial event limit must be positive".into());
         }
@@ -146,10 +174,23 @@ impl Config {
         };
         for upstream in [&self.openai_url, &self.anthropic_url] {
             let url = url::Url::parse(upstream).map_err(|_| "upstream URL must be valid")?;
-            let loopback_fixture = url.scheme() == "http"
-                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
-            if url.scheme() != "https" && !loopback_fixture {
-                return Err("upstream URL must use HTTPS except loopback fixtures".into());
+            if url.username() != "" || url.password().is_some() {
+                return Err("upstream URL must not contain credentials".into());
+            }
+            if url.scheme() != "https" && !self.allow_private_upstreams {
+                return Err("upstream URL must use HTTPS".into());
+            }
+            let host = url.host_str().ok_or("upstream URL requires a host")?;
+            let official = matches!(host, "api.openai.com" | "api.anthropic.com");
+            if !official
+                && !self
+                    .upstream_allow_hosts
+                    .iter()
+                    .any(|allowed| allowed == host)
+            {
+                return Err(
+                    "upstream host is not an allowed provider or configured gateway".into(),
+                );
             }
         }
         Ok(())
@@ -159,6 +200,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     #[test]
     fn model_economics_is_strict_and_overrides_only_by_provider_model() {
         let dir = tempfile::tempdir().unwrap();
@@ -192,6 +234,32 @@ safety_margin_micro_usd = 1
             c.model_profile(ProviderKind::AnthropicMessages, "private-model", 12)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn upstream_and_memory_limits_fail_closed() {
+        let mut config = Config {
+            openai_url: "http://127.0.0.1:8080".into(),
+            upstream_allow_hosts: vec!["127.0.0.1".into()],
+            ..Config::default()
+        };
+        assert!(config.validate().is_err());
+        config.allow_private_upstreams = true;
+        assert!(config.validate().is_ok());
+        config.max_sessions = 0;
+        assert!(config.validate().is_err());
+
+        for address in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6("fc00::1".parse().unwrap()),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+        ] {
+            assert!(private_address(address));
+        }
+        assert!(!private_address(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
     }
 }
 
@@ -231,10 +299,17 @@ struct FileConfig {
     listen: Option<String>,
     state_dir: Option<PathBuf>,
     request_limit: Option<usize>,
+    response_limit: Option<usize>,
+    checkpoint_response_limit: Option<usize>,
+    max_sessions: Option<usize>,
+    max_session_bytes: Option<usize>,
     openai_ttl_secs: Option<u64>,
     anthropic_ttl_secs: Option<u64>,
     openai_url: Option<String>,
     anthropic_url: Option<String>,
+    #[serde(default)]
+    upstream_allow_hosts: Vec<String>,
+    allow_private_upstreams: Option<bool>,
     safety_margin_openai_secs: Option<u64>,
     safety_margin_anthropic_secs: Option<u64>,
     recent_turns: Option<usize>,
@@ -257,6 +332,18 @@ impl Config {
             if let Some(v) = f.request_limit {
                 c.request_limit = v;
             }
+            if let Some(v) = f.response_limit {
+                c.response_limit = v;
+            }
+            if let Some(v) = f.checkpoint_response_limit {
+                c.checkpoint_response_limit = v;
+            }
+            if let Some(v) = f.max_sessions {
+                c.max_sessions = v;
+            }
+            if let Some(v) = f.max_session_bytes {
+                c.max_session_bytes = v;
+            }
             if let Some(v) = f.openai_ttl_secs {
                 c.openai_ttl_secs = v;
                 c.openai_ttl_explicit = true;
@@ -270,6 +357,10 @@ impl Config {
             }
             if let Some(v) = f.anthropic_url {
                 c.anthropic_url = v;
+            }
+            c.upstream_allow_hosts = f.upstream_allow_hosts;
+            if let Some(v) = f.allow_private_upstreams {
+                c.allow_private_upstreams = v;
             }
             if let Some(v) = f.safety_margin_openai_secs {
                 c.safety_margin_openai_secs = v;
@@ -324,10 +415,42 @@ impl Config {
         if let Ok(v) = std::env::var("CASH_BURST_ANTHROPIC_URL") {
             c.anthropic_url = v;
         }
+        if let Ok(v) = std::env::var("CASH_BURST_UPSTREAM_ALLOW_HOSTS") {
+            c.upstream_allow_hosts = v
+                .split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Ok(v) = std::env::var("CASH_BURST_ALLOW_PRIVATE_UPSTREAMS") {
+            c.allow_private_upstreams = matches!(v.as_str(), "1" | "true");
+            if !c.allow_private_upstreams && !matches!(v.as_str(), "0" | "false") {
+                return Err(
+                    "CASH_BURST_ALLOW_PRIVATE_UPSTREAMS must be true, false, 1, or 0".into(),
+                );
+            }
+        }
         if let Ok(v) = std::env::var("CASH_BURST_SSE_PARTIAL_EVENT_LIMIT") {
             c.sse_partial_event_limit = v
                 .parse()
                 .map_err(|_| "CASH_BURST_SSE_PARTIAL_EVENT_LIMIT must be an unsigned integer")?;
+        }
+        for (name, target) in [
+            ("CASH_BURST_REQUEST_LIMIT", &mut c.request_limit),
+            ("CASH_BURST_RESPONSE_LIMIT", &mut c.response_limit),
+            (
+                "CASH_BURST_CHECKPOINT_RESPONSE_LIMIT",
+                &mut c.checkpoint_response_limit,
+            ),
+            ("CASH_BURST_MAX_SESSIONS", &mut c.max_sessions),
+            ("CASH_BURST_MAX_SESSION_BYTES", &mut c.max_session_bytes),
+        ] {
+            if let Ok(value) = std::env::var(name) {
+                *target = value
+                    .parse()
+                    .map_err(|_| format!("{name} must be an unsigned integer"))?;
+            }
         }
         c.validate()?;
         Ok(c)
@@ -358,5 +481,28 @@ impl Config {
             return Ok(profile.profile(ttl_secs));
         }
         crate::provider::model_profile(provider, model, Some(ttl_secs))
+    }
+}
+
+pub(crate) fn private_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            ip.is_loopback()
+                || ip.is_unicast_link_local()
+                || ip.is_multicast()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        }
     }
 }

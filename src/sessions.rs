@@ -3,13 +3,21 @@ use crate::model::{ActiveCheckpoint, RequestFacts};
 use http::HeaderMap;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::Notify;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-#[derive(Default, Clone)]
-pub struct SessionRegistry(Arc<Mutex<HashMap<String, Arc<AsyncMutex<Session>>>>>);
+#[derive(Clone)]
+pub struct SessionRegistry {
+    sessions: Arc<Mutex<HashMap<String, Arc<AsyncMutex<Session>>>>>,
+    max_sessions: usize,
+    max_session_bytes: usize,
+    clock: Arc<AtomicU64>,
+}
 
 #[derive(Default)]
 struct Session {
@@ -22,6 +30,7 @@ struct Session {
     /// commits or fails.  New requests wait rather than racing a durable CAS.
     activation_lease: Option<u64>,
     activation_notify: Arc<Notify>,
+    last_used: u64,
 }
 
 pub struct GenerationGuard {
@@ -30,7 +39,33 @@ pub struct GenerationGuard {
     guard: OwnedMutexGuard<Session>,
 }
 
+/// Owns the activation reservation.  Dropping it releases the reservation,
+/// including when the scheduler task is aborted at an await point.
+pub struct ActivationLease {
+    registry: SessionRegistry,
+    id: String,
+    generation: u64,
+    facts: RequestFacts,
+    headers: HeaderMap,
+    finished: bool,
+}
+
 impl SessionRegistry {
+    pub fn with_limits(max_sessions: usize, max_session_bytes: usize) -> Result<Self, String> {
+        if max_sessions == 0 || max_session_bytes == 0 {
+            return Err("session limits must be positive".into());
+        }
+        max_sessions
+            .checked_mul(max_session_bytes)
+            .ok_or("session memory bound overflows")?;
+        Ok(Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            max_sessions,
+            max_session_bytes,
+            clock: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
     /// Waits for an existing request for this opaque session before replacing its generation.
     pub async fn begin(
         &self,
@@ -39,11 +74,30 @@ impl SessionRegistry {
         headers: HeaderMap,
         recovered: Option<ActiveCheckpoint>,
     ) -> Result<GenerationGuard, String> {
+        if retained_bytes(&facts, &headers)? > self.max_session_bytes {
+            return Err("session state exceeds configured memory limit".into());
+        }
         let cell = {
             let mut sessions = self
-                .0
+                .sessions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !sessions.contains_key(&id) && sessions.len() >= self.max_sessions {
+                let evict = sessions
+                    .iter()
+                    .filter_map(|(candidate, cell)| {
+                        let state = cell.try_lock().ok()?;
+                        (!state.active && state.activation_lease.is_none())
+                            .then_some((candidate.clone(), state.last_used))
+                    })
+                    .min_by_key(|(_, last_used)| *last_used)
+                    .map(|(candidate, _)| candidate);
+                if let Some(evict) = evict {
+                    sessions.remove(&evict);
+                } else {
+                    return Err("session registry capacity exhausted".into());
+                }
+            }
             sessions
                 .entry(id.clone())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(Session::default())))
@@ -80,6 +134,7 @@ impl SessionRegistry {
                 .ok_or("session generation exhausted")?;
         }
         guard.active = true;
+        guard.last_used = self.clock.fetch_add(1, Ordering::Relaxed);
         guard.facts = Some(facts);
         guard.headers = headers;
         let generation = guard.generation;
@@ -91,12 +146,12 @@ impl SessionRegistry {
     }
 
     pub async fn current(&self, id: &str) -> Option<u64> {
-        let cell = self.0.lock().ok()?.get(id)?.clone();
+        let cell = self.sessions.lock().ok()?.get(id)?.clone();
         Some(cell.lock().await.generation)
     }
 
     pub async fn idle_at(&self, id: &str, generation: u64) -> bool {
-        let cell = match self.0.lock().ok().and_then(|m| m.get(id).cloned()) {
+        let cell = match self.sessions.lock().ok().and_then(|m| m.get(id).cloned()) {
             Some(v) => v,
             None => return false,
         };
@@ -105,7 +160,7 @@ impl SessionRegistry {
     }
 
     pub async fn checkpoint(&self, id: &str) -> Option<ActiveCheckpoint> {
-        let cell = self.0.lock().ok()?.get(id)?.clone();
+        let cell = self.sessions.lock().ok()?.get(id)?.clone();
         cell.lock().await.checkpoint.clone()
     }
 
@@ -114,7 +169,7 @@ impl SessionRegistry {
         id: &str,
         generation: u64,
     ) -> Option<(RequestFacts, HeaderMap)> {
-        let cell = self.0.lock().ok()?.get(id)?.clone();
+        let cell = self.sessions.lock().ok()?.get(id)?.clone();
         let state = cell.lock().await;
         (state.generation == generation && !state.active)
             .then(|| Some((state.facts.clone()?, state.headers.clone())))
@@ -127,7 +182,7 @@ impl SessionRegistry {
         checkpoint: ActiveCheckpoint,
     ) -> Result<(), String> {
         let cell = self
-            .0
+            .sessions
             .lock()
             .map_err(|_| "session registry unavailable")?
             .get(id)
@@ -146,19 +201,23 @@ impl SessionRegistry {
     /// Atomically freezes an idle generation before its durable CAS.  Once
     /// reserved, `begin` waits until `finish_activation`, so a cancelled or
     /// newer generation can never be durably resurrected after restart.
-    pub async fn reserve_activation(
-        &self,
-        id: &str,
-        generation: u64,
-    ) -> Option<(RequestFacts, HeaderMap)> {
-        let cell = self.0.lock().ok()?.get(id)?.clone();
+    pub async fn reserve_activation(&self, id: &str, generation: u64) -> Option<ActivationLease> {
+        let cell = self.sessions.lock().ok()?.get(id)?.clone();
         let mut state = cell.lock().await;
         if state.generation != generation || state.active || state.activation_lease.is_some() {
             return None;
         }
-        let snapshot = Some((state.facts.clone()?, state.headers.clone()));
+        let facts = state.facts.clone()?;
+        let headers = state.headers.clone();
         state.activation_lease = Some(generation);
-        snapshot
+        Some(ActivationLease {
+            registry: self.clone(),
+            id: id.into(),
+            generation,
+            facts,
+            headers,
+            finished: false,
+        })
     }
 
     pub async fn finish_activation(
@@ -167,7 +226,7 @@ impl SessionRegistry {
         checkpoint: Option<ActiveCheckpoint>,
     ) -> Result<(), String> {
         let cell = self
-            .0
+            .sessions
             .lock()
             .map_err(|_| "session registry unavailable")?
             .get(id)
@@ -190,6 +249,73 @@ impl SessionRegistry {
         state.activation_lease = None;
         state.activation_notify.notify_waiters();
         Ok(())
+    }
+
+    async fn release_activation(&self, id: &str, generation: u64) {
+        let Some(cell) = self.sessions.lock().ok().and_then(|m| m.get(id).cloned()) else {
+            return;
+        };
+        let mut state = cell.lock().await;
+        if state.activation_lease == Some(generation) {
+            state.activation_lease = None;
+            state.activation_notify.notify_waiters();
+        }
+    }
+}
+
+impl Default for SessionRegistry {
+    fn default() -> Self {
+        Self::with_limits(64, 8 * 1024 * 1024).expect("static session limits are valid")
+    }
+}
+
+fn retained_bytes(facts: &RequestFacts, headers: &HeaderMap) -> Result<usize, String> {
+    let mut total = serde_json::to_vec(&facts.canonical)
+        .map_err(|_| "unable to measure session state")?
+        .len();
+    total = total
+        .checked_add(facts.model.len())
+        .and_then(|value| value.checked_add(facts.session_id.len()))
+        .ok_or("session size overflow")?;
+    for (name, value) in headers {
+        total = total
+            .checked_add(name.as_str().len())
+            .and_then(|size| size.checked_add(value.as_bytes().len()))
+            .ok_or("session size overflow")?;
+    }
+    Ok(total)
+}
+
+impl ActivationLease {
+    pub fn facts(&self) -> &RequestFacts {
+        &self.facts
+    }
+
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    pub async fn finish(mut self, checkpoint: Option<ActiveCheckpoint>) -> Result<(), String> {
+        let result = self.registry.finish_activation(&self.id, checkpoint).await;
+        self.finished = result.is_ok();
+        result
+    }
+}
+
+impl Drop for ActivationLease {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let registry = self.registry.clone();
+        let id = self.id.clone();
+        let generation = self.generation;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                // Do not clear a newer lease if an explicit finish won the race.
+                registry.release_activation(&id, generation).await;
+            });
+        }
     }
 }
 
@@ -264,7 +390,7 @@ mod tests {
             .unwrap()
             .complete()
             .generation;
-        assert!(sessions.reserve_activation("s", generation).await.is_some());
+        let lease = sessions.reserve_activation("s", generation).await.unwrap();
         // A new request cannot invalidate the durable CAS while it is leased.
         let waiting = tokio::spawn({
             let sessions = sessions.clone();
@@ -280,5 +406,86 @@ mod tests {
         assert!(!waiting.is_finished());
         sessions.finish_activation("s", None).await.unwrap();
         assert!(waiting.await.unwrap() > generation);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn dropped_activation_lease_releases_waiters() {
+        let sessions = SessionRegistry::default();
+        let generation = sessions
+            .begin("s".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap()
+            .complete()
+            .generation;
+        let (reserved_tx, reserved) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                let lease = sessions.reserve_activation("s", generation).await.unwrap();
+                reserved_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(lease);
+            }
+        });
+        reserved.await.unwrap();
+        let waiting = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                sessions
+                    .begin("s".into(), facts(), HeaderMap::new(), None)
+                    .await
+            }
+        });
+        task.abort();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_registry_evicts_only_idle_sessions() {
+        let sessions = SessionRegistry::with_limits(1, 1024).unwrap();
+        sessions
+            .begin("old".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap()
+            .complete();
+        sessions
+            .begin("new".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap()
+            .complete();
+        assert!(sessions.current("old").await.is_none());
+        assert!(sessions.current("new").await.is_some());
+
+        let active = SessionRegistry::with_limits(1, 1024).unwrap();
+        let _guard = active
+            .begin("active".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        assert!(
+            active
+                .begin("other".into(), facts(), HeaderMap::new(), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_registry_rejects_oversized_retained_state() {
+        let sessions = SessionRegistry::with_limits(2, 64).unwrap();
+        let mut oversized = facts();
+        oversized.canonical = serde_json::json!({"input": "x".repeat(256)});
+        assert!(
+            sessions
+                .begin("large".into(), oversized, HeaderMap::new(), None)
+                .await
+                .is_err()
+        );
     }
 }

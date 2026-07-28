@@ -104,6 +104,8 @@ async fn pipeline(fixtures: Vec<Fixture>) -> (String, Upstream, Store) {
     let mut config = Config::default();
     config.openai_url = upstream_url.clone();
     config.anthropic_url = upstream_url;
+    config.allow_private_upstreams = true;
+    config.upstream_allow_hosts = vec!["127.0.0.1".into()];
     config.sse_partial_event_limit = 256;
     let store = Store::memory_with_key([42; 32]);
     let state = ProxyState {
@@ -136,6 +138,8 @@ async fn pipeline_with(
     .await;
     config.openai_url = upstream_url.clone();
     config.anthropic_url = upstream_url;
+    config.allow_private_upstreams = true;
+    config.upstream_allow_hosts = vec!["127.0.0.1".into()];
     let state = ProxyState {
         config: Arc::new(config),
         client: reqwest::Client::new(),
@@ -186,6 +190,8 @@ async fn restartable_pipeline(
     .await;
     config.openai_url = upstream_url.clone();
     config.anthropic_url = upstream_url;
+    config.allow_private_upstreams = true;
+    config.upstream_allow_hosts = vec!["127.0.0.1".into()];
     let scheduler = Scheduler::default();
     let shutdown = CancellationToken::new();
     let persistence_healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));

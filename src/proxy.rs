@@ -19,6 +19,7 @@ use axum::{
 use bytes::Bytes;
 use futures_util::Stream;
 use std::{
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -246,8 +247,13 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     } else {
         &state.config.openai_url
     };
-    let upstream = match state
-        .client
+    let client = match upstream_client(base, &state.config).await {
+        Ok(client) => client,
+        Err(_) => {
+            return (StatusCode::BAD_GATEWAY, "upstream address rejected").into_response();
+        }
+    };
+    let upstream = match client
         .post(format!("{}{}", base.trim_end_matches('/'), path))
         .headers(headers)
         .body(upstream_body)
@@ -260,7 +266,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     let status = upstream.status();
     let response_headers = forward_headers(upstream.headers());
     if !facts.stream {
-        let bytes = match upstream.bytes().await {
+        let bytes = match bounded_response(upstream, state.config.response_limit).await {
             Ok(v) => v,
             Err(_) => {
                 return (StatusCode::BAD_GATEWAY, "upstream response interrupted").into_response();
@@ -269,7 +275,8 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         if status.is_success() {
             if let Ok(value) = serde_json::from_slice(&bytes) {
                 if provider.successful_response(&value) {
-                    complete_success(&state, facts, provider, guard, Some(value)).await;
+                    let estimate = estimates(&facts, &upstream_json);
+                    complete_success(&state, facts, provider, guard, Some(value), estimate).await;
                 }
             }
         }
@@ -290,6 +297,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         provider,
         guard: Some(guard),
         parser: SseParser::new(facts.provider, state.config.sse_partial_event_limit),
+        estimate: estimates(&facts, &upstream_json),
         failed: false,
     };
     response(
@@ -308,9 +316,10 @@ async fn complete_success(
     provider: Box<dyn crate::provider::ProviderAdapter>,
     guard: crate::sessions::GenerationGuard,
     usage: Option<serde_json::Value>,
+    estimate: RequestEstimate,
 ) {
     if let Some(value) = usage {
-        record(state, &facts, provider.usage_from_json(&value)).await;
+        record(state, &facts, provider.usage_from_json(&value), estimate).await;
     }
     let completed = guard.complete();
     schedule_checkpoint(state.clone(), facts.session_id, completed.generation).await;
@@ -377,8 +386,11 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         crate::model::ProviderKind::OpenAiChat => "/v1/chat/completions",
         crate::model::ProviderKind::AnthropicMessages => "/v1/messages",
     };
-    let response = match state
-        .client
+    let client = match upstream_client(base, &state.config).await {
+        Ok(client) => client,
+        Err(_) => return,
+    };
+    let response = match client
         .post(format!("{}{}", base.trim_end_matches('/'), path))
         .headers(headers)
         .json(&request)
@@ -388,7 +400,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         Ok(r) if r.status().is_success() => r,
         _ => return,
     };
-    let bytes = match response.bytes().await {
+    let bytes = match bounded_response(response, state.config.checkpoint_response_limit).await {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -416,7 +428,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     event.checkpoint_cost_micro_usd = cost;
     event.pricing_profile_version = profile.name.clone();
     let created_at = now_secs();
-    let Some((leased_facts, _)) = state.sessions.reserve_activation(&id, generation).await else {
+    let Some(lease) = state.sessions.reserve_activation(&id, generation).await else {
         return;
     };
     // The lease is taken only after all network/provider work.  It spans the
@@ -424,8 +436,8 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     // invalidating a checkpoint after it has reached disk.
     let activation = crate::store::CheckpointActivation {
         session_id: id.clone(),
-        provider: format!("{:?}", leased_facts.provider),
-        model: leased_facts.model.clone(),
+        provider: format!("{:?}", lease.facts().provider),
+        model: lease.facts().model.clone(),
         generation,
         created_at,
         expires_at: created_at.saturating_add(i64::try_from(facts.ttl_secs).unwrap_or(i64::MAX)),
@@ -439,29 +451,60 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     {
         Ok(active) => {
             state.persistence_healthy.store(true, Ordering::Release);
-            if state
-                .sessions
-                .finish_activation(&id, Some(active))
-                .await
-                .is_err()
-            {
+            if lease.finish(Some(active)).await.is_err() {
                 state.persistence_healthy.store(false, Ordering::Release);
             }
         }
         Err(_) => {
-            let _ = state.sessions.finish_activation(&id, None).await;
+            let _ = lease.finish(None).await;
             state.persistence_healthy.store(false, Ordering::Release);
         }
     }
 }
-async fn record(state: &ProxyState, facts: &RequestFacts, usage: Option<Usage>) {
+#[derive(Clone, Copy)]
+struct RequestEstimate {
+    original: i64,
+    forwarded: i64,
+    gross: i64,
+}
+
+fn estimates(facts: &RequestFacts, forwarded: &serde_json::Value) -> RequestEstimate {
+    let original = crate::provider::estimated_tokens(&facts.canonical);
+    let forwarded = crate::provider::estimated_tokens(forwarded);
+    let price = |tokens| {
+        checkpoint_cost_micro_usd(
+            &Usage {
+                input_tokens: tokens,
+                ..Usage::default()
+            },
+            &facts.profile,
+        )
+    };
+    let gross = price(original)
+        .and_then(|full| price(forwarded).and_then(|sent| full.checked_sub(sent)))
+        .unwrap_or(0);
+    RequestEstimate {
+        original,
+        forwarded,
+        gross,
+    }
+}
+
+async fn record(
+    state: &ProxyState,
+    facts: &RequestFacts,
+    usage: Option<Usage>,
+    estimate: RequestEstimate,
+) {
     if let Some(usage) = usage {
-        if state
-            .store
-            .record_usage_async(MetricEvent::from_usage(facts, usage))
-            .await
-            .is_err()
-        {
+        let mut event = MetricEvent::from_usage(facts, usage);
+        event.estimated_uncompacted_input_tokens = estimate.original;
+        event.estimated_forwarded_input_tokens = estimate.forwarded;
+        event.estimated_avoided_tokens = estimate.original.saturating_sub(estimate.forwarded);
+        event.estimated_gross_savings_micro_usd = estimate.gross;
+        event.pricing_profile_version = facts.profile.name.clone();
+        event.counting_method = "provider_reported_usage+conservative_bytes_div_3_estimate".into();
+        if state.store.record_usage_async(event).await.is_err() {
             state.persistence_healthy.store(false, Ordering::Release);
         } else {
             state.persistence_healthy.store(true, Ordering::Release);
@@ -472,6 +515,62 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+async fn bounded_response(mut response: reqwest::Response, limit: usize) -> Result<Bytes, ()> {
+    let mut output = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        let next = output.len().checked_add(chunk.len()).ok_or(())?;
+        if next > limit {
+            return Err(());
+        }
+        output.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(output))
+}
+
+async fn upstream_client(base: &str, config: &Config) -> Result<reqwest::Client, String> {
+    let url = url::Url::parse(base).map_err(|_| "invalid upstream URL")?;
+    let host = url.host_str().ok_or("upstream URL requires a host")?;
+    if url.username() != "" || url.password().is_some() {
+        return Err("upstream URL must not contain credentials".into());
+    }
+    if url.scheme() != "https" && !config.allow_private_upstreams {
+        return Err("upstream URL must use HTTPS".into());
+    }
+    let official = matches!(host, "api.openai.com" | "api.anthropic.com");
+    if !official
+        && !config
+            .upstream_allow_hosts
+            .iter()
+            .any(|allowed| allowed == host)
+    {
+        return Err("upstream host is not allowed".into());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or("upstream URL requires a port")?;
+    let addresses: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| "upstream host resolution failed")?
+            .collect()
+    };
+    if addresses.is_empty()
+        || (!config.allow_private_upstreams
+            && addresses
+                .iter()
+                .any(|address| crate::config::private_address(address.ip())))
+    {
+        return Err("upstream host resolves to a forbidden address".into());
+    }
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &addresses)
+        .build()
+        .map_err(|_| "unable to construct upstream client".into())
 }
 fn response(status: reqwest::StatusCode, headers: &HeaderMap, body: Body) -> Response<Body> {
     let mut response = Response::new(body);
@@ -612,6 +711,7 @@ struct StreamCompletion {
     provider: Box<dyn crate::provider::ProviderAdapter>,
     guard: Option<crate::sessions::GenerationGuard>,
     parser: SseParser,
+    estimate: RequestEstimate,
     failed: bool,
 }
 struct Tee {
@@ -653,8 +753,10 @@ impl Stream for Tee {
                                 adapter(facts.provider, false),
                             );
                             let usage = done.parser.usage.take();
+                            let estimate = done.estimate;
                             tokio::spawn(async move {
-                                complete_success(&state, facts, provider, guard, usage).await;
+                                complete_success(&state, facts, provider, guard, usage, estimate)
+                                    .await;
                             });
                         }
                     }
@@ -668,8 +770,12 @@ impl Stream for Tee {
 
 #[cfg(test)]
 mod tests {
-    use super::SseParser;
-    use crate::model::ProviderKind;
+    use super::{SseParser, estimates, upstream_client};
+    use crate::{
+        config::Config,
+        model::{ProviderKind, RequestFacts},
+        provider::model_profile,
+    };
     #[test]
     fn fragmented_crlf_and_eof_require_terminal_event() {
         let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 1024);
@@ -702,5 +808,47 @@ mod tests {
         }
         assert!(giant.push(b"\n").is_err());
         assert!(giant.buffer.len() <= 11);
+    }
+
+    #[test]
+    fn request_savings_estimate_is_nonzero_only_when_rewrite_avoids_input() {
+        let mut profile =
+            model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
+        profile.input_micro_usd_per_million_tokens = 1_000_000;
+        let facts = RequestFacts {
+            provider: ProviderKind::OpenAiResponses,
+            model: "gpt-5.6-terra".into(),
+            session_id: "opaque".into(),
+            stream: false,
+            ttl_secs: 1800,
+            cacheable_prefix_tokens: 300_000,
+            profile,
+            canonical: serde_json::json!({"input": "x".repeat(900_000)}),
+            recent_turns: 2,
+        };
+        let compact = estimates(&facts, &serde_json::json!({"input":"summary"}));
+        assert!(compact.original > compact.forwarded);
+        assert!(compact.gross > 0);
+        let unchanged = estimates(&facts, &facts.canonical);
+        assert_eq!(unchanged.original, unchanged.forwarded);
+        assert_eq!(unchanged.gross, 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn upstream_resolution_rejects_private_addresses_without_explicit_opt_in() {
+        let mut config = Config::default();
+        config.upstream_allow_hosts = vec!["127.0.0.1".into()];
+        assert!(
+            upstream_client("https://127.0.0.1:443", &config)
+                .await
+                .is_err()
+        );
+        config.allow_private_upstreams = true;
+        assert!(
+            upstream_client("http://127.0.0.1:8080", &config)
+                .await
+                .is_ok()
+        );
     }
 }
