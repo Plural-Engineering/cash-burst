@@ -22,8 +22,8 @@ jobs:
             toolchain: '1.85'
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with: { toolchain: '${{ matrix.toolchain }}', components: rustfmt, clippy }
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -34,22 +34,39 @@ jobs:
   npm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: 20 }
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with: { toolchain: '1.85' }
       - run: npm --prefix packages/cash-burst test
       - run: npm audit --omit=dev --prefix packages/cash-burst
       - run: npm pack --dry-run
         working-directory: packages/cash-burst
-      - run: node scripts/build-npm-packages.mjs --help
-      - run: node -e "const p=require('./packages/cash-burst/.codex-plugin/plugin.json'); if (p.skills !== './skills/' || Object.keys(p.hooks).length) process.exit(1)"
+      - run: cargo build --release --locked
+      - run: node scripts/build-npm-packages.mjs --target x86_64-unknown-linux-gnu --binary target/release/cash-burst --out dist
+      - run: node scripts/build-npm-packages.mjs --verify dist
+      - name: Clean-room packed install and smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact() { node -e "const m=require('./dist/manifest.json'); const a=m.artifacts.find(x=>x.package==='$1'); if (!a) process.exit(1); process.stdout.write('dist/'+a.tarball)"; }
+          temp_dir="$(mktemp -d '/tmp/cash burst.XXXXXX')"
+          trap 'rm -rf "$temp_dir"' EXIT
+          cd "$temp_dir"
+          npm init -y
+          npm install --ignore-scripts "$GITHUB_WORKSPACE/$(artifact cash-burst)" "$GITHUB_WORKSPACE/$(artifact cash-burst-linux-x64-gnu)"
+          npx --no-install cash-burst --version
+          npx --no-install cash-burst install --client codex
+          npx --no-install cash-burst doctor --json
   supply-chain:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
-      - uses: taiki-e/install-action@cargo-deny
-      - uses: taiki-e/install-action@cargo-audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with: { toolchain: '1.85' }
+      - uses: taiki-e/install-action@18b1216eba7f8039b0f8d131d5473787f0edce68
+        with: { tool: cargo-deny,cargo-audit }
       - run: cargo deny check
       - run: cargo audit
-      - uses: raven-actions/actionlint@v2
+      - uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7

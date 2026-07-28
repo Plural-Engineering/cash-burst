@@ -14,8 +14,8 @@ client -> loopback Cash Burst proxy -> OpenAI or Anthropic
 
 ## Install and use
 
-Cash Burst is not published by this repository. Once a package is available to
-your npm configuration, setup is explicit and idempotent:
+When a release is available to your npm configuration, setup is explicit and
+idempotent:
 
 ```sh
 npx -y cash-burst install --client codex
@@ -56,8 +56,9 @@ making a provider request. Re-run `install --client codex` to upgrade. Use
 `uninstall --purge-data` only when you explicitly intend to delete metrics.
 
 Known limitations: unknown models require an explicit policy profile; provider
-cache retention is a policy input rather than a guarantee; live provider cache
-telemetry requires credentials and is not part of deterministic CI.
+cache retention is a policy input rather than a guarantee. CI only verifies the
+integrated local executable and package behavior; it does not claim live
+provider-cache proof.
 
 ## Local development and mock quickstart
 
@@ -67,6 +68,9 @@ Install Rust 1.85 and Node 20+, then run:
 cargo test --workspace --all-features --locked
 npm --prefix packages/cash-burst test
 (cd packages/cash-burst && npm pack --dry-run)
+cargo build --release --locked
+node scripts/build-npm-packages.mjs --target x86_64-unknown-linux-gnu --binary target/release/cash-burst --out dist
+node scripts/build-npm-packages.mjs --verify dist
 ```
 
 For a local mock-upstream run, start a test server on loopback and point Cash

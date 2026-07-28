@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish to protected npm environment
+        description: Publish to the protected npm environment
         type: boolean
         required: true
         default: false
@@ -12,28 +12,31 @@ on:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   build:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - { runner: macos-14, target: aarch64-apple-darwin }
           - { runner: macos-15-intel, target: x86_64-apple-darwin }
-          - { runner: ubuntu-latest, target: aarch64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           - { runner: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { runner: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with: { targets: '${{ matrix.target }}' }
+      - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
       - run: cargo build --release --locked --target ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ matrix.target }}
           path: target/${{ matrix.target }}/release/cash-burst*
@@ -41,12 +44,42 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     environment: npm-publish
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 20 }
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: 20, registry-url: 'https://registry.npmjs.org' }
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with: { toolchain: '1.85' }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with: { path: release-binaries }
-      - run: echo 'Assemble each target with scripts/build-npm-packages.mjs and verify SHA256SUMS before publishing.'
-      - if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
-        run: npm publish --provenance --access public
+      - name: Assemble and verify packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-npm-packages.mjs \
+            --target aarch64-apple-darwin --binary release-binaries/aarch64-apple-darwin/cash-burst \
+            --target x86_64-apple-darwin --binary release-binaries/x86_64-apple-darwin/cash-burst \
+            --target aarch64-unknown-linux-gnu --binary release-binaries/aarch64-unknown-linux-gnu/cash-burst \
+            --target x86_64-unknown-linux-gnu --binary release-binaries/x86_64-unknown-linux-gnu/cash-burst \
+            --target x86_64-unknown-linux-musl --binary release-binaries/x86_64-unknown-linux-musl/cash-burst \
+            --target x86_64-pc-windows-msvc --binary release-binaries/x86_64-pc-windows-msvc/cash-burst.exe \
+            --out dist
+          node scripts/build-npm-packages.mjs --verify dist
+          cargo install cargo-cyclonedx --locked
+          cargo cyclonedx --format json --output-cdx
+          cp cash-burst.cdx.json dist/cash-burst.cdx.json
+      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        with: { subject-path: 'dist/*' }
+      - name: Publish platform packages, then launcher
+        if: ${{ github.event_name == 'push' || inputs.publish }}
+        run: |
+          set -euo pipefail
+          node -e "const m=require('./dist/manifest.json'); for (const a of m.artifacts.filter(a=>a.package !== 'cash-burst')) console.log(a.tarball)" | while read -r tarball; do npm publish "dist/$tarball" --provenance --access public; done
+          root_tarball="$(node -e 'const m=require("./dist/manifest.json"); console.log(m.artifacts.find(a=>a.package === "cash-burst").tarball)')"
+          npm publish "dist/$root_tarball" --provenance --access public
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: release-artifacts, path: dist }

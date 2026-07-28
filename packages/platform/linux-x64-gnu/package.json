@@ -1,1 +1,1 @@
-{"name":"cash-burst-linux-x64-gnu","version":"0.1.0","description":"Cash Burst native binary for Linux x64 glibc","os":["linux"],"cpu":["x64"],"libc":["glibc"],"files":["bin","README.md"],"license":"(MIT OR Apache-2.0)"}
+{"name":"cash-burst-linux-x64-gnu","version":"0.1.0","description":"Cash Burst native binary for Linux x64 glibc","os":["linux"],"cpu":["x64"],"libc":["glibc"],"files":["bin","README.md"],"license":"(MIT OR Apache-2.0)","repository":{"type":"git","url":"git+https://github.com/plural/cash-burst.git"}}

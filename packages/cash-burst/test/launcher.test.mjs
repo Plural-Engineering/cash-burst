@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { binaryName, detectLibc, run, SUPPORTED_TARGETS, target } from '../bin/cash-burst.js';
-import { assemble } from '../../../scripts/build-npm-packages.mjs';
+import { args, assemble, verify } from '../../../scripts/build-npm-packages.mjs';
 
 test('maps every supported OS, CPU, and libc combination', () => {
   assert.equal(target('darwin', 'arm64'), 'cash-burst-darwin-arm64');
@@ -65,5 +65,20 @@ test('assembler writes stable manifest and checksums from an explicit binary', (
   const first = assemble({ pairs: [{ triple: 'x86_64-unknown-linux-gnu', binary }], out: path.join(temp, 'one'), root });
   const second = assemble({ pairs: [{ triple: 'x86_64-unknown-linux-gnu', binary }], out: path.join(temp, 'two'), root });
   assert.deepEqual(first, second);
-  assert.match(readFileSync(path.join(temp, 'one', 'SHA256SUMS'), 'utf8'), /^\w{64}  cash-burst-linux-x64-gnu-0\.1\.0\.tgz\n$/);
+  assert.equal(verify(path.join(temp, 'one')).version, '0.1.0');
+  assert.match(readFileSync(path.join(temp, 'one', 'SHA256SUMS'), 'utf8'), /^\w{64}  cash-burst-linux-x64-gnu-0\.1\.0\.tgz\n\w{64}  cash-burst-0\.1\.0\.tgz\n$/);
+});
+
+test('assembler parses repeated target/binary pairs and rejects incomplete pairs', () => {
+  assert.deepEqual(args(['--target', 'x86_64-unknown-linux-gnu', '--binary', '/a path/bin', '--out', 'out dir']), { pairs: [{ triple: 'x86_64-unknown-linux-gnu', binary: '/a path/bin' }], out: 'out dir' });
+  assert.throws(() => args(['--target', 'x86_64-unknown-linux-gnu', '--binary']), /Usage/);
+});
+
+test('checksum verification rejects modified tarballs', () => {
+  const temp = mkdtempSync(path.join(tmpdir(), 'cash-burst checksum '));
+  const binary = path.join(temp, 'cash-burst'); writeFileSync(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]));
+  const root = path.resolve(new URL('../../..', import.meta.url).pathname);
+  const out = path.join(temp, 'out'); const manifest = assemble({ pairs: [{ triple: 'x86_64-unknown-linux-gnu', binary }], out, root });
+  appendFileSync(path.join(out, manifest.artifacts[0].tarball), 'corrupt');
+  assert.throws(() => verify(out), /checksum mismatch/);
 });

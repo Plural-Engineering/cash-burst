@@ -11,12 +11,16 @@ cargo test --workspace --all-features --locked
 cargo test --doc --locked
 npm --prefix packages/cash-burst test
 (cd packages/cash-burst && npm pack --dry-run)
+cargo build --release --locked
+node scripts/build-npm-packages.mjs --target x86_64-unknown-linux-gnu --binary target/release/cash-burst --out dist
+node scripts/build-npm-packages.mjs --verify dist
 ```
 
 Platform binaries are built separately, then assembled only from explicit
-target/binary pairs with `node scripts/build-npm-packages.mjs --help`. Review
-the generated manifest and SHA-256 sums; generated binaries and tarballs stay
-untracked. Releases require a version tag, checksums, an explicit protected npm
-environment, and provenance. This repository does not publish packages.
+target/binary pairs. The assembler validates matching Cargo/npm metadata and
+writes the root launcher plus platform tarballs, manifest, and SHA-256 sums.
+Releases publish platform packages first, then the launcher, from a protected
+npm environment with provenance and GitHub build attestation. Generated
+binaries and tarballs stay untracked.
 
 Please report security issues privately as described in [SECURITY.md](SECURITY.md).

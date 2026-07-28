@@ -5,6 +5,7 @@
 - Initial loopback proxy, explicit session identity contract, idle checkpointing,
   local metrics, per-user service integration, npm native launcher, and Codex
   setup skill.
-- Initial dual-license, CI, package assembly, and supply-chain policy.
+- Initial dual-license, CI, native package assembly, checksums, provenance,
+  SBOM, and supply-chain policy.
 
 This version has not been published to npm.
