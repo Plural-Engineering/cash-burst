@@ -296,6 +296,19 @@ async fn eventually_events(store: &Store, count: usize) {
     });
 }
 
+async fn eventually_checkpoint(sessions: &SessionRegistry, session: &str) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if sessions.checkpoint(session).await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected activated checkpoint for {session}"));
+}
+
 fn json(kind: &str, stream: bool) -> Vec<u8> {
     match kind {
         "chat" => format!(r#"{{ "model" : "gpt-5.6-terra", "stream":{stream}, "messages":[{{"role":"user","content":"hello"}}] }}"#).into_bytes(),
@@ -1016,7 +1029,7 @@ async fn writer_failure_requires_a_writer_probe_before_a_later_checkpoint_can_ac
     );
     eventually_seen(&pipeline.upstream, 4).await;
     eventually_events(&store, 3).await;
-    assert!(pipeline.sessions.checkpoint("writer").await.is_some());
+    eventually_checkpoint(&pipeline.sessions, "writer").await;
     let report = store.stats(StatsFilter::default()).unwrap();
     assert_eq!(report.event_count, 3);
     assert_eq!(report.checkpoint_outcomes.len(), 1);
