@@ -1,4 +1,6 @@
-use super::{ProviderAdapter, explicit_header, number, validate_session_id};
+use super::{
+    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, validate_session_id,
+};
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage};
 use http::HeaderMap;
 use serde_json::{Value, json};
@@ -39,8 +41,16 @@ impl ProviderAdapter for OpenAi {
         let ttl = body
             .pointer("/prompt_cache_options/ttl")
             .and_then(Value::as_u64)
-            .or_else(|| body.get("prompt_cache_retention").and_then(Value::as_u64))
-            .unwrap_or(1800);
+            .or_else(|| body.get("prompt_cache_retention").and_then(Value::as_u64));
+        let profile = model_profile(
+            if self.chat {
+                ProviderKind::OpenAiChat
+            } else {
+                ProviderKind::OpenAiResponses
+            },
+            &model,
+            ttl,
+        )?;
         Ok(RequestFacts {
             provider: if self.chat {
                 ProviderKind::OpenAiChat
@@ -50,8 +60,9 @@ impl ProviderAdapter for OpenAi {
             model,
             session_id,
             stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
-            ttl_secs: ttl,
-            cacheable_prefix_tokens: number(body.pointer("/cacheable_prefix_tokens")).unwrap_or(0),
+            ttl_secs: profile.ttl_secs,
+            cacheable_prefix_tokens: estimated_tokens(body),
+            profile,
             canonical: body.clone(),
             recent_turns: 2,
         })
@@ -112,8 +123,14 @@ impl ProviderAdapter for OpenAi {
         if turns.len() <= f.recent_turns {
             return Err("insufficient turns to safely rewrite".into());
         }
-        let split = turns.len() - f.recent_turns;
-        let tail = turns.split_off(split);
+        let tail = turns.split_off(turns.len() - f.recent_turns);
+        // Keep provider prefix material byte-for-byte; only old conversational turns are replaced.
+        turns.retain(|turn| {
+            matches!(
+                turn.get("role").and_then(Value::as_str),
+                Some("system" | "developer" | "tool")
+            )
+        });
         let checkpoint = serde_json::to_string(c).map_err(|_| "checkpoint serialization")?;
         let item = if self.chat {
             json!({"role":"system","content":format!("[Cash Burst validated checkpoint]\n{checkpoint}")})
@@ -123,5 +140,17 @@ impl ProviderAdapter for OpenAi {
         turns.push(item);
         turns.extend(tail);
         Ok(v)
+    }
+    fn checkpoint_from_json(&self, body: &Value) -> Result<Checkpoint, String> {
+        let text = if self.chat {
+            body.pointer("/choices/0/message/content")
+        } else {
+            body.pointer("/output/0/content/0/text")
+                .or_else(|| body.pointer("/output_text"))
+        };
+        let value = text
+            .and_then(Value::as_str)
+            .ok_or("checkpoint response missing structured output")?;
+        serde_json::from_str(value).map_err(|_| "checkpoint response schema invalid".into())
     }
 }

@@ -20,9 +20,21 @@ pub struct RequestFacts {
     pub session_id: String,
     pub stream: bool,
     pub ttl_secs: u64,
+    /// Conservative local estimate; provider counters are recorded separately.
     pub cacheable_prefix_tokens: i64,
+    pub profile: ModelProfile,
     pub canonical: serde_json::Value,
     pub recent_turns: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProfile {
+    pub name: &'static str,
+    pub ttl_secs: u64,
+    pub minimum_cacheable_tokens: i64,
+    pub input_micro_usd_per_token: i64,
+    pub output_micro_usd_per_token: i64,
+    pub cache_read_micro_usd_per_token: i64,
+    pub cache_write_micro_usd_per_token: i64,
 }
 /// A validated checkpoint held only after a successful provider response.
 #[derive(Debug, Clone, PartialEq, Eq)]

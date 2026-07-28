@@ -1,4 +1,4 @@
-use super::{ProviderAdapter, explicit_header, number};
+use super::{ProviderAdapter, estimated_tokens, explicit_header, model_profile, number};
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage};
 use http::HeaderMap;
 use serde_json::{Value, json};
@@ -23,15 +23,16 @@ impl ProviderAdapter for Anthropic {
                         .filter_map(|v| v.pointer("/cache_control/ttl").and_then(Value::as_u64))
                         .min()
                 })
-            })
-            .unwrap_or(300);
+            });
+        let profile = model_profile(ProviderKind::AnthropicMessages, &model, ttl)?;
         Ok(RequestFacts {
             provider: ProviderKind::AnthropicMessages,
             model,
             session_id,
             stream: b.get("stream").and_then(Value::as_bool).unwrap_or(false),
-            ttl_secs: ttl,
-            cacheable_prefix_tokens: number(b.pointer("/cacheable_prefix_tokens")).unwrap_or(0),
+            ttl_secs: profile.ttl_secs,
+            cacheable_prefix_tokens: estimated_tokens(b),
+            profile,
             canonical: b.clone(),
             recent_turns: 2,
         })
@@ -68,8 +69,16 @@ impl ProviderAdapter for Anthropic {
             return Err("insufficient turns to safely rewrite".into());
         }
         let tail = a.split_off(a.len() - f.recent_turns);
+        a.retain(|turn| matches!(turn.get("role").and_then(Value::as_str), Some("tool")));
         a.push(json!({"role":"user","content":[{"type":"text","text":format!("[Cash Burst validated checkpoint] {}",serde_json::to_string(c).map_err(|_|"checkpoint serialization")?)}]}));
         a.extend(tail);
         Ok(v)
+    }
+    fn checkpoint_from_json(&self, body: &Value) -> Result<Checkpoint, String> {
+        let text = body
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .ok_or("checkpoint response missing structured output")?;
+        serde_json::from_str(text).map_err(|_| "checkpoint response schema invalid".into())
     }
 }

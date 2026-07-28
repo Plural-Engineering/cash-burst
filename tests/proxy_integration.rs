@@ -22,10 +22,10 @@ fn all_provider_usage_is_normalized() {
     h.insert("x-cash-burst-session-id", HeaderValue::from_static("s"));
     let o = adapter(ProviderKind::OpenAiResponses, false);
     assert_eq!(
-        o.inspect_request(&json!({"model":"gpt","input":[]}), &h)
+        o.inspect_request(&json!({"model":"gpt-5.6","input":[]}), &h)
             .unwrap()
             .model,
-        "gpt"
+        "gpt-5.6"
     );
     assert_eq!(o.usage_from_json(&json!({"usage":{"input_tokens":2,"output_tokens":1,"input_tokens_details":{"cached_tokens":1}}})).unwrap().cache_read_tokens,1);
     let a = adapter(ProviderKind::AnthropicMessages, false);
@@ -36,6 +36,35 @@ fn all_provider_usage_is_normalized() {
         .unwrap()
         .cache_read_tokens,
         1
+    );
+}
+
+#[test]
+fn provider_profiles_checkpoint_shapes_and_rewrites_are_strict() {
+    let mut h = HeaderMap::new();
+    h.insert("x-cash-burst-session-id", HeaderValue::from_static("s"));
+    let openai = adapter(ProviderKind::OpenAiChat, false);
+    assert!(
+        openai
+            .inspect_request(&json!({"model":"unknown","messages":[]}), &h)
+            .is_err()
+    );
+    let facts = openai.inspect_request(&json!({"model":"gpt-5.6","messages":[{"role":"system","content":"stable"},{"role":"user","content":"old"},{"role":"assistant","content":"old"},{"role":"user","content":"new"}]}), &h).unwrap();
+    let checkpoint = openai.checkpoint_from_json(&json!({"choices":[{"message":{"content":"{\"facts\":[],\"decisions\":[],\"constraints\":[],\"open_tasks\":[],\"artifacts\":[],\"recent_context\":\"x\"}"}}]})).unwrap();
+    let rewritten = openai.rewrite_request(&facts, &checkpoint).unwrap();
+    let messages = rewritten["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["content"], "stable");
+    assert_eq!(messages.last().unwrap()["content"], "new");
+    let anthropic = adapter(ProviderKind::AnthropicMessages, false);
+    assert!(
+        anthropic
+            .inspect_request(&json!({"model":"unknown","messages":[]}), &h)
+            .is_err()
+    );
+    assert!(
+        anthropic
+            .checkpoint_from_json(&json!({"content":[{"text":"{}"}]}))
+            .is_err()
     );
 }
 

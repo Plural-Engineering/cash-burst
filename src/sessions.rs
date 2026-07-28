@@ -1,5 +1,6 @@
 //! Per-session serialization and volatile state.  No transcript or auth escapes this module.
 use crate::model::{ActiveCheckpoint, RequestFacts};
+use http::HeaderMap;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -14,7 +15,7 @@ struct Session {
     generation: u64,
     active: bool,
     facts: Option<RequestFacts>,
-    authorization: Option<String>,
+    headers: HeaderMap,
     checkpoint: Option<ActiveCheckpoint>,
 }
 
@@ -30,7 +31,8 @@ impl SessionRegistry {
         &self,
         id: String,
         facts: RequestFacts,
-        authorization: Option<String>,
+        headers: HeaderMap,
+        recovered: Option<ActiveCheckpoint>,
     ) -> GenerationGuard {
         let cell = {
             let mut sessions = self
@@ -46,7 +48,10 @@ impl SessionRegistry {
         guard.generation = guard.generation.saturating_add(1);
         guard.active = true;
         guard.facts = Some(facts);
-        guard.authorization = authorization;
+        guard.headers = headers;
+        if guard.checkpoint.is_none() {
+            guard.checkpoint = recovered;
+        }
         let generation = guard.generation;
         GenerationGuard {
             id,
@@ -74,11 +79,15 @@ impl SessionRegistry {
         cell.lock().await.checkpoint.clone()
     }
 
-    pub async fn idle_snapshot(&self, id: &str, generation: u64) -> Option<(RequestFacts, String)> {
+    pub async fn idle_snapshot(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Option<(RequestFacts, HeaderMap)> {
         let cell = self.0.lock().ok()?.get(id)?.clone();
         let state = cell.lock().await;
         (state.generation == generation && !state.active)
-            .then(|| Some((state.facts.clone()?, state.authorization.clone()?)))
+            .then(|| Some((state.facts.clone()?, state.headers.clone())))
             .flatten()
     }
 
@@ -100,7 +109,7 @@ impl SessionRegistry {
         }
         state.checkpoint = Some(checkpoint);
         state.facts = None;
-        state.authorization = None;
+        state.headers.clear();
         Ok(())
     }
 }
@@ -113,7 +122,10 @@ impl GenerationGuard {
         self.guard.facts.as_ref()
     }
     pub fn authorization(&self) -> Option<&str> {
-        self.guard.authorization.as_deref()
+        self.guard
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
     }
     pub fn active_checkpoint(&self) -> Option<&ActiveCheckpoint> {
         self.guard.checkpoint.as_ref()
@@ -124,7 +136,7 @@ impl GenerationGuard {
         }
         self.guard.checkpoint = Some(checkpoint);
         self.guard.facts = None;
-        self.guard.authorization = None;
+        self.guard.headers.clear();
         Ok(())
     }
     pub fn complete(mut self) -> CompletedGeneration {
@@ -133,7 +145,7 @@ impl GenerationGuard {
             id: self.id,
             generation: self.generation,
             facts: self.guard.facts.clone(),
-            authorization: self.guard.authorization.clone(),
+            headers: self.guard.headers.clone(),
         }
     }
 }
@@ -142,5 +154,5 @@ pub struct CompletedGeneration {
     pub id: String,
     pub generation: u64,
     pub facts: Option<RequestFacts>,
-    pub authorization: Option<String>,
+    pub headers: HeaderMap,
 }
