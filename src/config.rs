@@ -116,10 +116,14 @@ pub struct Config {
     pub safety_margin_anthropic_secs: u64,
     pub recent_turns: usize,
     pub sse_partial_event_limit: usize,
-    /// Every upstream request, including an idle checkpoint or evaluation
-    /// replay, is bounded so daemon shutdown cannot wait on provider I/O
-    /// indefinitely.
+    /// Total body-read bound for non-streaming provider operations (normal
+    /// buffered calls, checkpoints, and keep-warm evaluation replays).
     pub upstream_request_timeout_secs: u64,
+    /// Connection and response-header bound for every upstream operation.
+    pub upstream_connect_timeout_secs: u64,
+    /// Maximum quiet interval between upstream streaming body chunks.  This
+    /// deliberately does not cap the total duration of a productive SSE run.
+    pub upstream_stream_idle_timeout_secs: u64,
     pub compaction_policy: CompactionPolicy,
     pub model_economics: BTreeMap<(ProviderKind, String), ModelEconomics>,
     openai_ttl_explicit: bool,
@@ -147,6 +151,8 @@ impl Default for Config {
             recent_turns: 2,
             sse_partial_event_limit: 256 * 1024,
             upstream_request_timeout_secs: 30,
+            upstream_connect_timeout_secs: 30,
+            upstream_stream_idle_timeout_secs: 30,
             compaction_policy: CompactionPolicy::Adaptive,
             model_economics: BTreeMap::new(),
             openai_ttl_explicit: false,
@@ -197,7 +203,11 @@ impl Config {
         self.max_sessions
             .checked_mul(self.max_session_bytes)
             .ok_or("session memory bound overflows")?;
-        if self.sse_partial_event_limit == 0 || self.upstream_request_timeout_secs == 0 {
+        if self.sse_partial_event_limit == 0
+            || self.upstream_request_timeout_secs == 0
+            || self.upstream_connect_timeout_secs == 0
+            || self.upstream_stream_idle_timeout_secs == 0
+        {
             return Err("SSE partial event and upstream timeout limits must be positive".into());
         }
         for value in self.model_economics.values() {
@@ -377,6 +387,8 @@ struct FileConfig {
     recent_turns: Option<usize>,
     sse_partial_event_limit: Option<usize>,
     upstream_request_timeout_secs: Option<u64>,
+    upstream_connect_timeout_secs: Option<u64>,
+    upstream_stream_idle_timeout_secs: Option<u64>,
     #[serde(default, alias = "models")]
     model_economics: Vec<ModelEconomics>,
 }
@@ -442,6 +454,12 @@ impl Config {
             }
             if let Some(v) = f.upstream_request_timeout_secs {
                 c.upstream_request_timeout_secs = v;
+            }
+            if let Some(v) = f.upstream_connect_timeout_secs {
+                c.upstream_connect_timeout_secs = v;
+            }
+            if let Some(v) = f.upstream_stream_idle_timeout_secs {
+                c.upstream_stream_idle_timeout_secs = v;
             }
             for model in f.model_economics {
                 model.validate()?;
@@ -530,6 +548,16 @@ impl Config {
         if let Ok(value) = std::env::var("CASH_BURST_UPSTREAM_REQUEST_TIMEOUT_SECS") {
             c.upstream_request_timeout_secs = value.parse().map_err(
                 |_| "CASH_BURST_UPSTREAM_REQUEST_TIMEOUT_SECS must be an unsigned integer",
+            )?;
+        }
+        if let Ok(value) = std::env::var("CASH_BURST_UPSTREAM_CONNECT_TIMEOUT_SECS") {
+            c.upstream_connect_timeout_secs = value.parse().map_err(
+                |_| "CASH_BURST_UPSTREAM_CONNECT_TIMEOUT_SECS must be an unsigned integer",
+            )?;
+        }
+        if let Ok(value) = std::env::var("CASH_BURST_UPSTREAM_STREAM_IDLE_TIMEOUT_SECS") {
+            c.upstream_stream_idle_timeout_secs = value.parse().map_err(
+                |_| "CASH_BURST_UPSTREAM_STREAM_IDLE_TIMEOUT_SECS must be an unsigned integer",
             )?;
         }
         c.validate()?;

@@ -474,6 +474,106 @@ data: [DONE]
 }
 
 #[tokio::test]
+async fn productive_sse_outlives_nonstream_bound_and_records_provider_usage() {
+    let mut config = short_ttl_config();
+    // Scaled timing: the 1.4 s stream exceeds the 1 s non-stream request
+    // bound while each chunk arrives within the 1 s stream-idle bound.
+    config.upstream_request_timeout_secs = 1;
+    config.upstream_stream_idle_timeout_secs = 1;
+    let store = Store::memory_with_key([105; 32]);
+    let (proxy, _upstream, _sessions) = pipeline_with(
+        config,
+        store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![("content-type", "text/event-stream")],
+            chunks: vec![
+                b": ping\n\n".to_vec(),
+                b": ping\n\n".to_vec(),
+                b": ping\n\n".to_vec(),
+                b"data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":9,\"output_tokens\":2}}\n\n".to_vec(),
+            ],
+            delay: Duration::from_millis(350),
+        }],
+    )
+    .await;
+    let response = post(
+        &proxy,
+        "/v1/responses",
+        "productive",
+        json("responses", true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.bytes().await.unwrap().ends_with(b"\n\n"));
+    eventually_events(&store, 1).await;
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.provider_reported_input_tokens, 9);
+    assert_eq!(report.provider_reported_output_tokens, 2);
+}
+
+#[tokio::test]
+async fn stalled_sse_fails_at_idle_bound_without_successful_activity() {
+    let mut config = short_ttl_config();
+    config.upstream_stream_idle_timeout_secs = 1;
+    let store = Store::memory_with_key([106; 32]);
+    let (proxy, _upstream, sessions) = pipeline_with(
+        config,
+        store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![("content-type", "text/event-stream")],
+            chunks: vec![b"data: {\"type\":\"response.completed\"}\n\n".to_vec()],
+            delay: Duration::from_secs(2),
+        }],
+    )
+    .await;
+    let response = post(&proxy, "/v1/responses", "stalled", json("responses", true)).await;
+    let start = Instant::now();
+    assert!(response.bytes().await.is_err());
+    assert!(start.elapsed() < Duration::from_millis(1500));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 0);
+    assert!(sessions.idle_at("stalled", 1).await);
+}
+
+#[tokio::test]
+async fn client_disconnect_drops_stream_guard_and_releases_session() {
+    let mut config = short_ttl_config();
+    config.upstream_stream_idle_timeout_secs = 5;
+    let store = Store::memory_with_key([107; 32]);
+    let (proxy, _upstream, sessions) = pipeline_with(
+        config,
+        store,
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![("content-type", "text/event-stream")],
+            chunks: vec![b": delayed\n\n".to_vec()],
+            delay: Duration::from_secs(2),
+        }],
+    )
+    .await;
+    let response = post(
+        &proxy,
+        "/v1/responses",
+        "disconnect",
+        json("responses", true),
+    )
+    .await;
+    drop(response);
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if sessions.idle_at("disconnect", 1).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn loopback_non_success_truncation_and_oversized_event_never_activate_or_hang() {
     let huge = vec![b'x'; 257];
     let (proxy, _upstream, store) = pipeline(vec![

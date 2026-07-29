@@ -541,8 +541,9 @@ fn daemon(json: bool) -> i32 {
 }
 
 async fn serve_daemon(json: bool) -> i32 {
-    // Provider I/O is bounded by Config::upstream_request_timeout_secs (30s
-    // by default); this is the outer finite drain bound for SIGINT/SIGTERM.
+    // A stream is bounded by its configured idle interval, not a wall-clock
+    // cap. This is the finite last-resort drain bound for SIGINT/SIGTERM;
+    // after it expires, runtime teardown force-cancels remaining I/O.
     const SHUTDOWN_DRAIN_BOUND: Duration = Duration::from_secs(32);
     let config = match Config::load(None) {
         Ok(v) => Arc::new(v),

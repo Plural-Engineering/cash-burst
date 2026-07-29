@@ -19,6 +19,7 @@ use axum::{
 use bytes::Bytes;
 use futures_util::Stream;
 use std::{
+    future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
@@ -304,12 +305,14 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
             return (StatusCode::BAD_GATEWAY, "upstream address rejected").into_response();
         }
     };
-    let upstream = match client
-        .post(format!("{}{}", base.trim_end_matches('/'), upstream_path))
-        .headers(headers)
-        .body(upstream_body)
-        .send()
-        .await
+    let upstream = match send_with_header_timeout(
+        client
+            .post(format!("{}{}", base.trim_end_matches('/'), upstream_path))
+            .headers(headers)
+            .body(upstream_body),
+        &state.config,
+    )
+    .await
     {
         Ok(v) => v,
         Err(_) => return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response(),
@@ -317,9 +320,16 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     let status = upstream.status();
     let response_headers = forward_headers(upstream.headers());
     if !facts.stream {
-        let bytes = match bounded_response(upstream, state.config.response_limit).await {
-            Ok(v) => v,
-            Err(_) => {
+        let bytes = match tokio::time::timeout(
+            Duration::from_secs(state.config.upstream_request_timeout_secs),
+            bounded_response(upstream, state.config.response_limit),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        {
+            Some(v) => v,
+            None => {
                 return (StatusCode::BAD_GATEWAY, "upstream response interrupted").into_response();
             }
         };
@@ -355,7 +365,10 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         status,
         &response_headers,
         Body::from_stream(Tee {
-            inner: Box::pin(upstream.bytes_stream()),
+            inner: Box::pin(IdleStream::new(
+                upstream.bytes_stream(),
+                Duration::from_secs(state.config.upstream_stream_idle_timeout_secs),
+            )),
             completion: Arc::new(Mutex::new(completion)),
         }),
     )
@@ -444,19 +457,28 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         Ok(client) => client,
         Err(_) => return,
     };
-    let response = match client
-        .post(format!("{}{}", base.trim_end_matches('/'), path))
-        .headers(headers)
-        .json(&request)
-        .send()
-        .await
+    let response = match send_with_header_timeout(
+        client
+            .post(format!("{}{}", base.trim_end_matches('/'), path))
+            .headers(headers)
+            .json(&request),
+        &state.config,
+    )
+    .await
     {
         Ok(r) if r.status().is_success() => r,
         _ => return,
     };
-    let bytes = match bounded_response(response, state.config.checkpoint_response_limit).await {
-        Ok(v) => v,
-        Err(_) => return,
+    let bytes = match tokio::time::timeout(
+        Duration::from_secs(state.config.upstream_request_timeout_secs),
+        bounded_response(response, state.config.checkpoint_response_limit),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    {
+        Some(v) => v,
+        None => return,
     };
     let response_json: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
@@ -534,19 +556,28 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
         Ok(client) => client,
         Err(_) => return,
     };
-    let response = match client
-        .post(format!("{}{}", base.trim_end_matches('/'), path))
-        .headers(headers)
-        .json(&body)
-        .send()
-        .await
+    let response = match send_with_header_timeout(
+        client
+            .post(format!("{}{}", base.trim_end_matches('/'), path))
+            .headers(headers)
+            .json(&body),
+        &state.config,
+    )
+    .await
     {
         Ok(response) if response.status().is_success() => response,
         _ => return,
     };
-    let bytes = match bounded_response(response, state.config.response_limit).await {
-        Ok(bytes) => bytes,
-        Err(_) => return,
+    let bytes = match tokio::time::timeout(
+        Duration::from_secs(state.config.upstream_request_timeout_secs),
+        bounded_response(response, state.config.response_limit),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    {
+        Some(bytes) => bytes,
+        None => return,
     };
     let Ok(value) = serde_json::from_slice(&bytes) else {
         return;
@@ -631,6 +662,21 @@ async fn bounded_response(mut response: reqwest::Response, limit: usize) -> Resu
     Ok(Bytes::from(output))
 }
 
+async fn send_with_header_timeout(
+    request: reqwest::RequestBuilder,
+    config: &Config,
+) -> Result<reqwest::Response, ()> {
+    match tokio::time::timeout(
+        Duration::from_secs(config.upstream_connect_timeout_secs),
+        request.send(),
+    )
+    .await
+    {
+        Ok(result) => result.map_err(|_| ()),
+        Err(_) => Err(()),
+    }
+}
+
 async fn upstream_client(base: &str, config: &Config) -> Result<reqwest::Client, String> {
     let url = url::Url::parse(base).map_err(|_| "invalid upstream URL")?;
     let host = url.host_str().ok_or("upstream URL requires a host")?;
@@ -671,10 +717,9 @@ async fn upstream_client(base: &str, config: &Config) -> Result<reqwest::Client,
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host, &addresses)
-        // This covers connection, response headers, and body streaming.  It
-        // is the hard provider-I/O bound relied on by SIGINT/SIGTERM drain.
-        .timeout(Duration::from_secs(config.upstream_request_timeout_secs))
-        .connect_timeout(Duration::from_secs(config.upstream_request_timeout_secs))
+        // Header arrival is separately bounded at the call site.  Do not set
+        // reqwest's whole-request timeout: it aborts healthy long SSE runs.
+        .connect_timeout(Duration::from_secs(config.upstream_connect_timeout_secs))
         .build()
         .map_err(|_| "unable to construct upstream client".into())
 }
@@ -821,8 +866,51 @@ struct StreamCompletion {
     failed: bool,
 }
 struct Tee {
-    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
     completion: Arc<Mutex<StreamCompletion>>,
+}
+
+struct IdleStream<S> {
+    inner: S,
+    idle: Duration,
+    timer: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<S> IdleStream<S> {
+    fn new(inner: S, idle: Duration) -> Self {
+        Self {
+            inner,
+            idle,
+            timer: Box::pin(tokio::time::sleep(idle)),
+        }
+    }
+}
+
+impl<S> Stream for IdleStream<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+{
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(item)) => {
+                let idle = self.idle;
+                self.timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + idle);
+                Poll::Ready(Some(item.map_err(std::io::Error::other)))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => match self.timer.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream stream idle",
+                )))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
 }
 impl Stream for Tee {
     type Item = Result<Bytes, std::io::Error>;
