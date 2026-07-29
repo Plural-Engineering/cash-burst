@@ -1,23 +1,20 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "registered_before_outcomes": true,
-  "primary_question": "Are adaptive or always policies non-inferior in official success while using fewer provider-reported weighted tokens, including Cash Burst background requests?",
+  "primary_question": "Across identical pinned official tasks, do always or adaptive preserve official success versus none while reducing provider-reported raw input-plus-output tokens?",
   "policies": ["none", "keep_warm", "always", "adaptive"],
-  "policy_order_latin_square": [
-    ["none", "keep_warm", "always", "adaptive"],
-    ["keep_warm", "always", "adaptive", "none"],
-    ["always", "adaptive", "none", "keep_warm"],
-    ["adaptive", "none", "keep_warm", "always"]
-  ],
+  "policy_order_latin_square": [["none", "keep_warm", "always", "adaptive"], ["keep_warm", "always", "adaptive", "none"], ["always", "adaptive", "none", "keep_warm"]],
   "primary_comparisons": ["adaptive_vs_none", "always_vs_none"],
   "paired_noninferiority_margin_success": -0.10,
-  "primary_efficiency": "provider_reported_input_tokens + provider_reported_output_tokens + provider_reported_cache_read_tokens + provider_reported_cache_write_tokens, summed across foreground and background metric events",
-  "decision_rule": "A primary policy is better only if its paired success difference versus none is at least -0.10 and its total charged normalized provider-reported weighted tokens are lower. No price or dollar claim is primary. keep_warm is exploratory and is never interpreted as proof of cache-TTL refresh.",
-  "cache_ttl_simulation": {"openai_ttl_seconds": 15, "safety_margin_seconds": 1, "label": "accelerated simulation; not a provider TTL assertion"},
-  "agent": {"binary": "/opt/homebrew/bin/codex", "model": "gpt-5.6-terra", "code_home": "/Users/tusharchopra/.codex", "provider": {"base_url": "http://127.0.0.1:18787/v1", "wire_api": "responses", "prompt_cache_key_identity": true, "requires_openai_auth": true, "disable_features": ["responses_websockets", "responses_websockets_v2"]}},
+  "primary_cost": "sum(provider_event.input_tokens + provider_event.output_tokens), foreground and background included; provider input already includes cached input and cache_read is never added again",
+  "secondary_cost": "uncached_input=sum(max(0,input_tokens-cache_read_tokens)); cache reads/writes are reported separately",
+  "sensitivity_grid": {"uncached_input_weight": [0.5, 1.0, 1.5], "output_weight": [0.5, 1.0, 2.0], "formula": "uncached_input_weight*uncached_input + output_weight*output_tokens"},
+  "decision_rule": "A primary policy is favorable only when paired official-success difference is at least -0.10 and its primary raw total is lower. keep_warm is exploratory. Twelve trajectories are a pilot, not statistical-optimality evidence.",
+  "cache_ttl_mechanism_pilot": {"openai_ttl_seconds": 15, "safety_margin_seconds": 1, "label": "scheduler/mechanism pilot only; not provider-cache economics or a provider TTL assertion"},
+  "agent": {"binary": "/opt/homebrew/bin/codex", "model": "gpt-5.6-terra", "authenticated_code_home": "/Users/tusharchopra/.codex", "provider_overrides_per_invocation": true},
   "suites": [
-    {"name": "tau3", "official_repository": "https://github.com/sierra-research/tau2-bench.git", "revision": "fc0055dc4e0a316c3f83133267bfd6faaa770992", "release": "v1.0.1", "task_selector": "mock/base/0", "official_scorer": "tau2 evaluate-trajs --fresh-tasks"},
-    {"name": "terminal_bench", "official_repository": "https://github.com/laude-institute/harbor.git", "revision": "1b1dbc43729edff705071a797bb0f98a90cf62f5", "release": "v0.9.0", "task_selector": "terminal-bench@2.0/tiny official task selected by Harbor manifest", "official_scorer": "harbor verifier"},
-    {"name": "swe_bench", "official_repository": "https://github.com/SWE-bench/SWE-bench.git", "revision": "726c5461e2ef52d83cf1ea2107870a8bb3328d57", "release": "v4.1.0", "task_selector": "SWE-bench_Lite first official instance", "official_scorer": "swebench.harness.run_evaluation"}
+    {"name": "tau2_mock", "official_repository": "https://github.com/sierra-research/tau2-bench.git", "revision": "fc0055dc4e0a316c3f83133267bfd6faaa770992", "release": "v1.0.1", "task_selector": "mock/create_task_1/base", "official_scorer": "tau2 evaluate-trajs --fresh-tasks"},
+    {"name": "terminal_bench_harbor", "official_repository": "https://github.com/laude-institute/harbor.git", "revision": "1b1dbc43729edff705071a797bb0f98a90cf62f5", "release": "v0.9.0", "task_selector": "examples/tasks/hello-world", "official_scorer": "Harbor Terminal-Bench verifier"},
+    {"name": "browsergym_miniwob", "official_repository": "https://github.com/ServiceNow/BrowserGym.git", "revision": "eac373ce1434a317d640e730fe4222eb2082e13c", "release": "v0.9.0", "task_selector": "miniwob.click-test", "official_scorer": "BrowserGym MiniWoB++ environment reward"}
   ]
 }
