@@ -1125,8 +1125,9 @@ fn percentile_micros(samples: &mut [u128], percentile: usize) -> u128 {
 #[tokio::test]
 #[ignore = "release-only offline loopback benchmark; run with --ignored --nocapture"]
 async fn release_benchmark_reports_honest_compacted_replay_baseline() {
-    const WARMUPS: usize = 3;
-    const SAMPLES: usize = 12;
+    const WARMUPS: usize = 20;
+    const SAMPLES: usize = 200;
+    const EXPECTED_FIXTURES: usize = 3 + 2 * (WARMUPS + SAMPLES);
     let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"benchmark"}"#;
     let reply = || Fixture {
         status: StatusCode::OK,
@@ -1134,7 +1135,8 @@ async fn release_benchmark_reports_honest_compacted_replay_baseline() {
         chunks: vec![br#"{"output":[],"usage":{"input_tokens":10,"output_tokens":1}}"#.to_vec()],
         delay: Duration::ZERO,
     };
-    let mut fixtures = vec![
+    let mut fixtures = Vec::with_capacity(EXPECTED_FIXTURES);
+    fixtures.extend([
         reply(),
         Fixture {
             status: StatusCode::OK,
@@ -1148,8 +1150,9 @@ async fn release_benchmark_reports_honest_compacted_replay_baseline() {
             ],
             delay: Duration::ZERO,
         },
-    ];
+    ]);
     fixtures.extend((0..(1 + (WARMUPS + SAMPLES) * 2)).map(|_| reply()));
+    assert_eq!(fixtures.len(), EXPECTED_FIXTURES);
     let store = Store::memory_with_key([97; 32]);
     let pipeline = restartable_pipeline(short_ttl_config(), store.clone(), fixtures).await;
     let cold = long_responses_request();
@@ -1217,13 +1220,24 @@ async fn release_benchmark_reports_honest_compacted_replay_baseline() {
         proxied_latencies.push(started.elapsed().as_micros());
     }
     let proxied_elapsed = proxied_started.elapsed().as_secs_f64();
-    assert_eq!(direct_successes, SAMPLES);
-    assert_eq!(proxied_successes, SAMPLES);
+    assert_eq!(
+        direct_successes, SAMPLES,
+        "direct replay must be 100% successful"
+    );
+    assert_eq!(
+        proxied_successes, SAMPLES,
+        "compacted replay must be 100% successful"
+    );
     let direct_p50 = percentile_micros(&mut direct_latencies.clone(), 50);
     let direct_p95 = percentile_micros(&mut direct_latencies.clone(), 95);
     let proxied_p50 = percentile_micros(&mut proxied_latencies.clone(), 50);
     let proxied_p95 = percentile_micros(&mut proxied_latencies.clone(), 95);
     let p95_overhead = proxied_p95.saturating_sub(direct_p95);
+    let upstream_byte_reduction_ratio = 1.0 - (warm_body.len() as f64 / cold.len() as f64);
+    assert!(
+        upstream_byte_reduction_ratio >= 0.75,
+        "compacted replay must reduce upstream request bytes by at least 75%; got {upstream_byte_reduction_ratio:.3}"
+    );
     println!(
         "{}",
         serde_json::json!({
@@ -1242,7 +1256,7 @@ async fn release_benchmark_reports_honest_compacted_replay_baseline() {
             "throughput_ratio_proxied_over_direct": direct_elapsed / proxied_elapsed,
             "cold_upstream_request_bytes": cold.len(),
             "warm_upstream_request_bytes": warm_body.len(),
-            "upstream_byte_reduction_ratio": 1.0 - (warm_body.len() as f64 / cold.len() as f64),
+            "upstream_byte_reduction_ratio": upstream_byte_reduction_ratio,
             "p95_proxy_overhead_us": p95_overhead,
         })
     );
