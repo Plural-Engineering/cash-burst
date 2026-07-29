@@ -170,12 +170,17 @@ class AppServer:
         repo: Path,
         session_label: str,
         log_path: Path,
+        idle_seconds: float,
     ):
         self.endpoint = endpoint
         self.model = model
         self.repo = repo
         self.session_label = session_label
         self.log_path = log_path
+        if not math.isfinite(idle_seconds) or not 0 <= idle_seconds <= 90:
+            raise DriverFailure("idle_seconds must be finite and between 0 and 90")
+        self.idle_seconds = idle_seconds
+        self._thread_turns: dict[str, int] = {}
         self._next_id = 1
         self._stdout: queue.Queue[str | None] = queue.Queue()
         self._stderr: list[str] = []
@@ -355,6 +360,9 @@ class AppServer:
     def turn(
         self, thread_id: str, incoming: Any, tool_names: set[str]
     ) -> dict[str, Any]:
+        prior_turns = self._thread_turns.get(thread_id, 0)
+        if prior_turns and self.idle_seconds:
+            time.sleep(self.idle_seconds)
         prompt = (
             "Produce the next Tau2 action in response to this incoming protocol message:\n"
             + json.dumps(
@@ -412,6 +420,7 @@ class AppServer:
             raw_action = json.loads(final_text)
         except json.JSONDecodeError as exc:
             raise DriverFailure("Codex final response is not JSON") from exc
+        self._thread_turns[thread_id] = prior_turns + 1
         return validate_action(raw_action, tool_names)
 
     def thread_fingerprints(self, thread_ids: Sequence[str]) -> list[str]:
@@ -450,6 +459,7 @@ def run_official(args: argparse.Namespace) -> None:
         args.repo,
         args.session_label,
         args.app_server_log,
+        args.idle_seconds,
     )
     thread_ids: list[str] = []
 
@@ -566,7 +576,7 @@ def run_official(args: argparse.Namespace) -> None:
         max_steps=20,
         max_errors=5,
         max_concurrency=1,
-        seed=42,
+        seed=args.seed,
         enforce_communication_protocol=True,
         auto_review=False,
         verbose_logs=False,
@@ -575,7 +585,7 @@ def run_official(args: argparse.Namespace) -> None:
         DOMAIN, task_split_name=TASK_SPLIT, task_ids=[TASK_ID], num_tasks=1
     )
     try:
-        simulation = run_single_task(config, tasks[0], seed=42)
+        simulation = run_single_task(config, tasks[0], seed=args.seed)
         results = Results(
             info=get_info(config),
             tasks=tasks,
@@ -645,6 +655,8 @@ def make_parser() -> argparse.ArgumentParser:
     run.add_argument("--session-label", required=True)
     run.add_argument("--codex-bin", required=True)
     run.add_argument("--model", required=True)
+    run.add_argument("--idle-seconds", required=True, type=float)
+    run.add_argument("--seed", required=True, type=int)
     run.add_argument("--raw-results", required=True, type=Path)
     run.add_argument("--summary", required=True, type=Path)
     run.add_argument("--app-server-log", required=True, type=Path)

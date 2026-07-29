@@ -1,20 +1,88 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "registered_before_outcomes": true,
-  "primary_question": "Across identical pinned official tasks, do always or adaptive preserve official success versus none while reducing provider-reported raw input-plus-output tokens?",
+  "primary_question": "On the same pinned official agentic tasks and provider model, when the upstream prompt cache is either left natural or forced to miss after an idle boundary, do Cash Burst policies preserve official task success and reduce all provider-charged traffic versus policy none?",
+  "model": "gpt-5.6-terra",
+  "conditions": [
+    {
+      "name": "natural_cache",
+      "description": "Cash Burst forwards the provider-native prompt_cache_key unchanged; upstream cache retention and routing remain natural."
+    },
+    {
+      "name": "forced_cache_burst",
+      "description": "A no-log loopback relay after Cash Burst changes only the upstream prompt_cache_key on the first ordinary resume after each registered idle boundary. Checkpoint and keep-warm background requests are not rotated. A rewritten resume may retain a shared static-prefix hit, but must report no cache-read growth above that session's first request or the forced-burst condition fails closed."
+    }
+  ],
   "policies": ["none", "keep_warm", "always", "adaptive"],
-  "policy_order_latin_square": [["none", "keep_warm", "always", "adaptive"], ["keep_warm", "always", "adaptive", "none"], ["always", "adaptive", "none", "keep_warm"]],
-  "primary_comparisons": ["adaptive_vs_none", "always_vs_none"],
-  "paired_noninferiority_margin_success": -0.10,
-  "primary_cost": "sum(provider_event.input_tokens + provider_event.output_tokens), foreground and background included; provider input already includes cached input and cache_read is never added again",
-  "secondary_cost": "uncached_input=sum(max(0,input_tokens-cache_read_tokens)); cache reads/writes are reported separately",
-  "sensitivity_grid": {"uncached_input_weight": [0.5, 1.0, 1.5], "output_weight": [0.5, 1.0, 2.0], "formula": "uncached_input_weight*uncached_input + output_weight*output_tokens"},
-  "decision_rule": "A primary policy is favorable only when paired official-success difference is at least -0.10 and its primary raw total is lower. keep_warm is exploratory. Twelve trajectories are a pilot, not statistical-optimality evidence.",
-  "cache_ttl_mechanism_pilot": {"openai_ttl_seconds": 15, "safety_margin_seconds": 1, "label": "scheduler/mechanism pilot only; not provider-cache economics or a provider TTL assertion"},
-  "agent": {"binary": "/opt/homebrew/bin/codex", "model": "gpt-5.6-terra", "authenticated_code_home": "/Users/tusharchopra/.codex", "provider_overrides_per_invocation": true},
+  "primary_policies": ["always", "adaptive"],
+  "repetitions": 3,
+  "seeds": [17, 42, 73],
+  "policy_latin_square": [
+    ["none", "keep_warm", "always", "adaptive"],
+    ["keep_warm", "always", "adaptive", "none"],
+    ["always", "adaptive", "none", "keep_warm"],
+    ["adaptive", "none", "keep_warm", "always"]
+  ],
+  "condition_order_by_repeat": [
+    ["natural_cache", "forced_cache_burst"],
+    ["forced_cache_burst", "natural_cache"],
+    ["natural_cache", "forced_cache_burst"]
+  ],
+  "registered_trajectory_count": 72,
+  "paired_block": ["suite", "repeat", "condition"],
+  "idle_mechanism": {
+    "idle_seconds": 16,
+    "cash_burst_ttl_seconds": 15,
+    "cash_burst_safety_margin_seconds": 1,
+    "label": "accelerated scheduler and cache-burst mechanism condition only; not a claim about provider cache TTL"
+  },
+  "primary_cost": {
+    "raw_tokens": "sum(provider_event.input_tokens + provider_event.output_tokens) across foreground and background; OpenAI input already includes cached subsets and cache_read is never added again",
+    "charged_cost": "exact integer nano-USD from provider-reported input, output, cache-read, and cache-write subsets using the registered model price table; all successful foreground and background provider events are included",
+    "failure_rule": "missing provider metrics, unknown prices, negative subsets, non-success background outcomes, cleanup failure, or cache-read growth above the session's first-request floor on a forced-burst resume makes the trajectory incomplete and it still counts against campaign completeness"
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true,
+      "source_version": "openai-gpt-5.6-2026-07-29"
+    }
+  },
+  "analysis": {
+    "paired_bootstrap_seed": 20260729,
+    "paired_bootstrap_samples": 20000,
+    "confidence_level": 0.9,
+    "success_noninferiority_margin": -0.05,
+    "required_complete_pairs_per_condition_policy": 9,
+    "decision_rule": "A primary policy is SUPPORTED_FOR_REGISTERED_PILOT in one condition only if all 9 preregistered suite-repeat pairs are complete, the 90% paired-bootstrap lower bound for official-success difference is at least -0.05, and the 90% paired-bootstrap upper bound for charged-cost ratio is below 1. Any missing outcome, metric, source proof, relay proof, or cleanup yields INCONCLUSIVE. This bounded pilot never establishes global optimality."
+  },
   "suites": [
-    {"name": "tau2_mock", "official_repository": "https://github.com/sierra-research/tau2-bench.git", "revision": "fc0055dc4e0a316c3f83133267bfd6faaa770992", "release": "v1.0.1", "task_selector": "mock/create_task_1/base", "official_scorer": "tau2 evaluate-trajs --fresh-tasks"},
-    {"name": "terminal_bench_harbor", "official_repository": "https://github.com/laude-institute/harbor.git", "revision": "1b1dbc43729edff705071a797bb0f98a90cf62f5", "release": "v0.9.0", "task_selector": "examples/tasks/hello-world", "official_scorer": "Harbor Terminal-Bench verifier"},
-    {"name": "browsergym_miniwob", "official_repository": "https://github.com/ServiceNow/BrowserGym.git", "revision": "eac373ce1434a317d640e730fe4222eb2082e13c", "release": "v0.9.0", "task_selector": "miniwob.click-test", "official_scorer": "BrowserGym MiniWoB++ environment reward"}
+    {
+      "name": "tau2_mock",
+      "official_repository": "https://github.com/sierra-research/tau2-bench.git",
+      "revision": "fc0055dc4e0a316c3f83133267fbd6faaa770992",
+      "release": "v1.0.1",
+      "task_selector": "mock/create_task_1/base",
+      "official_scorer": "tau2 evaluate-trajs --fresh-tasks"
+    },
+    {
+      "name": "terminal_bench_harbor",
+      "official_repository": "https://github.com/laude-institute/harbor.git",
+      "revision": "1b1dbc43729edff705071a797bb0f98a90cf62f5",
+      "release": "v0.9.0",
+      "task_selector": "examples/tasks/hello-world",
+      "official_scorer": "Harbor Terminal-Bench verifier"
+    },
+    {
+      "name": "browsergym_miniwob",
+      "official_repository": "https://github.com/ServiceNow/BrowserGym.git",
+      "revision": "eac373ce1434a317d640e730fe4222eb2082e13c",
+      "release": "v0.9.0",
+      "task_selector": "miniwob.click-test",
+      "official_scorer": "BrowserGym MiniWoB++ environment reward"
+    }
   ]
 }

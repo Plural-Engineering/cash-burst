@@ -309,8 +309,6 @@ def _codex_turn(
         "-c",
         "model_providers.cash_burst.requires_openai_auth=true",
         "-c",
-        "model_providers.cash_burst.prompt_cache_key_identity=true",
-        "-c",
         "model_providers.cash_burst.supports_websockets=false",
         "--ignore-user-config",
         "--ignore-rules",

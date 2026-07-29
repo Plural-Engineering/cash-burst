@@ -39,7 +39,7 @@ from urllib.parse import urlparse
 
 SUITE = "tau2_mock"
 SOURCE_URL = "https://github.com/sierra-research/tau2-bench.git"
-DEFAULT_REVISION = "fc0055dc4e0a316c3f83133267bfd6faaa770992"
+DEFAULT_REVISION = "fc0055dc4e0a316c3f83133267fbd6faaa770992"
 TASK_SELECTOR = "mock/create_task_1/base"
 OFFICIAL_SCORER = "tau2 evaluate-trajs --fresh-tasks"
 HERE = Path(__file__).resolve().parent
@@ -372,6 +372,10 @@ def execute(
                 codex,
                 "--model",
                 args.model,
+                "--idle-seconds",
+                str(args.idle_seconds),
+                "--seed",
+                str(args.seed),
                 "--raw-results",
                 str(raw_results),
                 "--summary",
@@ -494,6 +498,8 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--uv-bin", default="uv")
     parser.add_argument("--docker-bin", default="docker")
     parser.add_argument("--task-timeout", type=int, default=1_200)
+    parser.add_argument("--idle-seconds", type=float, default=16.0)
+    parser.add_argument("--seed", type=int, default=42)
     return parser
 
 
