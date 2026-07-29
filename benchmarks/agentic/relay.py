@@ -15,6 +15,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import signal
 import ssl
@@ -42,10 +43,87 @@ HOP_HEADERS = {
     "upgrade",
 }
 MAX_BODY_BYTES = 8 * 1024 * 1024
+MAX_ERROR_DIAGNOSTIC_BODY_BYTES = 64 * 1024
+MAX_ERROR_MESSAGE_CHARS = 240
+_SAFE_ERROR_ATOM = re.compile(r"^[A-Za-z][A-Za-z0-9_.\-/\[\]]{0,95}$")
+_SECRET_SHAPED_ATOM = re.compile(
+    r"(?i)(?:bearer|authorization|password|secret|api[_-]?key|sk-[A-Za-z0-9_-]+)"
+)
+_UUID_OR_LONG_HEX = re.compile(
+    r"(?i)(?:[0-9a-f]{8}-[0-9a-f-]{27,}|[0-9a-f]{16,})"
+)
+_SAFE_MESSAGE_WORDS = frozenset(
+    """a additional allowed an and are array at be boolean but cannot code context
+    does error expected false field for format has in include includes integer invalid
+    is length long maximum minimum missing model must not null number object of one
+    only or parameter properties property provided required response schema short
+    strict string supplied support supported supports the to too true type unknown
+    unsupported valid value was were with without""".split()
+)
 
 
 class RelaySafetyError(ValueError):
     """The requested forced-burst manipulation cannot be performed exactly."""
+
+
+def _safe_error_atom(value: Any) -> str | None:
+    if not isinstance(value, str) or not _SAFE_ERROR_ATOM.fullmatch(value):
+        return None
+    if _SECRET_SHAPED_ATOM.search(value) or _UUID_OR_LONG_HEX.search(value):
+        return None
+    return value
+
+
+def _scrub_error_message(value: Any) -> str | None:
+    """Return a diagnostic template without retaining arbitrary upstream text."""
+
+    if not isinstance(value, str):
+        return None
+    # Quoted spans are where providers commonly echo field values or input.
+    without_values = re.sub(r"""(?s)(["']).*?\1""", " redacted ", value)
+    # Never retain anything following an explicit sensitive-value marker.
+    without_values = re.sub(
+        r"(?is)\b(?:authorization|bearer|password|secret|api[_ -]?key|"
+        r"request[ _-]?id|prompt|input|content|body)\b.*",
+        " redacted ",
+        without_values,
+    )
+    words = re.findall(r"[A-Za-z]+", without_values.casefold())
+    scrubbed: list[str] = []
+    for word in words:
+        replacement = word if word in _SAFE_MESSAGE_WORDS else "[redacted]"
+        if not scrubbed or scrubbed[-1] != replacement:
+            scrubbed.append(replacement)
+    if not scrubbed:
+        return None
+    return " ".join(scrubbed)[:MAX_ERROR_MESSAGE_CHARS].rstrip()
+
+
+def upstream_error_diagnostic(
+    status: int, body: bytes, *, body_truncated: bool = False
+) -> dict[str, Any] | None:
+    """Extract only a fixed, privacy-safe subset from a non-2xx JSON error."""
+
+    if 200 <= status < 300:
+        return None
+    diagnostic: dict[str, Any] = {"status": status}
+    if body_truncated or len(body) > MAX_ERROR_DIAGNOSTIC_BODY_BYTES:
+        return diagnostic
+    try:
+        value = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return diagnostic
+    if not isinstance(value, dict) or not isinstance(value.get("error"), dict):
+        return diagnostic
+    error = value["error"]
+    for field in ("type", "code", "param"):
+        safe_value = _safe_error_atom(error.get(field))
+        if safe_value is not None:
+            diagnostic[field] = safe_value
+    message = _scrub_error_message(error.get("message"))
+    if message is not None:
+        diagnostic["message"] = message
+    return diagnostic
 
 
 @dataclass
@@ -324,9 +402,23 @@ class Ledger:
             self._flush()
             return len(self.value["events"]) - 1
 
-    def finish(self, index: int, status: int) -> None:
+    def finish(
+        self,
+        index: int,
+        status: int,
+        *,
+        response_body: bytes = b"",
+        response_body_truncated: bool = False,
+    ) -> None:
+        diagnostic = upstream_error_diagnostic(
+            status, response_body, body_truncated=response_body_truncated
+        )
         with self._lock:
             self.value["events"][index]["upstream_status"] = status
+            if diagnostic is not None:
+                self.value["events"][index][
+                    "upstream_error_diagnostic"
+                ] = diagnostic
             self.value["events"][index]["complete"] = True
             self._flush()
 
@@ -502,10 +594,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Transfer-Encoding", "chunked")
                 chunked = True
             self.end_headers()
+            diagnostic_body = bytearray()
+            diagnostic_body_truncated = False
             while True:
                 chunk = response.read(64 * 1024)
                 if not chunk:
                     break
+                if not 200 <= response.status < 300:
+                    remaining = (
+                        MAX_ERROR_DIAGNOSTIC_BODY_BYTES - len(diagnostic_body)
+                    )
+                    if remaining > 0:
+                        diagnostic_body.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        diagnostic_body_truncated = True
                 if chunked:
                     self.wfile.write(f"{len(chunk):X}\r\n".encode())
                     self.wfile.write(chunk)
@@ -516,7 +618,12 @@ class Handler(BaseHTTPRequestHandler):
             if chunked:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-            self.runtime.ledger.finish(index, response.status)
+            self.runtime.ledger.finish(
+                index,
+                response.status,
+                response_body=bytes(diagnostic_body),
+                response_body_truncated=diagnostic_body_truncated,
+            )
         except (OSError, http.client.HTTPException):
             self.runtime.ledger.unsafe("unsafe_upstream_transport_failure")
             if not self.wfile.closed:

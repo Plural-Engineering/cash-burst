@@ -184,6 +184,83 @@ class RelayTests(unittest.TestCase):
         self.assertNotIn("sensitive-session-key", retained)
         self.assertNotIn(replacement, retained)
 
+    def test_non_2xx_ledger_diagnostic_redacts_error_payload(self):
+        classifier = relay.Classifier(idle_seconds=16, policy="always")
+        body = request_body("sensitive-session-key")
+        classified = classifier.classify(body, now=100)
+        upstream_error = json.dumps(
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_schema",
+                    "param": "text.format.schema",
+                    "message": (
+                        "Invalid schema 'customer prompt text'; Bearer "
+                        "sk-proj-super-secret request_id "
+                        "550e8400-e29b-41d4-a716-446655440000"
+                    ),
+                    "nested": {
+                        "authorization": "Bearer never-retain",
+                        "prompt": "private prompt text",
+                    },
+                },
+                "response_id": "resp_never-retain",
+            }
+        ).encode()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger.json"
+            ledger = relay.Ledger(
+                path,
+                policy="always",
+                idle_seconds=16,
+                upstream_origin="https://chatgpt.com",
+            )
+            index = ledger.begin(classified, len(body))
+            ledger.finish(index, 400, response_body=upstream_error)
+            retained = path.read_text()
+            event = json.loads(retained)["events"][0]
+        self.assertEqual(
+            event["upstream_error_diagnostic"],
+            {
+                "status": 400,
+                "type": "invalid_request_error",
+                "code": "invalid_schema",
+                "param": "text.format.schema",
+                "message": "invalid schema [redacted]",
+            },
+        )
+        for sensitive in (
+            "customer prompt text",
+            "sk-proj-super-secret",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "never-retain",
+            "private prompt text",
+            "response_id",
+            "nested",
+        ):
+            self.assertNotIn(sensitive, retained)
+
+    def test_successful_response_has_no_error_diagnostic(self):
+        classifier = relay.Classifier(idle_seconds=16, policy="always")
+        body = request_body("stable")
+        classified = classifier.classify(body, now=100)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger.json"
+            ledger = relay.Ledger(
+                path,
+                policy="always",
+                idle_seconds=16,
+                upstream_origin="https://chatgpt.com",
+            )
+            index = ledger.begin(classified, len(body))
+            ledger.finish(
+                index,
+                200,
+                response_body=b'{"error":{"message":"sk-proj-never-retain"}}',
+            )
+            event = json.loads(path.read_text())["events"][0]
+        self.assertNotIn("upstream_error_diagnostic", event)
+
     def test_recognizes_keep_warm_exact_canonical_replay(self):
         classifier = relay.Classifier(idle_seconds=16, policy="keep_warm")
         body = request_body("stable")
