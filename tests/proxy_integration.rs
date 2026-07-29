@@ -15,7 +15,11 @@ use cash_burst::{
     store::{Store, metrics::StatsFilter},
 };
 use futures_util::{StreamExt, stream};
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{net::TcpListener, sync::Mutex, time::timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -156,6 +160,7 @@ async fn pipeline_with(
 
 struct RestartablePipeline {
     proxy: String,
+    upstream_url: String,
     upstream: Upstream,
     sessions: SessionRegistry,
     scheduler: Scheduler,
@@ -189,7 +194,7 @@ async fn restartable_pipeline(
     )
     .await;
     config.openai_url = upstream_url.clone();
-    config.anthropic_url = upstream_url;
+    config.anthropic_url = upstream_url.clone();
     config.allow_private_upstreams = true;
     config.upstream_allow_hosts = vec!["127.0.0.1".into()];
     let scheduler = Scheduler::default();
@@ -208,6 +213,7 @@ async fn restartable_pipeline(
     let (proxy, server) = serve_until_cancelled(router(state.clone()), shutdown.clone()).await;
     RestartablePipeline {
         proxy,
+        upstream_url,
         upstream,
         sessions: state.sessions,
         scheduler,
@@ -241,6 +247,19 @@ safety_margin_micro_usd=0
     )
     .unwrap();
     Config::load(Some(&path)).unwrap()
+}
+
+fn rejected_hurdle_config() -> Config {
+    let mut config = short_ttl_config();
+    config
+        .model_economics
+        .get_mut(&(
+            cash_burst::model::ProviderKind::OpenAiResponses,
+            "gpt-5.6-terra".into(),
+        ))
+        .unwrap()
+        .required_savings_micro_usd = 1_000_000;
+    config
 }
 
 async fn eventually_seen(upstream: &Upstream, count: usize) {
@@ -307,6 +326,24 @@ async fn eventually_checkpoint(sessions: &SessionRegistry, session: &str) {
     })
     .await
     .unwrap_or_else(|_| panic!("expected activated checkpoint for {session}"));
+}
+
+async fn checkpoint_never_activates_within(
+    sessions: &SessionRegistry,
+    upstream: &Upstream,
+    session: &str,
+    window: Duration,
+) {
+    let deadline = Instant::now() + window;
+    timeout(window + Duration::from_secs(1), async {
+        while Instant::now() < deadline {
+            assert!(sessions.checkpoint(session).await.is_none());
+            assert_eq!(upstream.seen.lock().await.len(), 1);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 fn json(kind: &str, stream: bool) -> Vec<u8> {
@@ -917,6 +954,299 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
             .contains("Cash Burst validated checkpoint")
     );
     after_race.close(&reopened).await;
+}
+
+#[tokio::test]
+async fn offline_evaluation_proves_economic_compaction_restart_and_hurdle_rejection() {
+    use cash_burst::store::CheckpointRecoveryRequest;
+
+    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"offline proof"}"#;
+    let state = tempfile::tempdir().unwrap();
+    let database = state.path().join("cash-burst.sqlite3");
+    let key = [95; 32];
+    let original = long_responses_request();
+    let initial_store = Store::open_with_key(&database, key).unwrap();
+    let initial = restartable_pipeline(
+        short_ttl_config(),
+        initial_store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    format!(
+                        r#"{{"output_text":{}}}"#,
+                        serde_json::to_string(checkpoint).unwrap()
+                    )
+                    .into_bytes(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    assert_eq!(
+        post(
+            &initial.proxy,
+            "/v1/responses",
+            "offline-proof",
+            original.clone()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&initial.upstream, 2).await;
+    eventually_checkpoint(&initial.sessions, "offline-proof").await;
+    let initial_report = initial_store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(initial_report.event_count, 2);
+    assert_eq!(initial_report.checkpoint_outcomes.len(), 1);
+    assert_eq!(
+        (
+            initial_report.checkpoint_outcomes[0].outcome.as_str(),
+            initial_report.checkpoint_outcomes[0].event_count,
+        ),
+        ("success", 1)
+    );
+    initial.close(&initial_store).await;
+
+    let resumed_store = Store::open_with_key(&database, key).unwrap();
+    assert!(
+        resumed_store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "offline-proof".into(),
+                provider: "OpenAiResponses".into(),
+                model: "gpt-5.6-terra".into(),
+                now: 0,
+            })
+            .unwrap()
+            .is_some()
+    );
+    let resumed = restartable_pipeline(
+        short_ttl_config(),
+        resumed_store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![br#"{"output":[],"usage":{"input_tokens":41,"output_tokens":2,"input_tokens_details":{"cached_tokens":37},"cache_write_tokens":0}}"#.to_vec()],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    assert_eq!(
+        post(
+            &resumed.proxy,
+            "/v1/responses",
+            "offline-proof",
+            original.clone()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&resumed.upstream, 1).await;
+    eventually_events(&resumed_store, 3).await;
+    let rewritten = resumed.upstream.seen.lock().await[0].clone();
+    let reduction = 1.0 - (rewritten.len() as f64 / original.len() as f64);
+    assert!(
+        reduction >= 0.75,
+        "warm upstream request reduction was {reduction:.3}"
+    );
+    assert!(
+        String::from_utf8(rewritten)
+            .unwrap()
+            .contains("Cash Burst validated checkpoint")
+    );
+    let report = resumed_store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.event_count, 3);
+    assert_eq!(
+        (
+            report.provider_reported_input_tokens,
+            report.provider_reported_output_tokens,
+            report.provider_reported_cache_read_tokens,
+            report.provider_reported_cache_write_tokens,
+        ),
+        (2041, 3, 37, 0),
+        "provider-shaped usage is accounted independently from local estimates"
+    );
+    assert!(report.estimated_avoided_tokens > 0);
+    assert!(report.estimated_gross_savings_micro_usd > 0);
+    assert!(report.estimated_net_savings_micro_usd > 0);
+    assert_eq!(report.checkpoint_outcomes.len(), 1);
+    resumed.close(&resumed_store).await;
+
+    let rejected_store = Store::memory_with_key([96; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        rejected_hurdle_config(),
+        rejected_store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![
+                br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+            ],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    assert_eq!(
+        post(&proxy, "/v1/responses", "hurdle-rejected", original)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    eventually_events(&rejected_store, 1).await;
+    checkpoint_never_activates_within(
+        &sessions,
+        &upstream,
+        "hurdle-rejected",
+        Duration::from_secs(2),
+    )
+    .await;
+    let rejected_report = rejected_store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(rejected_report.event_count, 1);
+    assert!(rejected_report.checkpoint_outcomes.is_empty());
+}
+
+fn percentile_micros(samples: &mut [u128], percentile: usize) -> u128 {
+    samples.sort_unstable();
+    let index = (samples.len() * percentile).div_ceil(100).saturating_sub(1);
+    samples[index]
+}
+
+#[tokio::test]
+#[ignore = "release-only offline loopback benchmark; run with --ignored --nocapture"]
+async fn release_benchmark_reports_honest_compacted_replay_baseline() {
+    const WARMUPS: usize = 3;
+    const SAMPLES: usize = 12;
+    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"benchmark"}"#;
+    let reply = || Fixture {
+        status: StatusCode::OK,
+        headers: vec![],
+        chunks: vec![br#"{"output":[],"usage":{"input_tokens":10,"output_tokens":1}}"#.to_vec()],
+        delay: Duration::ZERO,
+    };
+    let mut fixtures = vec![
+        reply(),
+        Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![
+                format!(
+                    r#"{{"output_text":{}}}"#,
+                    serde_json::to_string(checkpoint).unwrap()
+                )
+                .into_bytes(),
+            ],
+            delay: Duration::ZERO,
+        },
+    ];
+    fixtures.extend((0..(1 + (WARMUPS + SAMPLES) * 2)).map(|_| reply()));
+    let store = Store::memory_with_key([97; 32]);
+    let pipeline = restartable_pipeline(short_ttl_config(), store.clone(), fixtures).await;
+    let cold = long_responses_request();
+    assert_eq!(
+        post(&pipeline.proxy, "/v1/responses", "benchmark", cold.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&pipeline.upstream, 2).await;
+    eventually_checkpoint(&pipeline.sessions, "benchmark").await;
+    assert_eq!(
+        post(&pipeline.proxy, "/v1/responses", "benchmark", cold.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&pipeline.upstream, 3).await;
+    let warm_body = pipeline.upstream.seen.lock().await[2].clone();
+    let client = reqwest::Client::new();
+    let direct_url = format!("{}/v1/responses", pipeline.upstream_url);
+    let direct_request = || {
+        client
+            .post(&direct_url)
+            .header("content-type", "application/json")
+            .body(warm_body.clone())
+    };
+    for _ in 0..WARMUPS {
+        assert_eq!(
+            direct_request().send().await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    let mut direct_latencies = Vec::with_capacity(SAMPLES);
+    let direct_started = Instant::now();
+    let mut direct_successes = 0;
+    for _ in 0..SAMPLES {
+        let started = Instant::now();
+        let response = direct_request().send().await.unwrap();
+        if response.status() == StatusCode::OK {
+            direct_successes += 1;
+        }
+        response.bytes().await.unwrap();
+        direct_latencies.push(started.elapsed().as_micros());
+    }
+    let direct_elapsed = direct_started.elapsed().as_secs_f64();
+    for _ in 0..WARMUPS {
+        assert_eq!(
+            post(&pipeline.proxy, "/v1/responses", "benchmark", cold.clone())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let mut proxied_latencies = Vec::with_capacity(SAMPLES);
+    let proxied_started = Instant::now();
+    let mut proxied_successes = 0;
+    for _ in 0..SAMPLES {
+        let started = Instant::now();
+        let response = post(&pipeline.proxy, "/v1/responses", "benchmark", cold.clone()).await;
+        if response.status() == StatusCode::OK {
+            proxied_successes += 1;
+        }
+        response.bytes().await.unwrap();
+        proxied_latencies.push(started.elapsed().as_micros());
+    }
+    let proxied_elapsed = proxied_started.elapsed().as_secs_f64();
+    assert_eq!(direct_successes, SAMPLES);
+    assert_eq!(proxied_successes, SAMPLES);
+    let direct_p50 = percentile_micros(&mut direct_latencies.clone(), 50);
+    let direct_p95 = percentile_micros(&mut direct_latencies.clone(), 95);
+    let proxied_p50 = percentile_micros(&mut proxied_latencies.clone(), 50);
+    let proxied_p95 = percentile_micros(&mut proxied_latencies.clone(), 95);
+    let p95_overhead = proxied_p95.saturating_sub(direct_p95);
+    println!(
+        "{}",
+        serde_json::json!({
+            "benchmark": "offline_loopback_compacted_replay",
+            "samples": SAMPLES,
+            "warmups": WARMUPS,
+            "direct_baseline": "direct replay of captured compact upstream request",
+            "direct_successes": direct_successes,
+            "proxied_warm_successes": proxied_successes,
+            "direct_p50_us": direct_p50,
+            "direct_p95_us": direct_p95,
+            "proxied_warm_p50_us": proxied_p50,
+            "proxied_warm_p95_us": proxied_p95,
+            "direct_throughput_rps": SAMPLES as f64 / direct_elapsed,
+            "proxied_warm_throughput_rps": SAMPLES as f64 / proxied_elapsed,
+            "throughput_ratio_proxied_over_direct": direct_elapsed / proxied_elapsed,
+            "cold_upstream_request_bytes": cold.len(),
+            "warm_upstream_request_bytes": warm_body.len(),
+            "upstream_byte_reduction_ratio": 1.0 - (warm_body.len() as f64 / cold.len() as f64),
+            "p95_proxy_overhead_us": p95_overhead,
+        })
+    );
+    pipeline.close(&store).await;
 }
 
 #[tokio::test]
