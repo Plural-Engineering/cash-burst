@@ -1,7 +1,7 @@
 //! Loopback reverse proxy. Streaming bodies are forwarded byte-for-byte.
 use crate::{
     checkpoint::{checkpoint_cost_micro_usd, economic_decision, validate},
-    config::Config,
+    config::{CompactionPolicy, Config},
     model::{RequestFacts, Usage},
     provider::{adapter, kind_for_path},
     scheduler::Scheduler,
@@ -242,6 +242,14 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
                 .into_response();
         }
     };
+    // The no-compaction control must be full-context: it may observe traffic
+    // for provider accounting but never activates or rewrites from a saved
+    // checkpoint.
+    let recovered = if matches!(state.config.compaction_policy, CompactionPolicy::None) {
+        None
+    } else {
+        recovered
+    };
     let guard = match state
         .sessions
         .begin(
@@ -368,6 +376,9 @@ async fn complete_success(
     schedule_checkpoint(state.clone(), facts.session_id, completed.generation).await;
 }
 async fn schedule_checkpoint(state: ProxyState, id: String, generation: u64) {
+    if matches!(state.config.compaction_policy, CompactionPolicy::None) {
+        return;
+    }
     let Some((scheduled_facts, _)) = state.sessions.idle_snapshot(&id, generation).await else {
         return;
     };
@@ -404,12 +415,21 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     let Some((facts, headers)) = state.sessions.idle_snapshot(&id, generation).await else {
         return;
     };
+    if matches!(state.config.compaction_policy, CompactionPolicy::KeepWarm) {
+        // Deliberately synthetic and evaluation-only.  It is never selected by
+        // the production default, is charged as its own metric event, and does
+        // not create a checkpoint or alter the task conversation.
+        keep_warm_once(&state, &facts, headers).await;
+        return;
+    }
     let profile = &facts.profile;
-    let Some(decision) = economic_decision(facts.cacheable_prefix_tokens, profile) else {
-        return;
-    };
-    if !decision.accepted {
-        return;
+    if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
+        let Some(decision) = economic_decision(facts.cacheable_prefix_tokens, profile) else {
+            return;
+        };
+        if !decision.accepted {
+            return;
+        }
     }
     let provider = adapter(facts.provider, state.codex_identity);
     let request = match provider.checkpoint_request(&facts) {
@@ -493,6 +513,55 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
             let _ = lease.finish(None).await;
             state.persistence_healthy.store(false, Ordering::Release);
         }
+    }
+}
+
+async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: HeaderMap) {
+    let (base, path) = match upstream_target(facts.provider, &headers, &state.config) {
+        Ok(target) => target,
+        Err(_) => return,
+    };
+    let body = match facts.provider {
+        crate::model::ProviderKind::OpenAiResponses | crate::model::ProviderKind::OpenAiChat => {
+            serde_json::json!({"model": facts.model, "input": "Evaluation-only cache keep-warm. Reply OK.", "stream": false})
+        }
+        crate::model::ProviderKind::AnthropicMessages => serde_json::json!({
+            "model": facts.model, "max_tokens": 4,
+            "messages": [{"role": "user", "content": "Evaluation-only cache keep-warm. Reply OK."}],
+        }),
+    };
+    let client = match upstream_client(base, &state.config).await {
+        Ok(client) => client,
+        Err(_) => return,
+    };
+    let response = match client
+        .post(format!("{}{}", base.trim_end_matches('/'), path))
+        .headers(headers)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        _ => return,
+    };
+    let bytes = match bounded_response(response, state.config.response_limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => return,
+    };
+    let Ok(value) = serde_json::from_slice(&bytes) else {
+        return;
+    };
+    let provider = adapter(facts.provider, state.codex_identity);
+    let Some(usage) = provider.usage_from_json(&value) else {
+        return;
+    };
+    let mut event = MetricEvent::from_usage(facts, usage);
+    event.event_kind = "keep_warm".into();
+    event.outcome = "success".into();
+    event.counting_method = "provider_reported_usage; evaluation-only synthetic keep-warm".into();
+    event.pricing_profile_version = facts.profile.name.clone();
+    if state.store.record_usage_async(event).await.is_err() {
+        state.persistence_healthy.store(false, Ordering::Release);
     }
 }
 #[derive(Clone, Copy)]

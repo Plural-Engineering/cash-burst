@@ -5,6 +5,31 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
 };
+
+/// Explicitly selects the compaction behaviour.  `KeepWarm` exists only for
+/// controlled comparisons: production defaults to `Adaptive` and must never
+/// synthesize traffic merely to preserve a provider cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionPolicy {
+    None,
+    KeepWarm,
+    Always,
+    Adaptive,
+}
+
+impl CompactionPolicy {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "none" => Ok(Self::None),
+            "keep_warm" => Ok(Self::KeepWarm),
+            "always" => Ok(Self::Always),
+            "adaptive" => Ok(Self::Adaptive),
+            _ => Err(
+                "CASH_BURST_COMPACTION_POLICY must be none, keep_warm, always, or adaptive".into(),
+            ),
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEconomics {
@@ -91,6 +116,7 @@ pub struct Config {
     pub safety_margin_anthropic_secs: u64,
     pub recent_turns: usize,
     pub sse_partial_event_limit: usize,
+    pub compaction_policy: CompactionPolicy,
     pub model_economics: BTreeMap<(ProviderKind, String), ModelEconomics>,
     openai_ttl_explicit: bool,
     anthropic_ttl_explicit: bool,
@@ -116,6 +142,7 @@ impl Default for Config {
             safety_margin_anthropic_secs: 30,
             recent_turns: 2,
             sse_partial_event_limit: 256 * 1024,
+            compaction_policy: CompactionPolicy::Adaptive,
             model_economics: BTreeMap::new(),
             openai_ttl_explicit: false,
             anthropic_ttl_explicit: false,
@@ -126,7 +153,7 @@ impl Config {
     pub fn fingerprint(&self) -> String {
         blake3::hash(
             format!(
-                "{}|{}|{}|{}|{}|{:?}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}",
                 self.listen,
                 self.state_dir.display(),
                 self.openai_url,
@@ -136,6 +163,7 @@ impl Config {
                 self.allow_private_upstreams,
                 self.max_sessions,
                 self.max_session_bytes,
+                self.compaction_policy,
             )
             .as_bytes(),
         )
@@ -267,6 +295,27 @@ safety_margin_micro_usd = 1
             assert!(private_address(address));
         }
         assert!(!private_address(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    }
+
+    #[test]
+    fn compaction_policy_names_are_explicit_and_closed() {
+        assert_eq!(
+            CompactionPolicy::parse("none").unwrap(),
+            CompactionPolicy::None
+        );
+        assert_eq!(
+            CompactionPolicy::parse("keep_warm").unwrap(),
+            CompactionPolicy::KeepWarm
+        );
+        assert_eq!(
+            CompactionPolicy::parse("always").unwrap(),
+            CompactionPolicy::Always
+        );
+        assert_eq!(
+            CompactionPolicy::parse("adaptive").unwrap(),
+            CompactionPolicy::Adaptive
+        );
+        assert!(CompactionPolicy::parse("warm").is_err());
     }
 }
 
@@ -449,6 +498,9 @@ impl Config {
             c.sse_partial_event_limit = v
                 .parse()
                 .map_err(|_| "CASH_BURST_SSE_PARTIAL_EVENT_LIMIT must be an unsigned integer")?;
+        }
+        if let Ok(value) = std::env::var("CASH_BURST_COMPACTION_POLICY") {
+            c.compaction_policy = CompactionPolicy::parse(&value)?;
         }
         for (name, target) in [
             ("CASH_BURST_REQUEST_LIMIT", &mut c.request_limit),
