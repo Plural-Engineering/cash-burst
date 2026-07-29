@@ -1,4 +1,4 @@
-use crate::model::{Checkpoint, ModelProfile, Usage};
+use crate::model::{Checkpoint, ModelProfile, Usage, UsagePricingSemantics};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EconomicDecision {
     pub estimated: bool,
@@ -56,10 +56,23 @@ pub fn economic_gate(cost: i64, savings: i64, resumes: i64, prefix: i64, minimum
     prefix >= minimum && cost >= 0 && savings >= 0 && cost < savings.saturating_mul(resumes.max(1))
 }
 pub fn checkpoint_cost_micro_usd(usage: &Usage, profile: &ModelProfile) -> Option<i64> {
+    if usage.cache_write_tokens > 0 && !profile.cache_write_price_known {
+        return None;
+    }
+    let priced_input_tokens = match usage.pricing_semantics {
+        UsagePricingSemantics::Disjoint => usage.input_tokens,
+        UsagePricingSemantics::OpenAiInputIncludesCacheSubsets => usage
+            .input_tokens
+            .checked_sub(usage.cache_read_tokens)?
+            .checked_sub(usage.cache_write_tokens)?,
+    };
+    if priced_input_tokens < 0 {
+        return None;
+    }
     // Prices are integer micro-USD per million tokens.  This represents values
     // such as $0.30/M exactly without floats and rounds only the final ledger
     // amount up to its documented whole-micro-USD storage unit.
-    let units = i128::from(usage.input_tokens)
+    let units = i128::from(priced_input_tokens)
         .checked_mul(i128::from(profile.input_micro_usd_per_million_tokens))?
         .checked_add(
             i128::from(usage.output_tokens)
@@ -125,4 +138,51 @@ pub fn secret_free(c: &Checkpoint) -> bool {
         "xoxb-",
     ];
     !patterns.iter().any(|p| text.contains(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::{ProviderKind, UsagePricingSemantics},
+        provider::model_profile,
+    };
+
+    #[test]
+    fn openai_total_input_does_not_double_count_cached_subsets() {
+        let profile = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
+        let usage = Usage {
+            input_tokens: 100,
+            cache_read_tokens: 40,
+            cache_write_tokens: 20,
+            pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+            ..Usage::default()
+        };
+        // 40 ordinary * $2.50/M + 40 reads * $0.25/M + 20 writes * $3.125/M.
+        assert_eq!(checkpoint_cost_micro_usd(&usage, &profile), Some(173));
+        let invalid = Usage {
+            input_tokens: 10,
+            cache_read_tokens: 11,
+            pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+            ..Usage::default()
+        };
+        assert_eq!(checkpoint_cost_micro_usd(&invalid, &profile), None);
+    }
+
+    #[test]
+    fn unknown_mixed_write_rate_is_not_priced_as_five_minutes() {
+        let mut profile =
+            model_profile(ProviderKind::AnthropicMessages, "claude-sonnet-4-6", None).unwrap();
+        profile.cache_write_price_known = false;
+        assert_eq!(
+            checkpoint_cost_micro_usd(
+                &Usage {
+                    cache_write_tokens: 1,
+                    ..Usage::default()
+                },
+                &profile
+            ),
+            None
+        );
+    }
 }

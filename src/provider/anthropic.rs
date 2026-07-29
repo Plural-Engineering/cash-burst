@@ -16,20 +16,15 @@ impl ProviderAdapter for Anthropic {
             .filter(|x| !x.is_empty())
             .ok_or_else(|| "missing model".to_string())?
             .to_owned();
-        let mut ttls = Vec::new();
-        if let Some(v) = b.pointer("/cache_control/ttl") {
-            ttls.push(ttl_seconds(Some(v), ProviderKind::AnthropicMessages)?);
-        }
-        if let Some(items) = b.get("system").and_then(Value::as_array) {
-            for item in items {
-                if let Some(v) = item.pointer("/cache_control/ttl") {
-                    ttls.push(ttl_seconds(Some(v), ProviderKind::AnthropicMessages)?);
-                }
-            }
-        }
-        let ttl = ttls.into_iter().flatten().min();
-        let profile = model_profile(ProviderKind::AnthropicMessages, &model, ttl)
+        let ttls = cache_marker_ttls(b)?;
+        let ttl = ttls.iter().copied().min();
+        let mut profile = model_profile(ProviderKind::AnthropicMessages, &model, ttl)
             .unwrap_or_else(|_| unconfigured_profile(&model, ttl.unwrap_or(300)));
+        // Anthropic aggregates cache-creation usage even when a request has
+        // both 5m and 1h markers.  Schedule by the earliest marker, but do not
+        // use the 5m write price when the provider has not split that counter.
+        let cache_write_price_known = !(ttls.contains(&300) && ttls.contains(&3600));
+        profile.cache_write_price_known = cache_write_price_known;
         Ok(RequestFacts {
             provider: ProviderKind::AnthropicMessages,
             model,
@@ -37,6 +32,7 @@ impl ProviderAdapter for Anthropic {
             stream: b.get("stream").and_then(Value::as_bool).unwrap_or(false),
             ttl_secs: profile.ttl_secs,
             cacheable_prefix_tokens: estimated_tokens(b),
+            cache_write_price_known,
             profile,
             canonical: b.clone(),
             recent_turns: 2,
@@ -49,6 +45,7 @@ impl ProviderAdapter for Anthropic {
             output_tokens: number(u.get("output_tokens")).unwrap_or(0),
             cache_read_tokens: number(u.get("cache_read_input_tokens")).unwrap_or(0),
             cache_write_tokens: number(u.get("cache_creation_input_tokens")).unwrap_or(0),
+            ..Usage::default()
         })
     }
     fn successful_response(&self, body: &Value) -> bool {
@@ -156,10 +153,43 @@ impl ProviderAdapter for Anthropic {
     }
 }
 
+/// Cache controls are permitted at the request, tool, system, and message
+/// content-block levels.  A marker without `ttl` has Anthropic's 5-minute
+/// default, so it must participate in the earliest-expiry calculation.
+fn cache_marker_ttls(request: &Value) -> Result<Vec<u64>, String> {
+    fn marker(value: &Value, ttls: &mut Vec<u64>) -> Result<(), String> {
+        let Some(control) = value.get("cache_control") else {
+            return Ok(());
+        };
+        if !control.is_object() {
+            return Err("Anthropic cache_control must be an object".into());
+        }
+        ttls.push(ttl_seconds(control.get("ttl"), ProviderKind::AnthropicMessages)?.unwrap_or(300));
+        Ok(())
+    }
+    let mut ttls = Vec::new();
+    marker(request, &mut ttls)?;
+    for field in ["tools", "system", "messages"] {
+        let Some(items) = request.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            marker(item, &mut ttls)?;
+            if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+                for block in blocks {
+                    marker(block, &mut ttls)?;
+                }
+            }
+        }
+    }
+    Ok(ttls)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::provider::model_profile;
+    use http::{HeaderMap, HeaderValue};
     #[test]
     fn rewrite_keeps_anthropic_user_tool_results_with_tool_uses() {
         let canonical = json!({"model":"claude-sonnet-4-20250514","messages":[
@@ -175,6 +205,7 @@ mod tests {
             stream: false,
             ttl_secs: 300,
             cacheable_prefix_tokens: 2000,
+            cache_write_price_known: true,
             profile: model_profile(
                 ProviderKind::AnthropicMessages,
                 "claude-sonnet-4-20250514",
@@ -205,6 +236,35 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn all_documented_markers_choose_earliest_and_mixed_writes_fail_closed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cash-burst-session-id",
+            HeaderValue::from_static("session"),
+        );
+        let request = json!({
+            "model":"claude-sonnet-4-6", "tools":[{"name":"tool","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+            "system":[{"type":"text","text":"system","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral"}}]}]
+        });
+        let facts = Anthropic.inspect_request(&request, &headers).unwrap();
+        assert_eq!(facts.ttl_secs, 300);
+        assert!(!facts.profile.cache_write_price_known);
+        assert_eq!(cache_marker_ttls(&request).unwrap(), vec![3600, 3600, 300]);
+    }
+
+    #[test]
+    fn one_hour_marker_uses_one_hour_write_price() {
+        let profile = model_profile(
+            ProviderKind::AnthropicMessages,
+            "claude-sonnet-4-6",
+            Some(3600),
+        )
+        .unwrap();
+        assert_eq!(profile.cache_write_micro_usd_per_million_tokens, 6_000_000);
+    }
     #[test]
     fn rewrite_preserves_complete_multi_tool_transactions_without_checkpoint_split() {
         let canonical = json!({"model":"claude-sonnet-4-20250514","messages":[
@@ -223,6 +283,7 @@ mod tests {
                 stream: false,
                 ttl_secs: 300,
                 cacheable_prefix_tokens: 2000,
+                cache_write_price_known: true,
                 profile: model_profile(
                     ProviderKind::AnthropicMessages,
                     "claude-sonnet-4-20250514",

@@ -8,10 +8,25 @@ pub enum ProviderKind {
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    /// Raw provider-reported input tokens.  OpenAI reports this total inclusive
+    /// of its cached subcategories; Anthropic reports a disjoint uncached value.
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
+    /// The provider's counter relationship.  This is deliberately carried with
+    /// usage rather than inferred from a model name, so cost code cannot turn
+    /// raw counters into an accidental double charge.
+    pub pricing_semantics: UsagePricingSemantics,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UsagePricingSemantics {
+    /// `input_tokens`, cache reads, and cache writes are separate billable bins.
+    #[default]
+    Disjoint,
+    /// OpenAI `input_tokens` includes the cached/read and write subsets.
+    OpenAiInputIncludesCacheSubsets,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestFacts {
@@ -22,6 +37,10 @@ pub struct RequestFacts {
     pub ttl_secs: u64,
     /// Conservative local estimate; provider counters are recorded separately.
     pub cacheable_prefix_tokens: i64,
+    /// Whether provider cache-creation counters can be priced exactly for this
+    /// request.  Kept outside the configured profile so a custom economics
+    /// profile cannot erase a mixed-TTL fail-closed determination.
+    pub cache_write_price_known: bool,
     pub profile: ModelProfile,
     pub canonical: serde_json::Value,
     pub recent_turns: usize,
@@ -36,6 +55,10 @@ pub struct ModelProfile {
     pub output_micro_usd_per_million_tokens: i64,
     pub cache_read_micro_usd_per_million_tokens: i64,
     pub cache_write_micro_usd_per_million_tokens: i64,
+    /// False means the request has mixed Anthropic cache TTL markers and the
+    /// provider response does not split creation tokens by TTL.  Costing then
+    /// fails closed rather than treating every write as the 5-minute rate.
+    pub cache_write_price_known: bool,
     pub expected_output_tokens: i64,
     pub expected_resume_cache_reads: i64,
     pub required_savings_micro_usd: i64,

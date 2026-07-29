@@ -60,6 +60,7 @@ fn facts(session_id: &str) -> RequestFacts {
         stream: false,
         ttl_secs: 60,
         cacheable_prefix_tokens: 0,
+        cache_write_price_known: true,
         profile: ModelProfile {
             name: "openai".into(),
             ttl_secs: 60,
@@ -68,6 +69,7 @@ fn facts(session_id: &str) -> RequestFacts {
             output_micro_usd_per_million_tokens: 0,
             cache_read_micro_usd_per_million_tokens: 0,
             cache_write_micro_usd_per_million_tokens: 0,
+            cache_write_price_known: true,
             expected_output_tokens: 1,
             expected_resume_cache_reads: 1,
             required_savings_micro_usd: 0,

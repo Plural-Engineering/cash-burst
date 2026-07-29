@@ -2,7 +2,7 @@ use super::{
     ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, ttl_seconds,
     unconfigured_profile, validate_session_id,
 };
-use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage};
+use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage, UsagePricingSemantics};
 use http::HeaderMap;
 use serde_json::{Value, json};
 pub struct OpenAi {
@@ -39,28 +39,35 @@ impl ProviderAdapter for OpenAi {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing model".to_string())?
             .to_owned();
-        let ttl = match body.pointer("/prompt_cache_options/ttl") {
-            Some(value) => ttl_seconds(
-                Some(value),
-                if self.chat {
-                    ProviderKind::OpenAiChat
-                } else {
-                    ProviderKind::OpenAiResponses
-                },
-            )?,
-            None => ttl_seconds(
-                body.get("prompt_cache_retention"),
-                if self.chat {
-                    ProviderKind::OpenAiChat
-                } else {
-                    ProviderKind::OpenAiResponses
-                },
-            )?,
-        };
         let kind = if self.chat {
             ProviderKind::OpenAiChat
         } else {
             ProviderKind::OpenAiResponses
+        };
+        let current_options = body.get("prompt_cache_options");
+        let legacy_retention = body.get("prompt_cache_retention");
+        if current_options.is_some() && legacy_retention.is_some() {
+            return Err("prompt_cache_options and prompt_cache_retention are incompatible".into());
+        }
+        let is_gpt_5_6 = matches!(model.as_str(), "gpt-5.6-terra" | "gpt-5.6-sol" | "gpt-5.6");
+        let ttl = if let Some(options) = current_options {
+            if !is_gpt_5_6 {
+                return Err("prompt_cache_options is supported only for GPT-5.6".into());
+            }
+            let value = options
+                .get("ttl")
+                .ok_or("prompt_cache_options.ttl is required")?;
+            if value.as_str() != Some("30m") {
+                return Err("GPT-5.6 prompt_cache_options.ttl must be 30m".into());
+            }
+            Some(1800)
+        } else if let Some(retention) = legacy_retention {
+            if is_gpt_5_6 {
+                return Err("prompt_cache_retention is not supported for GPT-5.6".into());
+            }
+            ttl_seconds(Some(retention), kind)?
+        } else {
+            None
         };
         let profile = model_profile(kind, &model, ttl)
             .unwrap_or_else(|_| unconfigured_profile(&model, ttl.unwrap_or(1800)));
@@ -71,6 +78,7 @@ impl ProviderAdapter for OpenAi {
             stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
             ttl_secs: profile.ttl_secs,
             cacheable_prefix_tokens: estimated_tokens(body),
+            cache_write_price_known: true,
             profile,
             canonical: body.clone(),
             recent_turns: 2,
@@ -101,6 +109,7 @@ impl ProviderAdapter for OpenAi {
             cache_write_tokens: number(u.get("cache_write_tokens"))
                 .or_else(|| number(u.pointer("/input_tokens_details/cache_write_tokens")))
                 .unwrap_or(0),
+            pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
         })
     }
     fn successful_response(&self, body: &Value) -> bool {
@@ -202,5 +211,62 @@ impl ProviderAdapter for OpenAi {
             .and_then(Value::as_str)
             .ok_or("checkpoint response missing structured output")?;
         serde_json::from_str(value).map_err(|_| "checkpoint response schema invalid".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderMap, HeaderValue};
+    use serde_json::json;
+
+    fn headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cash-burst-session-id",
+            HeaderValue::from_static("session"),
+        );
+        headers
+    }
+
+    #[test]
+    fn gpt_5_6_accepts_only_current_30_minute_option() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let request =
+            json!({"model":"gpt-5.6-terra","input":[],"prompt_cache_options":{"ttl":"30m"}});
+        assert_eq!(
+            adapter
+                .inspect_request(&request, &headers())
+                .unwrap()
+                .ttl_secs,
+            1800
+        );
+        for request in [
+            json!({"model":"gpt-5.6-terra","input":[],"prompt_cache_options":{"ttl":"1h"}}),
+            json!({"model":"gpt-5.6-terra","input":[],"prompt_cache_retention":"in_memory"}),
+            json!({"model":"gpt-4.1","input":[],"prompt_cache_options":{"ttl":"30m"}}),
+            json!({"model":"gpt-5.6-terra","input":[],"prompt_cache_options":{"ttl":"30m"},"prompt_cache_retention":"24h"}),
+        ] {
+            assert!(adapter.inspect_request(&request, &headers()).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_default_uses_earliest_in_memory_bound() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let request = json!({"model":"gpt-4.1","input":[]});
+        assert_eq!(
+            adapter
+                .inspect_request(&request, &headers())
+                .unwrap()
+                .ttl_secs,
+            300
+        );
     }
 }

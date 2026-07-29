@@ -89,6 +89,7 @@ impl ModelEconomics {
             output_micro_usd_per_million_tokens: self.output_micro_usd_per_million_tokens,
             cache_read_micro_usd_per_million_tokens: self.cache_read_micro_usd_per_million_tokens,
             cache_write_micro_usd_per_million_tokens: self.cache_write_micro_usd_per_million_tokens,
+            cache_write_price_known: true,
             expected_output_tokens: self.expected_output_tokens,
             expected_resume_cache_reads: self.expected_resume_cache_reads,
             required_savings_micro_usd: self.required_savings_micro_usd,

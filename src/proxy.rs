@@ -227,6 +227,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         Ok(profile) => profile,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    facts.profile.cache_write_price_known &= facts.cache_write_price_known;
     facts.recent_turns = state.config.recent_turns;
     state.scheduler.cancel(&facts.session_id).await;
     if !state.persistence_healthy.load(Ordering::Acquire) {
@@ -1314,6 +1315,7 @@ mod tests {
             stream: false,
             ttl_secs: 1800,
             cacheable_prefix_tokens: 300_000,
+            cache_write_price_known: true,
             profile,
             canonical: serde_json::json!({"input": "x".repeat(900_000)}),
             recent_turns: 2,

@@ -386,6 +386,7 @@ mod tests {
             stream: false,
             ttl_secs: 1800,
             cacheable_prefix_tokens: 2048,
+            cache_write_price_known: true,
             profile: model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap(),
             canonical: serde_json::json!({"model":"gpt-5.6-terra","input":[]}),
             recent_turns: 2,

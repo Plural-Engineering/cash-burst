@@ -46,54 +46,130 @@ pub fn model_profile(
         // model name.
         (
             ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat,
-            "gpt-5.6-terra" | "gpt-5.6-sol",
+            "gpt-5.6" | "gpt-5.6-terra" | "gpt-5.6-sol",
         ) => ModelProfile {
-            name: "openai:gpt-5.6-terra".into(),
+            name: "openai:gpt-5.6:2026-07-29".into(),
             ttl_secs: 1800,
             minimum_cacheable_tokens: 1024,
             input_micro_usd_per_million_tokens: 2_500_000,
             output_micro_usd_per_million_tokens: 15_000_000,
             cache_read_micro_usd_per_million_tokens: 250_000,
             cache_write_micro_usd_per_million_tokens: 3_125_000,
+            cache_write_price_known: true,
             expected_output_tokens: 1024,
             expected_resume_cache_reads: 1,
             required_savings_micro_usd: 0,
             safety_margin_micro_usd: 0,
         },
         (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-4.1") => ModelProfile {
-            name: "openai:gpt-4.1".into(),
-            ttl_secs: 600,
+            name: "openai:gpt-4.1:2026-07-29".into(),
+            // Legacy in-memory retention is generally 5-10 minutes.  An
+            // absent field therefore uses the earliest documented bound.
+            ttl_secs: 300,
             minimum_cacheable_tokens: 1024,
             input_micro_usd_per_million_tokens: 2_000_000,
             output_micro_usd_per_million_tokens: 8_000_000,
             cache_read_micro_usd_per_million_tokens: 500_000,
             cache_write_micro_usd_per_million_tokens: 2_500_000,
+            cache_write_price_known: true,
             expected_output_tokens: 1024,
             expected_resume_cache_reads: 1,
             required_savings_micro_usd: 0,
             safety_margin_micro_usd: 0,
         },
-        (ProviderKind::AnthropicMessages, "claude-sonnet-4-20250514") => ModelProfile {
-            name: "anthropic:claude-sonnet-4".into(),
+        (ProviderKind::AnthropicMessages, "claude-fable-5") => ModelProfile {
+            name: "anthropic:claude-fable-5:2026-07-29".into(),
+            ttl_secs: 300,
+            minimum_cacheable_tokens: 512,
+            input_micro_usd_per_million_tokens: 10_000_000,
+            output_micro_usd_per_million_tokens: 50_000_000,
+            cache_read_micro_usd_per_million_tokens: 1_000_000,
+            cache_write_micro_usd_per_million_tokens: 12_500_000,
+            cache_write_price_known: true,
+            expected_output_tokens: 1024,
+            expected_resume_cache_reads: 1,
+            required_savings_micro_usd: 0,
+            safety_margin_micro_usd: 0,
+        },
+        (ProviderKind::AnthropicMessages, "claude-opus-5") => ModelProfile {
+            name: "anthropic:claude-opus-5:2026-07-29".into(),
+            ttl_secs: 300,
+            minimum_cacheable_tokens: 1024,
+            input_micro_usd_per_million_tokens: 5_000_000,
+            output_micro_usd_per_million_tokens: 25_000_000,
+            cache_read_micro_usd_per_million_tokens: 500_000,
+            cache_write_micro_usd_per_million_tokens: 6_250_000,
+            cache_write_price_known: true,
+            expected_output_tokens: 1024,
+            expected_resume_cache_reads: 1,
+            required_savings_micro_usd: 0,
+            safety_margin_micro_usd: 0,
+        },
+        (ProviderKind::AnthropicMessages, "claude-opus-4-8") => ModelProfile {
+            name: "anthropic:claude-opus-4-8:2026-07-29".into(),
+            ttl_secs: 300,
+            minimum_cacheable_tokens: 1024,
+            input_micro_usd_per_million_tokens: 5_000_000,
+            output_micro_usd_per_million_tokens: 25_000_000,
+            cache_read_micro_usd_per_million_tokens: 500_000,
+            cache_write_micro_usd_per_million_tokens: 6_250_000,
+            cache_write_price_known: true,
+            expected_output_tokens: 1024,
+            expected_resume_cache_reads: 1,
+            required_savings_micro_usd: 0,
+            safety_margin_micro_usd: 0,
+        },
+        (ProviderKind::AnthropicMessages, "claude-sonnet-4-6") => ModelProfile {
+            name: "anthropic:claude-sonnet-4-6:2026-07-29".into(),
             ttl_secs: 300,
             minimum_cacheable_tokens: 1024,
             input_micro_usd_per_million_tokens: 3_000_000,
             output_micro_usd_per_million_tokens: 15_000_000,
             cache_read_micro_usd_per_million_tokens: 300_000,
             cache_write_micro_usd_per_million_tokens: 3_750_000,
+            cache_write_price_known: true,
+            expected_output_tokens: 1024,
+            expected_resume_cache_reads: 1,
+            required_savings_micro_usd: 0,
+            safety_margin_micro_usd: 0,
+        },
+        (ProviderKind::AnthropicMessages, "claude-haiku-4-5") => ModelProfile {
+            name: "anthropic:claude-haiku-4-5:2026-07-29".into(),
+            ttl_secs: 300,
+            minimum_cacheable_tokens: 4096,
+            input_micro_usd_per_million_tokens: 1_000_000,
+            output_micro_usd_per_million_tokens: 5_000_000,
+            cache_read_micro_usd_per_million_tokens: 100_000,
+            cache_write_micro_usd_per_million_tokens: 1_250_000,
+            cache_write_price_known: true,
+            expected_output_tokens: 1024,
+            expected_resume_cache_reads: 1,
+            required_savings_micro_usd: 0,
+            safety_margin_micro_usd: 0,
+        },
+        (ProviderKind::AnthropicMessages, "claude-sonnet-4-20250514") => ModelProfile {
+            name: "anthropic:claude-sonnet-4:2026-07-29".into(),
+            ttl_secs: 300,
+            minimum_cacheable_tokens: 1024,
+            input_micro_usd_per_million_tokens: 3_000_000,
+            output_micro_usd_per_million_tokens: 15_000_000,
+            cache_read_micro_usd_per_million_tokens: 300_000,
+            cache_write_micro_usd_per_million_tokens: 3_750_000,
+            cache_write_price_known: true,
             expected_output_tokens: 1024,
             expected_resume_cache_reads: 1,
             required_savings_micro_usd: 0,
             safety_margin_micro_usd: 0,
         },
         (ProviderKind::AnthropicMessages, "claude-opus-4-20250514") => ModelProfile {
-            name: "anthropic:claude-opus-4".into(),
+            name: "anthropic:claude-opus-4:2026-07-29".into(),
             ttl_secs: 300,
             minimum_cacheable_tokens: 1024,
             input_micro_usd_per_million_tokens: 15_000_000,
             output_micro_usd_per_million_tokens: 75_000_000,
             cache_read_micro_usd_per_million_tokens: 1_500_000,
             cache_write_micro_usd_per_million_tokens: 18_750_000,
+            cache_write_price_known: true,
             expected_output_tokens: 1024,
             expected_resume_cache_reads: 1,
             required_savings_micro_usd: 0,
@@ -101,10 +177,17 @@ pub fn model_profile(
         },
         _ => return Err("unknown model requires an explicit configured profile".into()),
     };
-    Ok(ModelProfile {
+    let mut profile = ModelProfile {
         ttl_secs: ttl_override.unwrap_or(profile.ttl_secs),
         ..profile
-    })
+    };
+    if matches!(kind, ProviderKind::AnthropicMessages) && ttl_override == Some(3600) {
+        profile.cache_write_micro_usd_per_million_tokens = profile
+            .input_micro_usd_per_million_tokens
+            .checked_mul(2)
+            .ok_or("Anthropic cache write price overflow")?;
+    }
+    Ok(profile)
 }
 /// Only used while decoding a request; `Config::model_profile` replaces this
 /// before any upstream request or economic decision is made.
@@ -117,6 +200,10 @@ pub(crate) fn unconfigured_profile(model: &str, ttl_secs: u64) -> ModelProfile {
         output_micro_usd_per_million_tokens: 0,
         cache_read_micro_usd_per_million_tokens: 0,
         cache_write_micro_usd_per_million_tokens: 0,
+        // Unknown models are rejected unless a configured economics profile
+        // replaces this decoder-only placeholder; the marker layout itself is
+        // still priceable when it is not mixed.
+        cache_write_price_known: true,
         expected_output_tokens: 1,
         expected_resume_cache_reads: 1,
         required_savings_micro_usd: 0,
@@ -150,11 +237,8 @@ pub(crate) fn ttl_seconds(
     provider: ProviderKind,
 ) -> Result<Option<u64>, String> {
     let Some(value) = value else { return Ok(None) };
-    if let Some(n) = value.as_u64() {
-        return Ok(Some(n));
-    }
     let Some(text) = value.as_str() else {
-        return Err("cache TTL must be a number or documented string".into());
+        return Err("cache TTL must be a documented string".into());
     };
     let seconds = match (provider, text) {
         (ProviderKind::AnthropicMessages, "5m") => 300,
