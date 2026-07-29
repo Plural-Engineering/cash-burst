@@ -116,7 +116,12 @@ impl ProviderAdapter for OpenAi {
         if self.chat {
             body.get("choices").is_some_and(Value::is_array)
         } else {
-            body.get("output").is_some_and(Value::is_array) || body.get("output_text").is_some()
+            body.get("output").is_some_and(Value::is_array)
+                || body.get("output_text").is_some()
+                // ChatGPT Codex's SSE terminal envelope can carry a compact
+                // completed response with usage but no output array.
+                || body.get("status").and_then(Value::as_str) == Some("completed")
+                || body.get("type").and_then(Value::as_str) == Some("response.completed")
         }
     }
     fn checkpoint_request(&self, f: &RequestFacts) -> Result<Value, String> {
@@ -124,7 +129,9 @@ impl ProviderAdapter for OpenAi {
         let a = v
             .as_object_mut()
             .ok_or_else(|| "request must be object".to_string())?;
-        a.insert("stream".into(), Value::Bool(false));
+        // ChatGPT Codex is SSE-first.  Preserve the request's transport mode
+        // and let the background consumer validate its native terminal event.
+        a.insert("stream".into(), Value::Bool(f.stream));
         let instruction = "Return only a JSON object with required fields facts, decisions, constraints, open_tasks, artifacts, recent_context. Do not include credentials, secrets, hidden reasoning, or claims unsupported by the conversation.";
         if self.chat {
             let messages = a
@@ -173,6 +180,8 @@ impl ProviderAdapter for OpenAi {
         } else {
             body.pointer("/output/0/content/0/text")
                 .or_else(|| body.pointer("/output_text"))
+                .or_else(|| body.pointer("/response/output/0/content/0/text"))
+                .or_else(|| body.pointer("/response/output_text"))
         };
         let value = text
             .and_then(Value::as_str)

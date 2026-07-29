@@ -61,7 +61,7 @@ impl ProviderAdapter for Anthropic {
         let o = v
             .as_object_mut()
             .ok_or_else(|| "request must be object".to_string())?;
-        o.insert("stream".into(), Value::Bool(false));
+        o.insert("stream".into(), Value::Bool(f.stream));
         let messages = o
             .get_mut("messages")
             .and_then(Value::as_array_mut)

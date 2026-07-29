@@ -17,7 +17,7 @@ use axum::{
     routing::{get, post},
 };
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
@@ -438,24 +438,34 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     let profile = &facts.profile;
     if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
         let Some(decision) = economic_decision(facts.cacheable_prefix_tokens, profile) else {
+            record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
             return;
         };
         if !decision.accepted {
+            record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
             return;
         }
     }
     let provider = adapter(facts.provider, state.codex_identity);
     let request = match provider.checkpoint_request(&facts) {
         Ok(v) => v,
-        Err(_) => return,
+        Err(_) => {
+            record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+            return;
+        }
     };
     let (base, path) = match upstream_target(facts.provider, &headers, &state.config) {
         Ok(target) => target,
-        Err(_) => return,
+        Err(_) => {
+            record_background(&state, &facts, "checkpoint", "transport_error", None).await;
+            return;
+        }
     };
     let client = match upstream_client(base, &state.config).await {
         Ok(client) => client,
-        Err(_) => return,
+        Err(_) => {
+            return record_background(&state, &facts, "checkpoint", "transport_error", None).await;
+        }
     };
     let response = match send_with_header_timeout(
         client
@@ -467,34 +477,54 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     .await
     {
         Ok(r) if r.status().is_success() => r,
-        _ => return,
+        Ok(r) => {
+            return record_background(
+                &state,
+                &facts,
+                "checkpoint",
+                status_outcome(r.status()),
+                None,
+            )
+            .await;
+        }
+        Err(_) => {
+            return record_background(&state, &facts, "checkpoint", "transport_error", None).await;
+        }
     };
-    let bytes = match tokio::time::timeout(
-        Duration::from_secs(state.config.upstream_request_timeout_secs),
-        bounded_response(response, state.config.checkpoint_response_limit),
+    let response_json = match consume_background_response(
+        response,
+        facts.provider,
+        provider.as_ref(),
+        &state.config,
+        state.config.checkpoint_response_limit,
     )
     .await
-    .ok()
-    .and_then(Result::ok)
     {
-        Some(v) => v,
-        None => return,
-    };
-    let response_json: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => return,
+        Ok(value) => value,
+        Err(BackgroundReadError::Transport) => {
+            return record_background(&state, &facts, "checkpoint", "transport_error", None).await;
+        }
+        Err(BackgroundReadError::Schema) => {
+            return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+        }
     };
     let provider_checkpoint = match provider.checkpoint_from_json(&response_json) {
         Ok(v) => v,
-        Err(_) => return,
+        Err(_) => {
+            return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+        }
     };
     let checkpoint_bytes = match serde_json::to_vec(&provider_checkpoint) {
         Ok(v) => v,
-        Err(_) => return,
+        Err(_) => {
+            return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+        }
     };
     let checkpoint = match validate(&checkpoint_bytes, 64 * 1024, 8 * 1024) {
         Ok(v) => v,
-        Err(_) => return,
+        Err(_) => {
+            return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+        }
     };
     let usage = provider.usage_from_json(&response_json).unwrap_or_default();
     let cost = checkpoint_cost_micro_usd(&usage, profile).unwrap_or(i64::MAX);
@@ -505,6 +535,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     event.pricing_profile_version = profile.name.clone();
     let created_at = now_secs();
     let Some(lease) = state.sessions.reserve_activation(&id, generation).await else {
+        record_background(&state, &facts, "checkpoint", "transport_error", None).await;
         return;
     };
     // The lease is taken only after all network/provider work.  It spans the
@@ -534,6 +565,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         Err(_) => {
             let _ = lease.finish(None).await;
             state.persistence_healthy.store(false, Ordering::Release);
+            record_background(&state, &facts, "checkpoint", "persistence_error", None).await;
         }
     }
 }
@@ -541,20 +573,20 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
 async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: HeaderMap) {
     let (base, path) = match upstream_target(facts.provider, &headers, &state.config) {
         Ok(target) => target,
-        Err(_) => return,
+        Err(_) => {
+            return record_background(state, facts, "keep_warm", "transport_error", None).await;
+        }
     };
     // This is a separate evaluation request, never an injected conversation
     // turn.  Its cacheable prefix is the exact canonical provider request
-    // from the completed user turn; only the transport/output control is
-    // changed to make accounting deterministic and avoid an SSE consumer.
-    let mut body = facts.canonical.clone();
-    let Some(object) = body.as_object_mut() else {
-        return;
-    };
-    object.insert("stream".into(), serde_json::Value::Bool(false));
+    // from the completed user turn.  Do not inject a turn or change transport:
+    // Codex uses SSE and cache eligibility depends on the exact prefix.
+    let body = facts.canonical.clone();
     let client = match upstream_client(base, &state.config).await {
         Ok(client) => client,
-        Err(_) => return,
+        Err(_) => {
+            return record_background(state, facts, "keep_warm", "transport_error", None).await;
+        }
     };
     let response = match send_with_header_timeout(
         client
@@ -566,33 +598,135 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
     .await
     {
         Ok(response) if response.status().is_success() => response,
-        _ => return,
-    };
-    let bytes = match tokio::time::timeout(
-        Duration::from_secs(state.config.upstream_request_timeout_secs),
-        bounded_response(response, state.config.response_limit),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    {
-        Some(bytes) => bytes,
-        None => return,
-    };
-    let Ok(value) = serde_json::from_slice(&bytes) else {
-        return;
+        Ok(response) => {
+            return record_background(
+                state,
+                facts,
+                "keep_warm",
+                status_outcome(response.status()),
+                None,
+            )
+            .await;
+        }
+        Err(_) => {
+            return record_background(state, facts, "keep_warm", "transport_error", None).await;
+        }
     };
     let provider = adapter(facts.provider, state.codex_identity);
-    let mut event =
-        MetricEvent::from_usage(facts, provider.usage_from_json(&value).unwrap_or_default());
-    event.event_kind = "keep_warm".into();
-    event.outcome = "success".into();
-    event.counting_method =
-        "provider_reported_usage; evaluation-only canonical-prefix replay".into();
+    let value = match consume_background_response(
+        response,
+        facts.provider,
+        provider.as_ref(),
+        &state.config,
+        state.config.response_limit,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(BackgroundReadError::Transport) => {
+            return record_background(state, facts, "keep_warm", "transport_error", None).await;
+        }
+        Err(BackgroundReadError::Schema) => {
+            return record_background(state, facts, "keep_warm", "schema_error", None).await;
+        }
+    };
+    record_background(
+        state,
+        facts,
+        "keep_warm",
+        "success",
+        provider.usage_from_json(&value),
+    )
+    .await;
+}
+
+fn status_outcome(status: reqwest::StatusCode) -> &'static str {
+    if status.is_client_error() {
+        "status_4xx"
+    } else {
+        "status_5xx"
+    }
+}
+
+async fn record_background(
+    state: &ProxyState,
+    facts: &RequestFacts,
+    kind: &str,
+    outcome: &str,
+    usage: Option<Usage>,
+) {
+    let mut event = MetricEvent::from_usage(facts, usage.unwrap_or_default());
+    event.event_kind = kind.into();
+    event.outcome = outcome.into();
+    event.counting_method = "provider_reported_usage; background_operation".into();
     event.pricing_profile_version = facts.profile.name.clone();
     if state.store.record_usage_async(event).await.is_err() {
         state.persistence_healthy.store(false, Ordering::Release);
     }
+}
+
+enum BackgroundReadError {
+    Transport,
+    Schema,
+}
+
+async fn consume_background_response(
+    response: reqwest::Response,
+    kind: crate::model::ProviderKind,
+    provider: &dyn crate::provider::ProviderAdapter,
+    config: &Config,
+    limit: usize,
+) -> Result<serde_json::Value, BackgroundReadError> {
+    let sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+        });
+    if !sse {
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(config.upstream_request_timeout_secs),
+            bounded_response(response, limit),
+        )
+        .await
+        .map_err(|_| BackgroundReadError::Transport)?
+        .map_err(|_| BackgroundReadError::Transport)?;
+        let value = serde_json::from_slice(&bytes).map_err(|_| BackgroundReadError::Schema)?;
+        return provider
+            .successful_response(&value)
+            .then_some(value)
+            .ok_or(BackgroundReadError::Schema);
+    }
+    let mut parser = SseParser::new(kind, config.sse_partial_event_limit);
+    let mut stream = response.bytes_stream();
+    let mut total = 0usize;
+    while let Some(chunk) = tokio::time::timeout(
+        Duration::from_secs(config.upstream_stream_idle_timeout_secs),
+        stream.next(),
+    )
+    .await
+    .map_err(|_| BackgroundReadError::Transport)?
+    {
+        let chunk = chunk.map_err(|_| BackgroundReadError::Transport)?;
+        total = total
+            .checked_add(chunk.len())
+            .filter(|n| *n <= limit)
+            .ok_or(BackgroundReadError::Transport)?;
+        parser
+            .push(&chunk)
+            .map_err(|_| BackgroundReadError::Schema)?;
+    }
+    if parser.error || !parser.terminal {
+        return Err(BackgroundReadError::Schema);
+    }
+    let value = parser.terminal_body.ok_or(BackgroundReadError::Schema)?;
+    provider
+        .successful_response(&value)
+        .then_some(value)
+        .ok_or(BackgroundReadError::Schema)
 }
 #[derive(Clone, Copy)]
 struct RequestEstimate {
@@ -735,6 +869,7 @@ struct SseParser {
     buffer: Vec<u8>,
     usage: Option<serde_json::Value>,
     terminal: bool,
+    terminal_body: Option<serde_json::Value>,
     error: bool,
     provider: crate::model::ProviderKind,
     max_partial_event_bytes: usize,
@@ -745,6 +880,7 @@ impl SseParser {
             buffer: Vec::new(),
             usage: None,
             terminal: false,
+            terminal_body: None,
             error: false,
             provider,
             max_partial_event_bytes,
@@ -771,6 +907,11 @@ impl SseParser {
                 return Err(());
             }
             let event = &self.buffer[..end];
+            let event_name = event
+                .split(|b| *b == b'\n')
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+                .find_map(|line| line.strip_prefix(b"event:"))
+                .map(|name| std::str::from_utf8(name).unwrap_or("").trim());
             let data = event
                 .split(|b| *b == b'\n')
                 .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
@@ -798,16 +939,23 @@ impl SseParser {
                         value.get("type").and_then(serde_json::Value::as_str),
                         Some("error" | "response.failed")
                     );
-                    self.terminal |= match self.provider {
-                        crate::model::ProviderKind::AnthropicMessages => {
-                            value.get("type").and_then(serde_json::Value::as_str)
-                                == Some("message_stop")
-                        }
-                        _ => {
-                            value.get("type").and_then(serde_json::Value::as_str)
-                                == Some("response.completed")
-                        }
-                    };
+                    let terminal = event_name == Some("response.completed")
+                        || match self.provider {
+                            crate::model::ProviderKind::AnthropicMessages => {
+                                value.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("message_stop")
+                            }
+                            _ => {
+                                value.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("response.completed")
+                            }
+                        };
+                    if terminal {
+                        self.terminal = true;
+                        // Retain the documented terminal envelope: Responses
+                        // usage lives at /response/usage for this transport.
+                        self.terminal_body = Some(value.clone());
+                    }
                     if adapter(self.provider, false)
                         .usage_from_json(&value)
                         .is_some()
@@ -834,6 +982,9 @@ fn checkpoint_headers(headers: &HeaderMap) -> HeaderMap {
         "openai-organization",
         "openai-project",
         "openai-beta",
+        // Route metadata, not a credential: retaining this is required to
+        // send background Codex work back to the same ChatGPT upstream.
+        "chatgpt-account-id",
     ];
     headers
         .iter()

@@ -8,7 +8,8 @@ use crate::{
     checkpoint,
     model::{ActiveCheckpoint, Checkpoint},
     store::metrics::{
-        CheckpointOutcome, MetricEvent, ProviderModelStats, SessionStats, StatsFilter, StatsReport,
+        BackgroundOutcome, CheckpointOutcome, MetricEvent, ProviderModelStats, SessionStats,
+        StatsFilter, StatsReport,
     },
 };
 use blake3::Hash;
@@ -785,7 +786,7 @@ fn read_stats(
         .map_err(|_| "persistence read failed")?
         .collect::<Result<_, _>>()
         .map_err(|_| "persistence read failed")?;
-    let mut outcomes = conn.prepare(&(combined+"SELECT outcome,sum(event_count) FROM rows WHERE event_kind='checkpoint' GROUP BY outcome ORDER BY outcome")).map_err(|_| "persistence read failed")?;
+    let mut outcomes = conn.prepare(&(combined.clone()+"SELECT outcome,sum(event_count) FROM rows WHERE event_kind='checkpoint' GROUP BY outcome ORDER BY outcome")).map_err(|_| "persistence read failed")?;
     report.checkpoint_outcomes = outcomes
         .query_map(
             params![
@@ -800,6 +801,28 @@ fn read_stats(
                 Ok(CheckpointOutcome {
                     outcome: r.get(0)?,
                     event_count: r.get::<_, i64>(1)? as usize,
+                })
+            },
+        )
+        .map_err(|_| "persistence read failed")?
+        .collect::<Result<_, _>>()
+        .map_err(|_| "persistence read failed")?;
+    let mut background = conn.prepare(&(combined+"SELECT event_kind,outcome,sum(event_count) FROM rows WHERE event_kind IN ('checkpoint','keep_warm') GROUP BY event_kind,outcome ORDER BY event_kind,outcome")).map_err(|_| "persistence read failed")?;
+    report.background_outcomes = background
+        .query_map(
+            params![
+                filter.since(),
+                filter.provider,
+                filter.model,
+                session,
+                since_day,
+                since_remainder
+            ],
+            |r| {
+                Ok(BackgroundOutcome {
+                    event_kind: r.get(0)?,
+                    outcome: r.get(1)?,
+                    event_count: r.get::<_, i64>(2)? as usize,
                 })
             },
         )

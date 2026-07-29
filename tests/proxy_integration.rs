@@ -303,9 +303,10 @@ async fn post(proxy: &str, path: &str, session: &str, bytes: Vec<u8>) -> reqwest
 async fn eventually_events(store: &Store, count: usize) {
     timeout(Duration::from_secs(3), async {
         loop {
-            let actual = store.stats(StatsFilter::default()).unwrap().event_count;
-            if actual == count {
-                break;
+            if let Ok(report) = store.stats(StatsFilter::default()) {
+                if report.event_count == count {
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -788,8 +789,10 @@ async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_s
             },
             Fixture {
                 status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![br#"{"output":[],"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_details":{"cached_tokens":88},"cache_write_tokens":3}}"#.to_vec()],
+                headers: vec![("content-type", "text/event-stream")],
+                chunks: vec![br#"data: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_details":{"cached_tokens":88},"cache_write_tokens":3}}}
+
+"#.to_vec()],
                 delay: Duration::ZERO,
             },
         ],
@@ -806,13 +809,8 @@ async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_s
     let replay: serde_json::Value = serde_json::from_slice(&upstream.seen.lock().await[1]).unwrap();
     let sent: serde_json::Value = serde_json::from_slice(&original).unwrap();
     assert_eq!(
-        replay["input"], sent["input"],
-        "keep-warm must replay the identical cacheable prefix"
-    );
-    assert_eq!(replay["model"], sent["model"]);
-    assert_eq!(
-        replay["stream"], false,
-        "only a provider-safe output control changes"
+        replay, sent,
+        "keep-warm must replay the exact canonical request"
     );
     let report = warm_store.stats(StatsFilter::default()).unwrap();
     assert_eq!(report.provider_reported_cache_read_tokens, 88);
@@ -833,8 +831,11 @@ async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_s
             },
             Fixture {
                 status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![format!(r#"{{"output_text":{}}}"#, serde_json::to_string(r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"always"}"#).unwrap()).into_bytes()],
+                headers: vec![("content-type", "text/event-stream")],
+                chunks: vec![format!(
+                    "data: {{\"type\":\"response.completed\",\"response\":{{\"output_text\":{}}}}}\n\n",
+                    serde_json::to_string(r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"always"}"#).unwrap()
+                ).into_bytes()],
                 delay: Duration::ZERO,
             },
         ],
@@ -848,6 +849,81 @@ async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_s
     eventually_seen(&upstream, 2).await;
     eventually_checkpoint(&sessions, "always").await;
     eventually_events(&always_store, 2).await;
+}
+
+#[tokio::test]
+async fn background_sse_truncation_and_status_failures_are_accounted() {
+    let mut warm = short_ttl_config();
+    warm.compaction_policy = CompactionPolicy::KeepWarm;
+    let store = Store::memory_with_key([108; 32]);
+    let (proxy, upstream, _) = pipeline_with(
+        warm,
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![("content-type", "text/event-stream")],
+                chunks: vec![br#"data: {"type":"response.completed"}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                headers: vec![],
+                chunks: vec![br#"{"error":"busy"}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    let _ = post(
+        &proxy,
+        "/v1/responses",
+        "truncated",
+        long_responses_request(),
+    )
+    .await
+    .bytes()
+    .await
+    .unwrap();
+    eventually_seen(&upstream, 2).await;
+    eventually_events(&store, 2).await;
+    let _ = post(&proxy, "/v1/responses", "status", long_responses_request())
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    eventually_seen(&upstream, 4).await;
+    eventually_events(&store, 4).await;
+    let outcomes = store
+        .stats(StatsFilter::default())
+        .unwrap()
+        .background_outcomes;
+    assert!(
+        outcomes.iter().any(|o| o.event_kind == "keep_warm"
+            && o.outcome == "schema_error"
+            && o.event_count == 1)
+    );
+    assert!(
+        outcomes.iter().any(|o| o.event_kind == "keep_warm"
+            && o.outcome == "status_4xx"
+            && o.event_count == 1)
+    );
 }
 
 #[tokio::test]
@@ -1371,8 +1447,17 @@ async fn offline_evaluation_proves_economic_compaction_restart_and_hurdle_reject
     )
     .await;
     let rejected_report = rejected_store.stats(StatsFilter::default()).unwrap();
-    assert_eq!(rejected_report.event_count, 1);
-    assert!(rejected_report.checkpoint_outcomes.is_empty());
+    assert_eq!(rejected_report.event_count, 2);
+    assert_eq!(
+        rejected_report.checkpoint_outcomes[0].outcome,
+        "economic_reject"
+    );
+    assert!(
+        rejected_report
+            .background_outcomes
+            .iter()
+            .any(|o| o.event_kind == "checkpoint" && o.outcome == "economic_reject")
+    );
 }
 
 fn percentile_micros(samples: &mut [u128], percentile: usize) -> u128 {

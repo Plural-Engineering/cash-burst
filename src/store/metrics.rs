@@ -123,6 +123,9 @@ pub struct StatsReport {
     pub derived_cache_read_ratio: Option<f64>,
     pub provider_model: Vec<ProviderModelStats>,
     pub checkpoint_outcomes: Vec<CheckpointOutcome>,
+    /// Background operation attempts grouped by operation and privacy-safe
+    /// outcome category. Raw responses and credentials are never persisted.
+    pub background_outcomes: Vec<BackgroundOutcome>,
     /// Opaque keyed hashes only; plaintext session ids are never returned.
     pub sessions: Vec<SessionStats>,
 }
@@ -141,6 +144,13 @@ pub struct ProviderModelStats {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckpointOutcome {
+    pub outcome: String,
+    pub event_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackgroundOutcome {
+    pub event_kind: String,
     pub outcome: String,
     pub event_count: usize,
 }
