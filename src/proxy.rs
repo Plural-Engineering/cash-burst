@@ -564,8 +564,8 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
             return record_background(&state, &facts, "checkpoint", "schema_error_json", None)
                 .await;
         }
-        Err(BackgroundReadError::Provider) => {
-            return record_background(&state, &facts, "checkpoint", "provider_error", None).await;
+        Err(BackgroundReadError::Provider(usage)) => {
+            return record_background(&state, &facts, "checkpoint", "provider_error", usage).await;
         }
     };
     let terminal_usage = response_json.usage.clone();
@@ -740,8 +740,8 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
         Err(BackgroundReadError::SchemaJson) => {
             return record_background(state, facts, "keep_warm", "schema_error_json", None).await;
         }
-        Err(BackgroundReadError::Provider) => {
-            return record_background(state, facts, "keep_warm", "provider_error", None).await;
+        Err(BackgroundReadError::Provider(usage)) => {
+            return record_background(state, facts, "keep_warm", "provider_error", usage).await;
         }
     };
     record_background(state, facts, "keep_warm", "success", value.usage).await;
@@ -800,7 +800,7 @@ enum BackgroundReadError {
     SchemaSse,
     /// A malformed or incomplete JSON response; no body content is persisted.
     SchemaJson,
-    Provider,
+    Provider(Option<Usage>),
 }
 
 struct BackgroundResponse {
@@ -837,14 +837,14 @@ async fn consume_background_response(
         .map_err(|_| BackgroundReadError::Transport)?
         .map_err(|_| BackgroundReadError::Transport)?;
         let value = serde_json::from_slice(&bytes).map_err(|_| BackgroundReadError::SchemaJson)?;
+        let usage = provider.usage_from_json(&value);
         if !provider.successful_response(&value) {
             return Err(if is_provider_error(&value) {
-                BackgroundReadError::Provider
+                BackgroundReadError::Provider(usage)
             } else {
                 BackgroundReadError::SchemaJson
             });
         }
-        let usage = provider.usage_from_json(&value);
         return match (require_usage, usage) {
             (true, None) => Err(BackgroundReadError::SchemaJson),
             (_, Some(usage)) => Ok(BackgroundResponse {
@@ -879,7 +879,7 @@ async fn consume_background_response(
             .map_err(|_| BackgroundReadError::SchemaSse)?;
     }
     if parser.error {
-        return Err(BackgroundReadError::Provider);
+        return Err(BackgroundReadError::Provider(parser.usage));
     }
     if !parser.terminal {
         return Err(BackgroundReadError::SchemaSse);

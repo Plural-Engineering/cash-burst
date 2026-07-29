@@ -1216,7 +1216,7 @@ data: {"response":{}}
                 headers: vec![("content-type", "text/event-stream")],
                 chunks: vec![
                     br#"event: error
-data: {"message":"busy"}
+data: {"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":11,"output_tokens":1}}}
 
 "#
                     .to_vec(),
@@ -1281,6 +1281,16 @@ data: {"message":"busy"}
             && o.outcome == "status_4xx"
             && o.event_count == 1)
     );
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(
+        (
+            report.provider_reported_input_tokens,
+            report.provider_reported_output_tokens
+        ),
+        (311, 4),
+        "provider-error terminal usage must remain billable"
+    );
+    assert!(report.estimated_checkpoint_cost_micro_usd > 0);
 }
 
 #[tokio::test]
