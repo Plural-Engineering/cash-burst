@@ -1,0 +1,25 @@
+{
+  "completed_official_trajectories": 0,
+  "decision": "INCONCLUSIVE: no official scorer result; preregistered rule cannot be evaluated.",
+  "policy_totals": {
+    "adaptive": {
+      "official_successes": 0,
+      "weighted_provider_reported_tokens": 0
+    },
+    "always": {
+      "official_successes": 0,
+      "weighted_provider_reported_tokens": 0
+    },
+    "keep_warm": {
+      "official_successes": 0,
+      "weighted_provider_reported_tokens": 0
+    },
+    "none": {
+      "official_successes": 0,
+      "weighted_provider_reported_tokens": 0
+    }
+  },
+  "run_id": "20260729T000000Z-preflight",
+  "schema_version": 1,
+  "trajectory_count": 12
+}

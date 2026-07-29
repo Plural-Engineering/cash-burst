@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "registered_before_outcomes": true,
+  "primary_question": "Are adaptive or always policies non-inferior in official success while using fewer provider-reported weighted tokens, including Cash Burst background requests?",
+  "policies": ["none", "keep_warm", "always", "adaptive"],
+  "policy_order_latin_square": [
+    ["none", "keep_warm", "always", "adaptive"],
+    ["keep_warm", "always", "adaptive", "none"],
+    ["always", "adaptive", "none", "keep_warm"],
+    ["adaptive", "none", "keep_warm", "always"]
+  ],
+  "primary_comparisons": ["adaptive_vs_none", "always_vs_none"],
+  "paired_noninferiority_margin_success": -0.10,
+  "primary_efficiency": "provider_reported_input_tokens + provider_reported_output_tokens + provider_reported_cache_read_tokens + provider_reported_cache_write_tokens, summed across foreground and background metric events",
+  "decision_rule": "A primary policy is better only if its paired success difference versus none is at least -0.10 and its total charged normalized provider-reported weighted tokens are lower. No price or dollar claim is primary. keep_warm is exploratory and is never interpreted as proof of cache-TTL refresh.",
+  "cache_ttl_simulation": {"openai_ttl_seconds": 15, "safety_margin_seconds": 1, "label": "accelerated simulation; not a provider TTL assertion"},
+  "agent": {"binary": "/opt/homebrew/bin/codex", "model": "gpt-5.6-terra", "code_home": "/Users/tusharchopra/.codex", "provider": {"base_url": "http://127.0.0.1:18787/v1", "wire_api": "responses", "prompt_cache_key_identity": true, "requires_openai_auth": true, "disable_features": ["responses_websockets", "responses_websockets_v2"]}},
+  "suites": [
+    {"name": "tau3", "official_repository": "https://github.com/sierra-research/tau2-bench.git", "revision": "fc0055dc4e0a316c3f83133267bfd6faaa770992", "release": "v1.0.1", "task_selector": "mock/base/0", "official_scorer": "tau2 evaluate-trajs --fresh-tasks"},
+    {"name": "terminal_bench", "official_repository": "https://github.com/laude-institute/harbor.git", "revision": "1b1dbc43729edff705071a797bb0f98a90cf62f5", "release": "v0.9.0", "task_selector": "terminal-bench@2.0/tiny official task selected by Harbor manifest", "official_scorer": "harbor verifier"},
+    {"name": "swe_bench", "official_repository": "https://github.com/SWE-bench/SWE-bench.git", "revision": "726c5461e2ef52d83cf1ea2107870a8bb3328d57", "release": "v4.1.0", "task_selector": "SWE-bench_Lite first official instance", "official_scorer": "swebench.harness.run_evaluation"}
+  ]
+}

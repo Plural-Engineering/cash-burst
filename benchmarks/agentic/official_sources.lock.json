@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {"suite": "tau3", "url": "https://github.com/sierra-research/tau2-bench.git", "commit": "fc0055dc4e0a316c3f83133267bfd6faaa770992", "release": "v1.0.1"},
+    {"suite": "terminal_bench_harbor", "url": "https://github.com/laude-institute/harbor.git", "commit": "1b1dbc43729edff705071a797bb0f98a90cf62f5", "release": "v0.9.0"},
+    {"suite": "swe_bench", "url": "https://github.com/SWE-bench/SWE-bench.git", "commit": "726c5461e2ef52d83cf1ea2107870a8bb3328d57", "release": "v4.1.0"}
+  ]
+}

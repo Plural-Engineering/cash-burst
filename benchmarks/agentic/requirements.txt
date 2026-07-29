@@ -1,0 +1,2 @@
+# stdlib-only harness. Official suites are installed into isolated uv environments
+# from their pinned upstream revisions by run.py.
