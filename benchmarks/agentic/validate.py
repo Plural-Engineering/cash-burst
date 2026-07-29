@@ -103,6 +103,16 @@ def main(run_root: Path) -> int:
         errors.append("registered trajectory count drifted")
 
     execute = provenance.get("execute") is True
+    if execute:
+        for name in ("cash_burst_binary", "codex_binary"):
+            identity = provenance.get(name, {})
+            if (
+                identity.get("available") is not True
+                or identity.get("version_returncode") != 0
+                or not isinstance(identity.get("sha256"), str)
+                or len(identity["sha256"]) != 64
+            ):
+                errors.append(f"{name} runtime identity is incomplete")
     for record in records:
         trajectory_id = str(record.get("trajectory_id"))
         expected = registered.get(trajectory_id)

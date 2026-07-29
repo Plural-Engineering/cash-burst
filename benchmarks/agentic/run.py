@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import random
 import re
 import shutil
@@ -44,6 +45,20 @@ def dump(path: Path, value: object) -> None:
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def executable_identity(path: Path) -> dict[str, Any]:
+    resolved = path.resolve()
+    if not resolved.is_file():
+        return {"available": False, "path": str(resolved)}
+    version = command([path, "--version"], timeout=30)
+    return {
+        "available": True,
+        "path": str(resolved),
+        "sha256": sha256(resolved),
+        "version": version["stdout"].strip(),
+        "version_returncode": version["returncode"],
+    }
 
 
 def scrub(text: str) -> str:
@@ -1389,6 +1404,18 @@ def main() -> int:
                 raise SystemExit(f"required executable is missing: {dependency}")
         if not HOST_CODEX_HOME.is_dir():
             raise SystemExit("authenticated host CODEX_HOME is unavailable")
+        tracked_status = command(
+            ["git", "status", "--short", "--untracked-files=no"],
+            cwd=REPO,
+            timeout=30,
+        )
+        if tracked_status["returncode"] != 0:
+            raise SystemExit("unable to establish tracked repository state")
+        if tracked_status["stdout"].strip() and not args.smoke:
+            raise SystemExit(
+                "evidentiary execution requires a clean tracked worktree; "
+                "use --smoke only for non-evidentiary diagnostics"
+            )
 
     provenance = {
         "schema_version": 3,
@@ -1405,6 +1432,13 @@ def main() -> int:
         "repository_status": command(
             ["git", "status", "--short"], cwd=REPO, timeout=30
         )["stdout"].splitlines(),
+        "cash_burst_binary": executable_identity(BIN),
+        "codex_binary": executable_identity(CODEX_BIN),
+        "python": {
+            "executable": sys.executable,
+            "version": platform.python_version(),
+            "platform": platform.platform(),
+        },
         "preregistration_sha256": sha256(ROOT / "preregistration.json"),
         "source_lock_sha256": sha256(ROOT / "official_sources.lock.json"),
         "runner_sha256": sha256(Path(__file__)),
