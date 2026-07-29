@@ -447,8 +447,9 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         return;
     }
     let profile = &facts.profile;
+    let economic_estimate = economic_decision(facts.cacheable_prefix_tokens, profile);
     if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
-        let Some(decision) = economic_decision(facts.cacheable_prefix_tokens, profile) else {
+        let Some(decision) = economic_estimate.as_ref() else {
             record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
             return;
         };
@@ -548,11 +549,28 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         }
     };
     let usage = response_json.usage;
-    let cost = checkpoint_cost_micro_usd(&usage, profile).unwrap_or(i64::MAX);
-    let mut event = MetricEvent::from_usage(&facts, usage);
+    let (cost, counting_method) = match usage
+        .as_ref()
+        .map(|usage| checkpoint_cost_micro_usd(usage, profile))
+    {
+        Some(Some(cost)) => (cost, "provider_reported_usage"),
+        Some(None) => (0, "provider_reported_usage; pricing_unavailable"),
+        None => (
+            economic_estimate
+                .as_ref()
+                .map_or(0, |decision| decision.checkpoint_cost_micro_usd),
+            if economic_estimate.is_some() {
+                "conservative_local_checkpoint_estimate; usage_unavailable"
+            } else {
+                "usage_unavailable; pricing_unavailable"
+            },
+        ),
+    };
+    let mut event = MetricEvent::from_usage(&facts, usage.unwrap_or_default());
     event.event_kind = "checkpoint".into();
     event.outcome = "success".into();
     event.checkpoint_cost_micro_usd = cost;
+    event.counting_method = counting_method.into();
     event.pricing_profile_version = profile.name.clone();
     let created_at = now_secs();
     let Some(lease) = state.sessions.reserve_activation(&id, generation).await else {
@@ -663,7 +681,7 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
             return record_background(state, facts, "keep_warm", "provider_error", None).await;
         }
     };
-    record_background(state, facts, "keep_warm", "success", Some(value.usage)).await;
+    record_background(state, facts, "keep_warm", "success", value.usage).await;
 }
 
 fn status_outcome(status: reqwest::StatusCode) -> &'static str {
@@ -681,10 +699,15 @@ async fn record_background(
     outcome: &str,
     usage: Option<Usage>,
 ) {
+    let counting_method = if usage.is_some() {
+        "provider_reported_usage; background_operation"
+    } else {
+        "usage_unavailable; background_operation"
+    };
     let mut event = MetricEvent::from_usage(facts, usage.unwrap_or_default());
     event.event_kind = kind.into();
     event.outcome = outcome.into();
-    event.counting_method = "provider_reported_usage; background_operation".into();
+    event.counting_method = counting_method.into();
     event.pricing_profile_version = facts.profile.name.clone();
     if state.store.record_usage_async(event).await.is_err() {
         state.persistence_healthy.store(false, Ordering::Release);
@@ -702,7 +725,7 @@ enum BackgroundReadError {
 
 struct BackgroundResponse {
     body: serde_json::Value,
-    usage: Usage,
+    usage: Option<Usage>,
 }
 
 async fn consume_background_response(
@@ -743,10 +766,13 @@ async fn consume_background_response(
         let usage = provider.usage_from_json(&value);
         return match (require_usage, usage) {
             (true, None) => Err(BackgroundReadError::SchemaJson),
-            (_, Some(usage)) => Ok(BackgroundResponse { body: value, usage }),
+            (_, Some(usage)) => Ok(BackgroundResponse {
+                body: value,
+                usage: Some(usage),
+            }),
             (false, None) => Ok(BackgroundResponse {
                 body: value,
-                usage: Usage::default(),
+                usage: None,
             }),
         };
     }
@@ -779,11 +805,11 @@ async fn consume_background_response(
     let usage = parser.usage.or_else(|| provider.usage_from_json(&body));
     match (require_usage, usage) {
         (true, None) => Err(BackgroundReadError::SchemaSse),
-        (_, Some(usage)) => Ok(BackgroundResponse { body, usage }),
-        (false, None) => Ok(BackgroundResponse {
+        (_, Some(usage)) => Ok(BackgroundResponse {
             body,
-            usage: Usage::default(),
+            usage: Some(usage),
         }),
+        (false, None) => Ok(BackgroundResponse { body, usage: None }),
     }
 }
 

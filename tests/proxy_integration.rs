@@ -243,7 +243,10 @@ output_micro_usd_per_million_tokens=15000000
 cache_read_micro_usd_per_million_tokens=250000
 cache_write_micro_usd_per_million_tokens=3125000
 minimum_cacheable_tokens=1024
+estimated_checkpoint_uncached_input_tokens=32
+estimated_checkpoint_cache_write_tokens=32
 expected_output_tokens=1
+estimated_compacted_input_tokens=128
 expected_resume_cache_reads=4
 required_savings_micro_usd=0
 safety_margin_micro_usd=0
@@ -1585,6 +1588,10 @@ async fn offline_evaluation_proves_economic_compaction_restart_and_hurdle_reject
             initial_report.checkpoint_outcomes[0].event_count,
         ),
         ("success", 1)
+    );
+    assert!(
+        initial_report.estimated_checkpoint_cost_micro_usd > 0,
+        "a checkpoint response without usage must use the labeled local estimate"
     );
     initial.close(&initial_store).await;
 

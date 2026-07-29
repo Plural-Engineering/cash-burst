@@ -5,6 +5,151 @@ use super::{
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage, UsagePricingSemantics};
 use http::HeaderMap;
 use serde_json::{Value, json};
+
+const CHECKPOINT_INSTRUCTION: &str = "Return only a JSON object with required fields facts, decisions, constraints, open_tasks, artifacts, recent_context. Do not include credentials, secrets, hidden reasoning, or claims unsupported by the conversation.";
+
+fn checkpoint_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "facts": {"type": "array", "items": {"type": "string"}},
+            "decisions": {"type": "array", "items": {"type": "string"}},
+            "constraints": {"type": "array", "items": {"type": "string"}},
+            "open_tasks": {"type": "array", "items": {"type": "string"}},
+            "artifacts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "reference": {"type": "string"},
+                        "state": {"type": "string"}
+                    },
+                    "required": ["name", "reference", "state"],
+                    "additionalProperties": false
+                }
+            },
+            "recent_context": {"type": "string"}
+        },
+        "required": [
+            "facts",
+            "decisions",
+            "constraints",
+            "open_tasks",
+            "artifacts",
+            "recent_context"
+        ],
+        "additionalProperties": false
+    })
+}
+
+fn responses_checkpoint_format() -> Value {
+    json!({
+        "type": "json_schema",
+        "name": "cash_burst_checkpoint",
+        "strict": true,
+        "schema": checkpoint_schema()
+    })
+}
+
+fn chat_checkpoint_format() -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "cash_burst_checkpoint",
+            "strict": true,
+            "schema": checkpoint_schema()
+        }
+    })
+}
+
+fn rewrite_chat_messages(
+    messages: &mut Vec<Value>,
+    recent_turns: usize,
+    checkpoint: &Checkpoint,
+) -> Result<(), String> {
+    if messages.len() <= recent_turns {
+        return Err("insufficient turns to safely rewrite".into());
+    }
+    let mut uses = std::collections::BTreeMap::new();
+    let mut results = std::collections::BTreeMap::new();
+    for (turn_index, message) in messages.iter().enumerate() {
+        if message.get("function_call").is_some()
+            || message.get("role").and_then(Value::as_str) == Some("function")
+        {
+            return Err("legacy Chat function transactions cannot be safely rewritten".into());
+        }
+        match message.get("role").and_then(Value::as_str) {
+            Some("assistant") if message.get("tool_calls").is_some() => {
+                let calls = message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .ok_or("Chat tool_calls must be an array")?;
+                for call in calls {
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .ok_or("Chat tool call missing id")?;
+                    if uses.insert(id.to_owned(), turn_index).is_some() {
+                        return Err("duplicate Chat tool call".into());
+                    }
+                }
+            }
+            Some("tool") => {
+                let id = message
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or("Chat tool result missing tool_call_id")?;
+                if results.insert(id.to_owned(), turn_index).is_some() {
+                    return Err("duplicate Chat tool result".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    if uses.len() != results.len() || uses.keys().any(|id| !results.contains_key(id)) {
+        return Err("orphaned Chat tool transaction".into());
+    }
+    let mut tail_start = messages.len() - recent_turns;
+    let mut protected = vec![false; messages.len()];
+    for (id, use_turn) in uses {
+        let result_turn = results[&id];
+        if result_turn <= use_turn {
+            return Err("invalid Chat tool transaction order".into());
+        }
+        if use_turn < tail_start && result_turn >= tail_start {
+            tail_start = use_turn;
+        }
+        for retained in &mut protected[use_turn..=result_turn] {
+            *retained = true;
+        }
+    }
+    let tail = messages.split_off(tail_start);
+    let kept = messages
+        .drain(..)
+        .enumerate()
+        .filter_map(|(index, turn)| {
+            let stable_role = matches!(
+                turn.get("role").and_then(Value::as_str),
+                Some("system" | "developer")
+            );
+            (stable_role || protected[index]).then_some(turn)
+        })
+        .collect();
+    *messages = kept;
+    messages.push(json!({
+        "role": "system",
+        "content": format!(
+            "[Cash Burst validated checkpoint]\n{}",
+            serde_json::to_string(checkpoint).map_err(|_| "checkpoint serialization")?
+        )
+    }));
+    messages.extend(tail);
+    Ok(())
+}
+
 pub struct OpenAi {
     pub chat: bool,
     pub allow_prompt_cache_key: bool,
@@ -156,17 +301,36 @@ impl ProviderAdapter for OpenAi {
         // ChatGPT Codex is SSE-first.  Preserve the request's transport mode
         // and let the background consumer validate its native terminal event.
         a.insert("stream".into(), Value::Bool(f.stream));
-        let instruction = "Return only a JSON object with required fields facts, decisions, constraints, open_tasks, artifacts, recent_context. Do not include credentials, secrets, hidden reasoning, or claims unsupported by the conversation.";
+        let output_limit = u64::try_from(f.profile.expected_output_tokens)
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| "checkpoint output bound must be positive".to_string())?;
         if self.chat {
             let messages = a
                 .get_mut("messages")
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| "unsupported conversation shape".to_string())?;
-            messages.push(json!({"role":"user","content":instruction}));
-            a.insert("response_format".into(), json!({"type":"json_object"}));
+            messages.push(json!({"role":"user","content":CHECKPOINT_INSTRUCTION}));
+            a.insert("response_format".into(), chat_checkpoint_format());
+            a.insert("max_completion_tokens".into(), output_limit.into());
         } else {
-            a.insert("instructions".into(), Value::String(instruction.into()));
-            a.insert("text".into(), json!({"format":{"type":"json_object"}}));
+            let input = a
+                .get_mut("input")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| "unsupported conversation shape".to_string())?;
+            input.push(json!({
+                "role": "user",
+                "content": [{"type": "input_text", "text": CHECKPOINT_INSTRUCTION}]
+            }));
+            if !a.contains_key("text") {
+                a.insert("text".into(), json!({}));
+            }
+            let text = a
+                .get_mut("text")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| "Responses text configuration must be an object".to_string())?;
+            text.insert("format".into(), responses_checkpoint_format());
+            a.insert("max_output_tokens".into(), output_limit.into());
         }
         Ok(v)
     }
@@ -176,6 +340,10 @@ impl ProviderAdapter for OpenAi {
             .get_mut(self.key())
             .and_then(Value::as_array_mut)
             .ok_or_else(|| "unsupported conversation shape".to_string())?;
+        if self.chat {
+            rewrite_chat_messages(turns, f.recent_turns, c)?;
+            return Ok(v);
+        }
         if turns.len() <= f.recent_turns {
             return Err("insufficient turns to safely rewrite".into());
         }
@@ -189,11 +357,7 @@ impl ProviderAdapter for OpenAi {
             Some(_) => false,
         });
         let checkpoint = serde_json::to_string(c).map_err(|_| "checkpoint serialization")?;
-        let item = if self.chat {
-            json!({"role":"system","content":format!("[Cash Burst validated checkpoint]\n{checkpoint}")})
-        } else {
-            json!({"role":"system","content":[{"type":"input_text","text":format!("[Cash Burst validated checkpoint]\\n{checkpoint}")} ]})
-        };
+        let item = json!({"role":"system","content":[{"type":"input_text","text":format!("[Cash Burst validated checkpoint]\\n{checkpoint}")} ]});
         turns.push(item);
         turns.extend(tail);
         Ok(v)
@@ -268,5 +432,121 @@ mod tests {
                 .ttl_secs,
             300
         );
+    }
+
+    #[test]
+    fn responses_checkpoint_preserves_exact_prompt_prefix_and_text_options() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let request = json!({
+            "model": "gpt-5.6-terra",
+            "instructions": "stable developer instructions",
+            "input": [
+                {"role":"user","content":[{"type":"input_text","text":"first"}]},
+                {"role":"assistant","content":[{"type":"output_text","text":"second"}]}
+            ],
+            "text": {"verbosity": "low", "format": {"type": "text"}},
+            "prompt_cache_options": {"ttl":"30m"}
+        });
+        let facts = adapter.inspect_request(&request, &headers()).unwrap();
+        let checkpoint = adapter.checkpoint_request(&facts).unwrap();
+        assert_eq!(checkpoint["instructions"], request["instructions"]);
+        let original_input = request["input"].as_array().unwrap();
+        let checkpoint_input = checkpoint["input"].as_array().unwrap();
+        assert_eq!(
+            &checkpoint_input[..original_input.len()],
+            original_input.as_slice()
+        );
+        assert_eq!(checkpoint_input.len(), original_input.len() + 1);
+        assert_eq!(checkpoint["text"]["verbosity"], "low");
+        assert_eq!(checkpoint["text"]["format"]["type"], "json_schema");
+        assert_eq!(
+            checkpoint["text"]["format"]["name"],
+            "cash_burst_checkpoint"
+        );
+        assert_eq!(checkpoint["max_output_tokens"], 1024);
+    }
+
+    #[test]
+    fn chat_checkpoint_and_rewrite_preserve_complete_tool_transactions() {
+        let adapter = OpenAi {
+            chat: true,
+            allow_prompt_cache_key: false,
+        };
+        let request = json!({
+            "model":"gpt-5.6-terra",
+            "messages":[
+                {"role":"system","content":"stable"},
+                {"role":"user","content":"old"},
+                {"role":"assistant","tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"call_1","content":"ok"},
+                {"role":"user","content":"tail"}
+            ],
+            "prompt_cache_options":{"ttl":"30m"}
+        });
+        let mut facts = adapter.inspect_request(&request, &headers()).unwrap();
+        let checkpoint_request = adapter.checkpoint_request(&facts).unwrap();
+        let original_messages = request["messages"].as_array().unwrap();
+        let checkpoint_messages = checkpoint_request["messages"].as_array().unwrap();
+        assert_eq!(
+            &checkpoint_messages[..original_messages.len()],
+            original_messages.as_slice()
+        );
+        assert_eq!(checkpoint_request["response_format"]["type"], "json_schema");
+        assert_eq!(checkpoint_request["max_completion_tokens"], 1024);
+
+        facts.recent_turns = 1;
+        let checkpoint = Checkpoint {
+            facts: vec![],
+            decisions: vec![],
+            constraints: vec![],
+            open_tasks: vec![],
+            artifacts: vec![],
+            recent_context: "state".into(),
+        };
+        let rewritten = adapter.rewrite_request(&facts, &checkpoint).unwrap();
+        let rewritten_messages = rewritten["messages"].as_array().unwrap();
+        let use_index = rewritten_messages
+            .iter()
+            .position(|message| message.get("tool_calls").is_some())
+            .unwrap();
+        let result_index = rewritten_messages
+            .iter()
+            .position(|message| message["role"] == "tool")
+            .unwrap();
+        let checkpoint_index = rewritten_messages
+            .iter()
+            .position(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.starts_with("[Cash Burst"))
+            })
+            .unwrap();
+        assert!(use_index < result_index && result_index < checkpoint_index);
+
+        facts.canonical = json!({
+            "model":"gpt-5.6-terra",
+            "messages":[
+                {"role":"assistant","tool_calls":[
+                    {"id":"orphan","type":"function","function":{"name":"lookup","arguments":"{}"}}
+                ]},
+                {"role":"user","content":"tail"}
+            ]
+        });
+        assert!(adapter.rewrite_request(&facts, &checkpoint).is_err());
+
+        facts.canonical = json!({
+            "model":"gpt-5.6-terra",
+            "messages":[
+                {"role":"assistant","function_call":{"name":"lookup","arguments":"{}"}},
+                {"role":"function","name":"lookup","content":"ok"},
+                {"role":"user","content":"tail"}
+            ]
+        });
+        assert!(adapter.rewrite_request(&facts, &checkpoint).is_err());
     }
 }

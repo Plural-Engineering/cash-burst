@@ -1,4 +1,4 @@
-use crate::model::{ModelProfile, ProviderKind};
+use crate::model::{ModelProfile, ProviderKind, UsagePricingSemantics};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -40,7 +40,13 @@ pub struct ModelEconomics {
     pub cache_read_micro_usd_per_million_tokens: i64,
     pub cache_write_micro_usd_per_million_tokens: i64,
     pub minimum_cacheable_tokens: i64,
+    #[serde(default = "default_checkpoint_uncached_input_tokens")]
+    pub estimated_checkpoint_uncached_input_tokens: i64,
+    #[serde(default = "default_checkpoint_cache_write_tokens")]
+    pub estimated_checkpoint_cache_write_tokens: i64,
     pub expected_output_tokens: i64,
+    #[serde(default = "default_compacted_input_tokens")]
+    pub estimated_compacted_input_tokens: i64,
     pub expected_resume_cache_reads: i64,
     pub required_savings_micro_usd: i64,
     pub safety_margin_micro_usd: i64,
@@ -61,7 +67,10 @@ impl ModelEconomics {
                 self.cache_read_micro_usd_per_million_tokens,
                 self.cache_write_micro_usd_per_million_tokens,
                 self.minimum_cacheable_tokens,
+                self.estimated_checkpoint_uncached_input_tokens,
+                self.estimated_checkpoint_cache_write_tokens,
                 self.expected_output_tokens,
+                self.estimated_compacted_input_tokens,
                 self.expected_resume_cache_reads,
                 self.required_savings_micro_usd,
                 self.safety_margin_micro_usd,
@@ -71,9 +80,13 @@ impl ModelEconomics {
         {
             return Err("model economics fields must be non-negative and model non-empty".into());
         }
-        if self.minimum_cacheable_tokens == 0
-            || self.expected_output_tokens == 0
-            || self.expected_resume_cache_reads == 0
+        if [
+            self.minimum_cacheable_tokens,
+            self.expected_output_tokens,
+            self.estimated_compacted_input_tokens,
+            self.expected_resume_cache_reads,
+        ]
+        .contains(&0)
         {
             return Err("model economics token and resume bounds must be positive".into());
         }
@@ -85,17 +98,40 @@ impl ModelEconomics {
             name: format!("{}:{}", self.provider, self.model),
             ttl_secs,
             minimum_cacheable_tokens: self.minimum_cacheable_tokens,
+            pricing_semantics: match self.kind().expect("validated provider kind") {
+                ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat => {
+                    UsagePricingSemantics::OpenAiInputIncludesCacheSubsets
+                }
+                ProviderKind::AnthropicMessages => UsagePricingSemantics::Disjoint,
+            },
+            pricing_known: true,
             input_micro_usd_per_million_tokens: self.input_micro_usd_per_million_tokens,
             output_micro_usd_per_million_tokens: self.output_micro_usd_per_million_tokens,
             cache_read_micro_usd_per_million_tokens: self.cache_read_micro_usd_per_million_tokens,
             cache_write_micro_usd_per_million_tokens: self.cache_write_micro_usd_per_million_tokens,
             cache_write_price_known: true,
+            estimated_checkpoint_uncached_input_tokens: self
+                .estimated_checkpoint_uncached_input_tokens,
+            estimated_checkpoint_cache_write_tokens: self.estimated_checkpoint_cache_write_tokens,
             expected_output_tokens: self.expected_output_tokens,
+            estimated_compacted_input_tokens: self.estimated_compacted_input_tokens,
             expected_resume_cache_reads: self.expected_resume_cache_reads,
             required_savings_micro_usd: self.required_savings_micro_usd,
             safety_margin_micro_usd: self.safety_margin_micro_usd,
         }
     }
+}
+
+const fn default_checkpoint_uncached_input_tokens() -> i64 {
+    256
+}
+
+const fn default_checkpoint_cache_write_tokens() -> i64 {
+    256
+}
+
+const fn default_compacted_input_tokens() -> i64 {
+    2048
 }
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -275,11 +311,16 @@ safety_margin_micro_usd = 1
         )
         .unwrap();
         let c = Config::load(Some(&path)).unwrap();
+        let profile = c
+            .model_profile(ProviderKind::OpenAiResponses, "private-model", 12)
+            .unwrap();
+        assert_eq!(profile.ttl_secs, 12);
+        assert_eq!(profile.estimated_checkpoint_uncached_input_tokens, 256);
+        assert_eq!(profile.estimated_checkpoint_cache_write_tokens, 256);
+        assert_eq!(profile.estimated_compacted_input_tokens, 2048);
         assert_eq!(
-            c.model_profile(ProviderKind::OpenAiResponses, "private-model", 12)
-                .unwrap()
-                .ttl_secs,
-            12
+            profile.pricing_semantics,
+            UsagePricingSemantics::OpenAiInputIncludesCacheSubsets
         );
         assert!(
             c.model_profile(ProviderKind::AnthropicMessages, "private-model", 12)

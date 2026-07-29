@@ -3,7 +3,14 @@ use crate::model::{Checkpoint, ModelProfile, Usage, UsagePricingSemantics};
 pub struct EconomicDecision {
     pub estimated: bool,
     pub prefix_tokens: i64,
+    pub checkpoint_cache_read_tokens: i64,
+    pub checkpoint_uncached_input_tokens: i64,
+    pub checkpoint_cache_write_tokens: i64,
+    pub checkpoint_output_tokens: i64,
+    pub estimated_compacted_input_tokens: i64,
     pub checkpoint_cost_micro_usd: i64,
+    pub expired_input_cost_micro_usd: i64,
+    pub compacted_input_cost_micro_usd: i64,
     pub per_resume_savings_micro_usd: i64,
     pub expected_resume_cache_reads: i64,
     pub total_savings_micro_usd: i64,
@@ -12,29 +19,63 @@ pub struct EconomicDecision {
     pub accepted: bool,
 }
 pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<EconomicDecision> {
+    if prefix < 0
+        || profile.minimum_cacheable_tokens <= 0
+        || profile.expected_output_tokens <= 0
+        || profile.estimated_compacted_input_tokens <= 0
+        || profile.estimated_checkpoint_uncached_input_tokens < 0
+        || profile.estimated_checkpoint_cache_write_tokens < 0
+        || profile.expected_resume_cache_reads <= 0
+        || profile.required_savings_micro_usd < 0
+        || profile.safety_margin_micro_usd < 0
+        || !profile.pricing_known
+        || !profile.cache_write_price_known
+        || [
+            profile.input_micro_usd_per_million_tokens,
+            profile.output_micro_usd_per_million_tokens,
+            profile.cache_read_micro_usd_per_million_tokens,
+            profile.cache_write_micro_usd_per_million_tokens,
+        ]
+        .iter()
+        .any(|price| *price < 0)
+    {
+        return None;
+    }
+    let checkpoint_input_tokens = match profile.pricing_semantics {
+        UsagePricingSemantics::Disjoint => profile.estimated_checkpoint_uncached_input_tokens,
+        UsagePricingSemantics::OpenAiInputIncludesCacheSubsets => prefix
+            .checked_add(profile.estimated_checkpoint_uncached_input_tokens)?
+            .checked_add(profile.estimated_checkpoint_cache_write_tokens)?,
+    };
     let checkpoint_cost = checkpoint_cost_micro_usd(
         &Usage {
+            input_tokens: checkpoint_input_tokens,
             output_tokens: profile.expected_output_tokens,
-            cache_write_tokens: prefix,
-            ..Usage::default()
+            cache_read_tokens: prefix,
+            cache_write_tokens: profile.estimated_checkpoint_cache_write_tokens,
+            pricing_semantics: profile.pricing_semantics,
         },
         profile,
     )?;
-    let full = checkpoint_cost_micro_usd(
+    let expired_input_cost_micro_usd = checkpoint_cost_micro_usd(
         &Usage {
             input_tokens: prefix,
+            pricing_semantics: profile.pricing_semantics,
             ..Usage::default()
         },
         profile,
     )?;
-    let cached = checkpoint_cost_micro_usd(
+    let compacted_input_cost_micro_usd = checkpoint_cost_micro_usd(
         &Usage {
-            cache_read_tokens: prefix,
+            input_tokens: profile.estimated_compacted_input_tokens,
+            pricing_semantics: profile.pricing_semantics,
             ..Usage::default()
         },
         profile,
     )?;
-    let per_resume_savings_micro_usd = full.checked_sub(cached)?;
+    let per_resume_savings_micro_usd = expired_input_cost_micro_usd
+        .checked_sub(compacted_input_cost_micro_usd)?
+        .max(0);
     let total_savings_micro_usd =
         per_resume_savings_micro_usd.checked_mul(profile.expected_resume_cache_reads)?;
     let hurdle = checkpoint_cost
@@ -43,19 +84,52 @@ pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<Economic
     Some(EconomicDecision {
         estimated: true,
         prefix_tokens: prefix,
+        checkpoint_cache_read_tokens: prefix,
+        checkpoint_uncached_input_tokens: profile.estimated_checkpoint_uncached_input_tokens,
+        checkpoint_cache_write_tokens: profile.estimated_checkpoint_cache_write_tokens,
+        checkpoint_output_tokens: profile.expected_output_tokens,
+        estimated_compacted_input_tokens: profile.estimated_compacted_input_tokens,
         checkpoint_cost_micro_usd: checkpoint_cost,
+        expired_input_cost_micro_usd,
+        compacted_input_cost_micro_usd,
         per_resume_savings_micro_usd,
         expected_resume_cache_reads: profile.expected_resume_cache_reads,
         total_savings_micro_usd,
         required_savings_micro_usd: profile.required_savings_micro_usd,
         safety_margin_micro_usd: profile.safety_margin_micro_usd,
-        accepted: prefix >= profile.minimum_cacheable_tokens && total_savings_micro_usd >= hurdle,
+        accepted: prefix >= profile.minimum_cacheable_tokens && total_savings_micro_usd > hurdle,
     })
 }
 pub fn economic_gate(cost: i64, savings: i64, resumes: i64, prefix: i64, minimum: i64) -> bool {
-    prefix >= minimum && cost >= 0 && savings >= 0 && cost < savings.saturating_mul(resumes.max(1))
+    prefix >= minimum
+        && minimum > 0
+        && cost >= 0
+        && savings >= 0
+        && resumes > 0
+        && savings
+            .checked_mul(resumes)
+            .is_some_and(|total| cost < total)
 }
 pub fn checkpoint_cost_micro_usd(usage: &Usage, profile: &ModelProfile) -> Option<i64> {
+    if [
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+    ]
+    .iter()
+    .any(|tokens| *tokens < 0)
+        || [
+            profile.input_micro_usd_per_million_tokens,
+            profile.output_micro_usd_per_million_tokens,
+            profile.cache_read_micro_usd_per_million_tokens,
+            profile.cache_write_micro_usd_per_million_tokens,
+        ]
+        .iter()
+        .any(|price| *price < 0)
+    {
+        return None;
+    }
     if usage.cache_write_tokens > 0 && !profile.cache_write_price_known {
         return None;
     }
@@ -184,5 +258,51 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn adaptive_prices_checkpoint_bins_and_expired_to_compacted_resume() {
+        let profile = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
+        let decision = economic_decision(10_000, &profile).unwrap();
+        assert_eq!(decision.checkpoint_cache_read_tokens, 10_000);
+        assert_eq!(decision.checkpoint_uncached_input_tokens, 256);
+        assert_eq!(decision.checkpoint_cache_write_tokens, 256);
+        assert_eq!(decision.checkpoint_output_tokens, 1024);
+        assert_eq!(decision.estimated_compacted_input_tokens, 2048);
+        assert_eq!(decision.checkpoint_cost_micro_usd, 19_300);
+        assert_eq!(decision.expired_input_cost_micro_usd, 25_000);
+        assert_eq!(decision.compacted_input_cost_micro_usd, 5_120);
+        assert_eq!(decision.per_resume_savings_micro_usd, 19_880);
+        assert!(decision.accepted);
+    }
+
+    #[test]
+    fn adaptive_rejects_short_and_expensive_profiles_and_unknown_prices() {
+        let mut profile =
+            model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
+        let short = economic_decision(profile.minimum_cacheable_tokens, &profile).unwrap();
+        assert_eq!(short.per_resume_savings_micro_usd, 0);
+        assert!(!short.accepted);
+
+        profile.expected_output_tokens = 100_000;
+        let expensive = economic_decision(10_000, &profile).unwrap();
+        assert!(!expensive.accepted);
+
+        profile.cache_write_price_known = false;
+        assert!(economic_decision(10_000, &profile).is_none());
+        profile.cache_write_price_known = true;
+        profile.pricing_known = false;
+        assert!(economic_decision(10_000, &profile).is_none());
+    }
+
+    #[test]
+    fn adaptive_uses_disjoint_anthropic_counter_bins() {
+        let profile =
+            model_profile(ProviderKind::AnthropicMessages, "claude-sonnet-4-6", None).unwrap();
+        let decision = economic_decision(10_000, &profile).unwrap();
+        assert_eq!(decision.checkpoint_cost_micro_usd, 19_128);
+        assert_eq!(decision.expired_input_cost_micro_usd, 30_000);
+        assert_eq!(decision.compacted_input_cost_micro_usd, 6_144);
+        assert!(decision.accepted);
     }
 }

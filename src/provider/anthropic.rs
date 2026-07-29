@@ -59,6 +59,11 @@ impl ProviderAdapter for Anthropic {
             .as_object_mut()
             .ok_or_else(|| "request must be object".to_string())?;
         o.insert("stream".into(), Value::Bool(f.stream));
+        let output_limit = u64::try_from(f.profile.expected_output_tokens)
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| "checkpoint output bound must be positive".to_string())?;
+        o.insert("max_tokens".into(), output_limit.into());
         let messages = o
             .get_mut("messages")
             .and_then(Value::as_array_mut)
@@ -265,6 +270,38 @@ mod tests {
         .unwrap();
         assert_eq!(profile.cache_write_micro_usd_per_million_tokens, 6_000_000);
     }
+
+    #[test]
+    fn checkpoint_appends_after_exact_anthropic_tool_prefix() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cash-burst-session-id",
+            HeaderValue::from_static("session"),
+        );
+        let request = json!({
+            "model":"claude-sonnet-4-6",
+            "system":[{"type":"text","text":"stable","cache_control":{"type":"ephemeral"}}],
+            "tools":[{"name":"lookup","description":"stable","input_schema":{"type":"object"}}],
+            "messages":[
+                {"role":"user","content":"question"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}
+            ]
+        });
+        let facts = Anthropic.inspect_request(&request, &headers).unwrap();
+        let checkpoint = Anthropic.checkpoint_request(&facts).unwrap();
+        assert_eq!(checkpoint["system"], request["system"]);
+        assert_eq!(checkpoint["tools"], request["tools"]);
+        let original_messages = request["messages"].as_array().unwrap();
+        let checkpoint_messages = checkpoint["messages"].as_array().unwrap();
+        assert_eq!(
+            &checkpoint_messages[..original_messages.len()],
+            original_messages.as_slice()
+        );
+        assert_eq!(checkpoint_messages.len(), original_messages.len() + 1);
+        assert_eq!(checkpoint["max_tokens"], 1024);
+    }
+
     #[test]
     fn rewrite_preserves_complete_multi_tool_transactions_without_checkpoint_split() {
         let canonical = json!({"model":"claude-sonnet-4-20250514","messages":[

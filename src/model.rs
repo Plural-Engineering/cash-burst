@@ -50,6 +50,11 @@ pub struct ModelProfile {
     pub name: String,
     pub ttl_secs: u64,
     pub minimum_cacheable_tokens: i64,
+    /// Counter relationship used when pricing local checkpoint estimates.
+    pub pricing_semantics: UsagePricingSemantics,
+    /// False only for decoder placeholders that have not been replaced by a
+    /// built-in or explicitly configured price profile.
+    pub pricing_known: bool,
     /// Exact micro-USD per million tokens, never a provider-reported value.
     pub input_micro_usd_per_million_tokens: i64,
     pub output_micro_usd_per_million_tokens: i64,
@@ -59,7 +64,14 @@ pub struct ModelProfile {
     /// provider response does not split creation tokens by TTL.  Costing then
     /// fails closed rather than treating every write as the 5-minute rate.
     pub cache_write_price_known: bool,
+    /// Conservative local upper bounds for the non-prefix input bins of one
+    /// checkpoint request. These are estimates, never provider counters.
+    pub estimated_checkpoint_uncached_input_tokens: i64,
+    pub estimated_checkpoint_cache_write_tokens: i64,
     pub expected_output_tokens: i64,
+    /// Conservative local upper bound for one resumed compacted request,
+    /// including the validated checkpoint and retained recent context.
+    pub estimated_compacted_input_tokens: i64,
     pub expected_resume_cache_reads: i64,
     pub required_savings_micro_usd: i64,
     pub safety_margin_micro_usd: i64,
