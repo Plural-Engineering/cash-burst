@@ -143,10 +143,66 @@ def _canonical_digest(value: dict[str, Any]) -> bytes:
     ).digest()
 
 
+def _checkpoint_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "facts": {"type": "array", "items": {"type": "string"}},
+            "decisions": {"type": "array", "items": {"type": "string"}},
+            "constraints": {"type": "array", "items": {"type": "string"}},
+            "open_tasks": {"type": "array", "items": {"type": "string"}},
+            "artifacts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "reference": {"type": "string"},
+                        "state": {"type": "string"},
+                    },
+                    "required": ["name", "reference", "state"],
+                    "additionalProperties": False,
+                },
+            },
+            "recent_context": {"type": "string"},
+        },
+        "required": [
+            "facts",
+            "decisions",
+            "constraints",
+            "open_tasks",
+            "artifacts",
+            "recent_context",
+        ],
+        "additionalProperties": False,
+    }
+
+
 def _is_checkpoint(value: dict[str, Any]) -> bool:
-    return value.get("instructions") == CHECKPOINT_INSTRUCTION and value.get(
-        "text"
-    ) == {"format": {"type": "json_object"}}
+    inputs = value.get("input")
+    if not isinstance(inputs, list) or not inputs:
+        return False
+    if inputs[-1] != {
+        "role": "user",
+        "content": [{"type": "input_text", "text": CHECKPOINT_INSTRUCTION}],
+    }:
+        return False
+    text = value.get("text")
+    if not isinstance(text, dict):
+        return False
+    expected_format = {
+        "type": "json_schema",
+        "name": "cash_burst_checkpoint",
+        "strict": True,
+        "schema": _checkpoint_schema(),
+    }
+    output_limit = value.get("max_output_tokens")
+    return (
+        text.get("format") == expected_format
+        and isinstance(output_limit, int)
+        and not isinstance(output_limit, bool)
+        and output_limit > 0
+    )
 
 
 class Classifier:
@@ -199,9 +255,7 @@ class Classifier:
                 )
 
             after_idle = elapsed is not None and elapsed >= self.idle_seconds
-            replacement = (
-                f"cash-burst-forced-{secrets.token_hex(24)}" if after_idle else None
-            )
+            replacement = secrets.token_hex(24) if after_idle else None
             forwarded = (
                 replace_prompt_cache_key(body, replacement)
                 if replacement is not None

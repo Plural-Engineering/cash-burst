@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import sys
 import tempfile
@@ -24,6 +25,68 @@ def request_body(prompt: str, *, user_text: str = "first") -> bytes:
         + json.dumps(user_text)
         + "}]}"
     ).encode()
+
+
+def checkpoint_body(prompt: str) -> bytes:
+    value = json.loads(request_body(prompt))
+    value["input"].append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": relay.CHECKPOINT_INSTRUCTION}
+            ],
+        }
+    )
+    value["text"] = {
+        "format": {
+            "type": "json_schema",
+            "name": "cash_burst_checkpoint",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "facts": {"type": "array", "items": {"type": "string"}},
+                    "decisions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "constraints": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "open_tasks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "artifacts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "reference": {"type": "string"},
+                                "state": {"type": "string"},
+                            },
+                            "required": ["name", "reference", "state"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "recent_context": {"type": "string"},
+                },
+                "required": [
+                    "facts",
+                    "decisions",
+                    "constraints",
+                    "open_tasks",
+                    "artifacts",
+                    "recent_context",
+                ],
+                "additionalProperties": False,
+            },
+        }
+    }
+    value["max_output_tokens"] = 1024
+    return json.dumps(value, separators=(",", ":")).encode()
 
 
 def complete_record(
@@ -63,17 +126,14 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(initial.classification, "foreground_initial")
         self.assertFalse(initial.rewritten)
 
-        checkpoint_value = json.loads(first)
-        checkpoint_value["instructions"] = relay.CHECKPOINT_INSTRUCTION
-        checkpoint_value["text"] = {"format": {"type": "json_object"}}
-        checkpoint = classifier.classify(
-            json.dumps(checkpoint_value, separators=(",", ":")).encode(), now=115
-        )
+        checkpoint_request = checkpoint_body("stable")
+        checkpoint = classifier.classify(checkpoint_request, now=117)
         self.assertEqual(checkpoint.classification, "background_checkpoint")
         self.assertFalse(checkpoint.rewritten)
+        self.assertEqual(checkpoint.forwarded_body, checkpoint_request)
 
         resume_body = request_body("stable", user_text="resume")
-        resumed = classifier.classify(resume_body, now=117)
+        resumed = classifier.classify(resume_body, now=118)
         self.assertEqual(resumed.classification, "foreground_resume_after_idle")
         self.assertTrue(resumed.rewritten)
         before = json.loads(resume_body)
@@ -81,13 +141,48 @@ class RelayTests(unittest.TestCase):
         replacement = after.pop("prompt_cache_key")
         before.pop("prompt_cache_key")
         self.assertEqual(after, before)
-        self.assertTrue(replacement.startswith("cash-burst-forced-"))
+        self.assertLessEqual(len(replacement), 64)
+        self.assertRegex(replacement, re.compile(r"^[0-9a-f]{48}$"))
 
         immediate = classifier.classify(
             request_body("stable", user_text="immediate"), now=118
         )
         self.assertEqual(immediate.classification, "foreground_resume_before_idle")
         self.assertFalse(immediate.rewritten)
+
+    def test_checkpoint_marker_requires_exact_generated_structure(self):
+        classifier = relay.Classifier(idle_seconds=16, policy="always")
+        classifier.classify(request_body("stable"), now=100)
+        near_miss = json.loads(checkpoint_body("stable"))
+        near_miss["input"][-1]["content"] = relay.CHECKPOINT_INSTRUCTION
+        result = classifier.classify(
+            json.dumps(near_miss, separators=(",", ":")).encode(), now=117
+        )
+        self.assertEqual(result.classification, "foreground_resume_after_idle")
+        self.assertTrue(result.rewritten)
+
+    def test_ledger_retains_only_hashed_session_evidence(self):
+        classifier = relay.Classifier(idle_seconds=16, policy="always")
+        initial_body = request_body("sensitive-session-key")
+        initial = classifier.classify(initial_body, now=100)
+        resumed = classifier.classify(
+            request_body("sensitive-session-key", user_text="resume"), now=117
+        )
+        replacement = json.loads(resumed.forwarded_body)["prompt_cache_key"]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger.json"
+            ledger = relay.Ledger(
+                path,
+                policy="always",
+                idle_seconds=16,
+                upstream_origin="https://chatgpt.com",
+            )
+            ledger.begin(initial, len(initial_body))
+            ledger.begin(resumed, len(resumed.forwarded_body))
+            retained = path.read_text()
+        self.assertIn(initial.session_tag, retained)
+        self.assertNotIn("sensitive-session-key", retained)
+        self.assertNotIn(replacement, retained)
 
     def test_recognizes_keep_warm_exact_canonical_replay(self):
         classifier = relay.Classifier(idle_seconds=16, policy="keep_warm")
