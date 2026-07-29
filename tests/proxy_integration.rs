@@ -790,7 +790,8 @@ async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_s
             Fixture {
                 status: StatusCode::OK,
                 headers: vec![("content-type", "text/event-stream")],
-                chunks: vec![br#"data: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_details":{"cached_tokens":88},"cache_write_tokens":3}}}
+                chunks: vec![br#"event: response.completed
+data: {"response":{"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_details":{"cached_tokens":88},"cache_write_tokens":3}}}
 
 "#.to_vec()],
                 delay: Duration::ZERO,
@@ -833,8 +834,8 @@ async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_s
                 status: StatusCode::OK,
                 headers: vec![("content-type", "text/event-stream")],
                 chunks: vec![format!(
-                    "data: {{\"type\":\"response.completed\",\"response\":{{\"output_text\":{}}}}}\n\n",
-                    serde_json::to_string(r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"always"}"#).unwrap()
+                    "event: response.completed\ndata: {{\"response\":{{\"output_text\":{},\"usage\":{{\"input_tokens\":7,\"output_tokens\":1}}}}}}\n\n",
+                    serde_json::to_string(r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"always"}"#).unwrap(),
                 ).into_bytes()],
                 delay: Duration::ZERO,
             },
@@ -871,7 +872,33 @@ async fn background_sse_truncation_and_status_failures_are_accounted() {
             Fixture {
                 status: StatusCode::OK,
                 headers: vec![("content-type", "text/event-stream")],
-                chunks: vec![br#"data: {"type":"response.completed"}"#.to_vec()],
+                chunks: vec![
+                    br#"event: response.completed
+data: {"response":{}}
+
+"#
+                    .to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![("content-type", "text/event-stream")],
+                chunks: vec![
+                    br#"event: error
+data: {"message":"busy"}
+
+"#
+                    .to_vec(),
+                ],
                 delay: Duration::ZERO,
             },
             Fixture {
@@ -910,6 +937,13 @@ async fn background_sse_truncation_and_status_failures_are_accounted() {
         .unwrap();
     eventually_seen(&upstream, 4).await;
     eventually_events(&store, 4).await;
+    let _ = post(&proxy, "/v1/responses", "status", long_responses_request())
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    eventually_seen(&upstream, 6).await;
+    eventually_events(&store, 6).await;
     let outcomes = store
         .stats(StatsFilter::default())
         .unwrap()
@@ -919,10 +953,73 @@ async fn background_sse_truncation_and_status_failures_are_accounted() {
             && o.outcome == "schema_error"
             && o.event_count == 1)
     );
+    assert!(outcomes.iter().any(|o| o.event_kind == "keep_warm"
+        && o.outcome == "provider_error"
+        && o.event_count == 1));
     assert!(
         outcomes.iter().any(|o| o.event_kind == "keep_warm"
             && o.outcome == "status_4xx"
             && o.event_count == 1)
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_sse_terminal_without_structured_output_is_schema_error() {
+    let mut config = rejected_hurdle_config();
+    config.compaction_policy = CompactionPolicy::Always;
+    let store = Store::memory_with_key([109; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        config,
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![("content-type", "text/event-stream")],
+                chunks: vec![
+                    br#"event: response.completed
+data: {"response":{"usage":{"input_tokens":7,"output_tokens":1}}}
+
+"#
+                    .to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    let _ = post(
+        &proxy,
+        "/v1/responses",
+        "checkpoint-missing-output",
+        long_responses_request(),
+    )
+    .await
+    .bytes()
+    .await
+    .unwrap();
+    eventually_seen(&upstream, 2).await;
+    eventually_events(&store, 2).await;
+    assert!(
+        sessions
+            .checkpoint("checkpoint-missing-output")
+            .await
+            .is_none()
+    );
+    assert!(
+        store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .background_outcomes
+            .iter()
+            .any(|o| o.event_kind == "checkpoint" && o.outcome == "schema_error")
     );
 }
 

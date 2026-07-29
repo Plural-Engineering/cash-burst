@@ -497,6 +497,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         provider.as_ref(),
         &state.config,
         state.config.checkpoint_response_limit,
+        false,
     )
     .await
     {
@@ -507,8 +508,11 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         Err(BackgroundReadError::Schema) => {
             return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
         }
+        Err(BackgroundReadError::Provider) => {
+            return record_background(&state, &facts, "checkpoint", "provider_error", None).await;
+        }
     };
-    let provider_checkpoint = match provider.checkpoint_from_json(&response_json) {
+    let provider_checkpoint = match provider.checkpoint_from_json(&response_json.body) {
         Ok(v) => v,
         Err(_) => {
             return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
@@ -526,7 +530,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
             return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
         }
     };
-    let usage = provider.usage_from_json(&response_json).unwrap_or_default();
+    let usage = response_json.usage;
     let cost = checkpoint_cost_micro_usd(&usage, profile).unwrap_or(i64::MAX);
     let mut event = MetricEvent::from_usage(&facts, usage);
     event.event_kind = "checkpoint".into();
@@ -619,6 +623,7 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
         provider.as_ref(),
         &state.config,
         state.config.response_limit,
+        true,
     )
     .await
     {
@@ -629,15 +634,11 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
         Err(BackgroundReadError::Schema) => {
             return record_background(state, facts, "keep_warm", "schema_error", None).await;
         }
+        Err(BackgroundReadError::Provider) => {
+            return record_background(state, facts, "keep_warm", "provider_error", None).await;
+        }
     };
-    record_background(
-        state,
-        facts,
-        "keep_warm",
-        "success",
-        provider.usage_from_json(&value),
-    )
-    .await;
+    record_background(state, facts, "keep_warm", "success", Some(value.usage)).await;
 }
 
 fn status_outcome(status: reqwest::StatusCode) -> &'static str {
@@ -668,6 +669,12 @@ async fn record_background(
 enum BackgroundReadError {
     Transport,
     Schema,
+    Provider,
+}
+
+struct BackgroundResponse {
+    body: serde_json::Value,
+    usage: Usage,
 }
 
 async fn consume_background_response(
@@ -676,7 +683,8 @@ async fn consume_background_response(
     provider: &dyn crate::provider::ProviderAdapter,
     config: &Config,
     limit: usize,
-) -> Result<serde_json::Value, BackgroundReadError> {
+    require_usage: bool,
+) -> Result<BackgroundResponse, BackgroundReadError> {
     let sse = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -695,10 +703,22 @@ async fn consume_background_response(
         .map_err(|_| BackgroundReadError::Transport)?
         .map_err(|_| BackgroundReadError::Transport)?;
         let value = serde_json::from_slice(&bytes).map_err(|_| BackgroundReadError::Schema)?;
-        return provider
-            .successful_response(&value)
-            .then_some(value)
-            .ok_or(BackgroundReadError::Schema);
+        if !provider.successful_response(&value) {
+            return Err(if is_provider_error(&value) {
+                BackgroundReadError::Provider
+            } else {
+                BackgroundReadError::Schema
+            });
+        }
+        let usage = provider.usage_from_json(&value);
+        return match (require_usage, usage) {
+            (true, None) => Err(BackgroundReadError::Schema),
+            (_, Some(usage)) => Ok(BackgroundResponse { body: value, usage }),
+            (false, None) => Ok(BackgroundResponse {
+                body: value,
+                usage: Usage::default(),
+            }),
+        };
     }
     let mut parser = SseParser::new(kind, config.sse_partial_event_limit);
     let mut stream = response.bytes_stream();
@@ -719,14 +739,38 @@ async fn consume_background_response(
             .push(&chunk)
             .map_err(|_| BackgroundReadError::Schema)?;
     }
-    if parser.error || !parser.terminal {
+    if parser.error {
+        return Err(BackgroundReadError::Provider);
+    }
+    if !parser.terminal {
         return Err(BackgroundReadError::Schema);
     }
-    let value = parser.terminal_body.ok_or(BackgroundReadError::Schema)?;
-    provider
-        .successful_response(&value)
-        .then_some(value)
-        .ok_or(BackgroundReadError::Schema)
+    let body = parser.terminal_body.ok_or(BackgroundReadError::Schema)?;
+    let usage = parser
+        .usage
+        .as_ref()
+        .and_then(|value| provider.usage_from_json(value))
+        .or_else(|| provider.usage_from_json(&body));
+    match (require_usage, usage) {
+        (true, None) => Err(BackgroundReadError::Schema),
+        (_, Some(usage)) => Ok(BackgroundResponse { body, usage }),
+        (false, None) => Ok(BackgroundResponse {
+            body,
+            usage: Usage::default(),
+        }),
+    }
+}
+
+fn is_provider_error(value: &serde_json::Value) -> bool {
+    value.get("error").is_some()
+        || matches!(
+            value.get("object").and_then(serde_json::Value::as_str),
+            Some("error")
+        )
+        || matches!(
+            value.get("type").and_then(serde_json::Value::as_str),
+            Some("error" | "response.failed")
+        )
 }
 #[derive(Clone, Copy)]
 struct RequestEstimate {
@@ -935,10 +979,8 @@ impl SseParser {
                 self.terminal = matches!(self.provider, crate::model::ProviderKind::OpenAiChat);
             } else {
                 if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) {
-                    self.error |= matches!(
-                        value.get("type").and_then(serde_json::Value::as_str),
-                        Some("error" | "response.failed")
-                    );
+                    self.error |= is_provider_error(&value)
+                        || matches!(event_name, Some("error" | "response.failed"));
                     let terminal = event_name == Some("response.completed")
                         || match self.provider {
                             crate::model::ProviderKind::AnthropicMessages => {
