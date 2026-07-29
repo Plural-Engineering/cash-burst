@@ -1874,6 +1874,18 @@ fn adapter_and_header_contracts_remain_strict() {
     assert!(!responses.successful_response(
         &json!({"response":{"status":"completed","error":{"message":"nope"}}})
     ));
+    assert!(responses.successful_response(&json!({"usage":{"input_tokens":0}})));
+    assert!(!responses.successful_response(&json!({"usage":{"input_tokens":"0"}})));
+    assert!(!responses.successful_response(&json!({"usage":{"output_tokens":1}})));
+    assert!(
+        !responses
+            .successful_response(&json!({"error":{"message":"nope"},"usage":{"input_tokens":1}}))
+    );
+    assert!(
+        !responses.successful_response(
+            &json!({"response":{"status":"failed","usage":{"input_tokens":1}}})
+        )
+    );
     let mut profile = model_profile(
         ProviderKind::AnthropicMessages,
         "claude-sonnet-4-20250514",
@@ -1894,7 +1906,7 @@ fn adapter_and_header_contracts_remain_strict() {
 }
 
 #[tokio::test]
-async fn wrapped_json_keep_warm_response_records_usage_and_success() {
+async fn usage_only_json_keep_warm_response_records_usage_and_success() {
     let mut config = short_ttl_config();
     config.compaction_policy = CompactionPolicy::KeepWarm;
     let original = long_responses_request();
@@ -1906,7 +1918,7 @@ async fn wrapped_json_keep_warm_response_records_usage_and_success() {
             Fixture {
                 status: StatusCode::OK,
                 headers: vec![],
-                chunks: vec![br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1}}"#.to_vec()],
+                chunks: vec![br#"{"usage":{"input_tokens":100,"output_tokens":1}}"#.to_vec()],
                 delay: Duration::ZERO,
             },
             Fixture {

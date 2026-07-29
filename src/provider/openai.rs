@@ -132,6 +132,11 @@ impl ProviderAdapter for OpenAi {
                     value.get("output").is_some_and(Value::is_array)
                         || value.get("status").and_then(Value::as_str) == Some("completed")
                 })
+                // Codex can return a bounded non-SSE JSON acknowledgement
+                // containing only provider usage. A structurally valid
+                // Responses usage envelope is terminal only after the root
+                // and wrapped error checks above.
+                || self.usage_from_json(body).is_some()
         }
     }
     fn checkpoint_request(&self, f: &RequestFacts) -> Result<Value, String> {
