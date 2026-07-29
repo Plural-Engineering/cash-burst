@@ -99,23 +99,81 @@ def _scrub_error_message(value: Any) -> str | None:
     return " ".join(scrubbed)[:MAX_ERROR_MESSAGE_CHARS].rstrip()
 
 
+def _documented_error_object(value: Any) -> dict[str, Any] | None:
+    """Return one unambiguous error object from a Responses error envelope."""
+
+    if not isinstance(value, dict):
+        return None
+    candidates: list[dict[str, Any]] = []
+    if value.get("type") == "error":
+        candidates.append(value)
+    if isinstance(value.get("error"), dict):
+        candidates.append(value["error"])
+    if value.get("type") == "response.failed":
+        response = value.get("response")
+        if isinstance(response, dict) and isinstance(response.get("error"), dict):
+            candidates.append(response["error"])
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
+
+
+def _single_sse_data_value(body: bytes) -> Any:
+    """Decode exactly one bounded SSE data event, rejecting ambiguous streams."""
+
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    events: list[str] = []
+    data_lines: list[str] = []
+    saw_sse_field = False
+    for line in text.splitlines():
+        if not line:
+            if data_lines:
+                events.append("\n".join(data_lines))
+                data_lines = []
+            continue
+        if line.startswith(":"):
+            saw_sse_field = True
+            continue
+        field, separator, value = line.partition(":")
+        if not separator or field not in {"data", "event", "id", "retry"}:
+            return None
+        saw_sse_field = True
+        if field == "data":
+            data_lines.append(value[1:] if value.startswith(" ") else value)
+    if data_lines:
+        events.append("\n".join(data_lines))
+    if not saw_sse_field or len(events) != 1:
+        return None
+    try:
+        return json.loads(events[0])
+    except json.JSONDecodeError:
+        return None
+
+
+def _error_object_from_body(body: bytes) -> dict[str, Any] | None:
+    try:
+        value = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        value = _single_sse_data_value(body)
+    return _documented_error_object(value)
+
+
 def upstream_error_diagnostic(
     status: int, body: bytes, *, body_truncated: bool = False
 ) -> dict[str, Any] | None:
-    """Extract only a fixed, privacy-safe subset from a non-2xx JSON error."""
+    """Extract a fixed, privacy-safe subset from a non-2xx JSON or SSE error."""
 
     if 200 <= status < 300:
         return None
     diagnostic: dict[str, Any] = {"status": status}
     if body_truncated or len(body) > MAX_ERROR_DIAGNOSTIC_BODY_BYTES:
         return diagnostic
-    try:
-        value = json.loads(body)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    error = _error_object_from_body(body)
+    if error is None:
         return diagnostic
-    if not isinstance(value, dict) or not isinstance(value.get("error"), dict):
-        return diagnostic
-    error = value["error"]
     for field in ("type", "code", "param"):
         safe_value = _safe_error_atom(error.get(field))
         if safe_value is not None:

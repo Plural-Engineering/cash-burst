@@ -240,6 +240,119 @@ class RelayTests(unittest.TestCase):
         ):
             self.assertNotIn(sensitive, retained)
 
+    def test_non_2xx_sse_error_envelopes_are_strict_and_scrubbed(self):
+        cases = (
+            (
+                {
+                    "type": "error",
+                    "code": "invalid_schema",
+                    "param": "text.format.schema",
+                    "message": (
+                        "Invalid schema 'private prompt'; Bearer "
+                        "sk-proj-super-secret request_id "
+                        "550e8400-e29b-41d4-a716-446655440000"
+                    ),
+                },
+                {
+                    "status": 400,
+                    "type": "error",
+                    "code": "invalid_schema",
+                    "param": "text.format.schema",
+                    "message": "invalid schema [redacted]",
+                },
+            ),
+            (
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_schema",
+                        "param": "text.format.schema",
+                        "message": "Invalid schema 'private prompt'",
+                    }
+                },
+                {
+                    "status": 400,
+                    "type": "invalid_request_error",
+                    "code": "invalid_schema",
+                    "param": "text.format.schema",
+                    "message": "invalid schema [redacted]",
+                },
+            ),
+            (
+                {
+                    "type": "response.failed",
+                    "response": {
+                        "id": "resp_never-retain",
+                        "error": {
+                            "code": "invalid_schema",
+                            "param": "text.format.schema",
+                            "message": "Invalid schema 'private prompt'",
+                        },
+                    },
+                },
+                {
+                    "status": 400,
+                    "code": "invalid_schema",
+                    "param": "text.format.schema",
+                    "message": "invalid schema [redacted]",
+                },
+            ),
+        )
+        for envelope, expected in cases:
+            with self.subTest(envelope=envelope.get("type", "error")):
+                body = (
+                    "event: response.error\r\n"
+                    "id: resp_never-retain\r\n"
+                    "data: "
+                    + json.dumps(envelope)
+                    + "\r\n\r\n"
+                ).encode()
+                classifier = relay.Classifier(idle_seconds=16, policy="always")
+                classified = classifier.classify(request_body("stable"), now=100)
+                with tempfile.TemporaryDirectory() as temporary:
+                    path = Path(temporary) / "ledger.json"
+                    ledger = relay.Ledger(
+                        path,
+                        policy="always",
+                        idle_seconds=16,
+                        upstream_origin="https://chatgpt.com",
+                    )
+                    index = ledger.begin(classified, len(body))
+                    ledger.finish(index, 400, response_body=body)
+                    retained = path.read_text()
+                    diagnostic = json.loads(retained)["events"][0][
+                        "upstream_error_diagnostic"
+                    ]
+                self.assertEqual(diagnostic, expected)
+                for sensitive in (
+                    "private prompt",
+                    "sk-proj-super-secret",
+                    "550e8400-e29b-41d4-a716-446655440000",
+                    "resp_never-retain",
+                ):
+                    self.assertNotIn(sensitive, retained)
+
+    def test_non_2xx_sse_ambiguity_malformed_and_oversize_are_status_only(self):
+        valid = json.dumps(
+            {
+                "type": "error",
+                "code": "invalid_schema",
+                "message": "Invalid schema",
+            }
+        )
+        bodies = (
+            b"data: \xff\r\n\r\n",
+            b"datum: {}\r\n\r\n",
+            f"data: {valid}\n\ndata: {valid}\n\n".encode(),
+            b"x" * (relay.MAX_ERROR_DIAGNOSTIC_BODY_BYTES + 1),
+        )
+        for body in bodies:
+            with self.subTest(size=len(body)):
+                self.assertEqual(
+                    relay.upstream_error_diagnostic(400, body),
+                    {"status": 400},
+                )
+
     def test_successful_response_has_no_error_diagnostic(self):
         classifier = relay.Classifier(idle_seconds=16, policy="always")
         body = request_body("stable")
