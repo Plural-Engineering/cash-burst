@@ -17,7 +17,7 @@ use cash_burst::{
 use futures_util::{StreamExt, stream};
 use std::{
     collections::VecDeque,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicUsize},
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::Mutex, time::timeout};
@@ -292,6 +292,7 @@ async fn post(proxy: &str, path: &str, session: &str, bytes: Vec<u8>) -> reqwest
             .header("authorization", "Bearer private")
             .header("x-api-key", "private-key")
             .header("accept", "application/json")
+            .header("accept-encoding", "gzip, br, zstd")
             .header("x-unrelated-client-header", "must-not-persist")
             .header("x-extra-sensitive-header", "must-not-persist")
             .header("content-type", "application/json")
@@ -363,6 +364,24 @@ fn json(kind: &str, stream: bool) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn codex_models_probe_is_local_minimal_and_does_not_touch_upstream() {
+    let (proxy, upstream, store) = pipeline(vec![]).await;
+    let response = reqwest::Client::new()
+        .get(format!("{proxy}/v1/models"))
+        .header("authorization", "Bearer private")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"models":[]})
+    );
+    assert!(upstream.seen.lock().await.is_empty());
+    assert_eq!(store.stats(StatsFilter::default()).unwrap().event_count, 0);
+}
+
+#[tokio::test]
 async fn loopback_unrewritten_bytes_and_buffered_metrics_cover_all_protocols() {
     let fixtures = vec![
         Fixture { status: StatusCode::OK, headers: vec![("x-upstream", "chat")], chunks: vec![br#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2},"cache_write_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
@@ -402,6 +421,7 @@ async fn loopback_unrewritten_bytes_and_buffered_metrics_cover_all_protocols() {
     for seen in headers.iter() {
         assert_eq!(seen["authorization"], "Bearer private");
         assert_eq!(seen["x-api-key"], "private-key");
+        assert!(!seen.contains_key("accept-encoding"));
         assert!(!seen.contains_key("x-cash-burst-session-id"));
     }
 }
@@ -514,6 +534,117 @@ async fn productive_sse_outlives_nonstream_bound_and_records_provider_usage() {
     let report = store.stats(StatsFilter::default()).unwrap();
     assert_eq!(report.provider_reported_input_tokens, 9);
     assert_eq!(report.provider_reported_output_tokens, 2);
+}
+
+#[tokio::test]
+async fn codex_terminal_records_usage_and_schedules_before_sse_eof() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let upstream_calls = calls.clone();
+    let terminal = br#"event: response.created
+data: {"type":"response.created","response":{"status":"in_progress","error":null}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":13661,"output_tokens":17,"input_tokens_details":{"cached_tokens":4352}}}}
+
+"#
+    .to_vec();
+    let background_terminal = br#"event: response.completed
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":7,"output_tokens":1,"input_tokens_details":{"cached_tokens":6}}}}
+
+"#
+    .to_vec();
+    let upstream_url = serve(Router::new().fallback(any(move |request: Request<Body>| {
+        let calls = upstream_calls.clone();
+        let terminal = terminal.clone();
+        let background_terminal = background_terminal.clone();
+        async move {
+            let _ = to_bytes(request.into_body(), 16 * 1024 * 1024).await;
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let body = if call == 0 {
+                Body::from_stream(
+                    stream::once(async move { Ok::<_, std::io::Error>(terminal) })
+                        .chain(stream::pending::<Result<Vec<u8>, std::io::Error>>()),
+                )
+            } else {
+                Body::from(background_terminal)
+            };
+            // ChatGPT Codex's backend currently omits Content-Type on this
+            // otherwise provider-native SSE response.
+            Response::new(body)
+        }
+    })))
+    .await;
+
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::KeepWarm;
+    config.openai_url = upstream_url.clone();
+    config.chatgpt_codex_url = upstream_url.clone();
+    config.anthropic_url = upstream_url;
+    config.allow_private_upstreams = true;
+    config.upstream_allow_hosts = vec!["127.0.0.1".into()];
+    config.upstream_stream_idle_timeout_secs = 10;
+    let store = Store::memory_with_key([108; 32]);
+    let state = ProxyState {
+        config: Arc::new(config),
+        client: reqwest::Client::new(),
+        sessions: SessionRegistry::default(),
+        scheduler: Scheduler::default(),
+        store: store.clone(),
+        shutdown: CancellationToken::new(),
+        codex_identity: false,
+        persistence_healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    let proxy = serve(router(state)).await;
+
+    let mut response = post(
+        &proxy,
+        "/v1/responses",
+        "codex-open-stream",
+        json("responses", true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.chunk().await.unwrap().is_some());
+    timeout(Duration::from_millis(750), async {
+        loop {
+            if store
+                .stats(StatsFilter::default())
+                .is_ok_and(|report| report.event_count >= 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("terminal event must account before transport EOF");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
+
+    timeout(Duration::from_secs(4), async {
+        loop {
+            if calls.load(std::sync::atomic::Ordering::Acquire) >= 2
+                && store
+                    .stats(StatsFilter::default())
+                    .is_ok_and(|report| report.event_count >= 2)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("terminal event must schedule the configured background policy");
+
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.provider_reported_input_tokens, 13_668);
+    assert_eq!(report.provider_reported_output_tokens, 18);
+    assert_eq!(report.provider_reported_cache_read_tokens, 4_358);
+    assert!(report.background_outcomes.iter().any(|outcome| {
+        outcome.event_kind == "keep_warm"
+            && outcome.outcome == "success"
+            && outcome.event_count == 1
+    }));
+    drop(response);
 }
 
 #[tokio::test]
@@ -1863,6 +1994,9 @@ fn adapter_and_header_contracts_remain_strict() {
     );
     let wrapped = json!({"response":{"status":"completed","output":[],"usage":{"input_tokens":13,"output_tokens":2,"input_tokens_details":{"cached_tokens":5}}}});
     assert!(responses.successful_response(&wrapped));
+    assert!(responses.successful_response(
+        &json!({"response":{"status":"completed","error":null,"usage":{"input_tokens":1}}})
+    ));
     assert_eq!(
         responses
             .usage_from_json(&wrapped)

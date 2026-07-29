@@ -86,13 +86,21 @@ fn upstream_target<'a>(
         }
     }
 }
+
 pub fn router(state: ProxyState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/v1/models", get(models))
         .route("/v1/responses", post(handle))
         .route("/v1/chat/completions", post(handle))
         .route("/v1/messages", post(handle))
         .with_state(state)
+}
+
+async fn models() -> impl IntoResponse {
+    axum::Json(serde_json::json!({
+        "models": []
+    }))
 }
 
 async fn health(State(state): State<ProxyState>) -> impl IntoResponse {
@@ -132,6 +140,11 @@ pub fn forward_headers(headers: &HeaderMap) -> HeaderMap {
                 name.as_str(),
                 "x-cash-burst-session-id"
                     | "host"
+                    // Cash Burst must inspect provider-native terminal events
+                    // for accounting. Negotiating a compressed upstream body
+                    // would make those bytes opaque while the downstream
+                    // client could still decode them successfully.
+                    | "accept-encoding"
                     | "connection"
                     | "keep-alive"
                     | "proxy-authenticate"
@@ -334,10 +347,11 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
             }
         };
         if status.is_success() {
-            if let Ok(value) = serde_json::from_slice(&bytes) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 if provider.successful_response(&value) {
                     let estimate = estimates(&facts, &upstream_json);
-                    complete_success(&state, facts, provider, guard, Some(value), estimate).await;
+                    let usage = provider.usage_from_json(&value);
+                    complete_success(&state, facts, guard, usage, estimate).await;
                 }
             }
         }
@@ -355,9 +369,8 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     let completion = StreamCompletion {
         state: state.clone(),
         facts: facts.clone(),
-        provider,
         guard: Some(guard),
-        parser: SseParser::new(facts.provider, state.config.sse_partial_event_limit),
+        parser: SseParser::new(facts.provider, state.config.sse_partial_event_limit, false),
         estimate: estimates(&facts, &upstream_json),
         failed: false,
     };
@@ -377,14 +390,11 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
 async fn complete_success(
     state: &ProxyState,
     facts: RequestFacts,
-    provider: Box<dyn crate::provider::ProviderAdapter>,
     guard: crate::sessions::GenerationGuard,
-    usage: Option<serde_json::Value>,
+    usage: Option<Usage>,
     estimate: RequestEstimate,
 ) {
-    if let Some(value) = usage {
-        record(state, &facts, provider.usage_from_json(&value), estimate).await;
-    }
+    record(state, &facts, usage, estimate).await;
     let completed = guard.complete();
     schedule_checkpoint(state.clone(), facts.session_id, completed.generation).await;
 }
@@ -497,6 +507,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         facts.provider,
         provider.as_ref(),
         &state.config,
+        facts.stream,
         state.config.checkpoint_response_limit,
         false,
     )
@@ -574,7 +585,10 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         Err(_) => {
             let _ = lease.finish(None).await;
             state.persistence_healthy.store(false, Ordering::Release);
-            record_background(&state, &facts, "checkpoint", "persistence_error", None).await;
+            // The store has already rejected the activation write.  Do not
+            // enqueue a second, doomed metric write: it can consume the first
+            // writer probe that must prove recovery before another request is
+            // admitted.
         }
     }
 }
@@ -628,6 +642,7 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
         facts.provider,
         provider.as_ref(),
         &state.config,
+        facts.stream,
         state.config.response_limit,
         true,
     )
@@ -694,18 +709,20 @@ async fn consume_background_response(
     kind: crate::model::ProviderKind,
     provider: &dyn crate::provider::ProviderAdapter,
     config: &Config,
+    expect_sse: bool,
     limit: usize,
     require_usage: bool,
 ) -> Result<BackgroundResponse, BackgroundReadError> {
-    let sse = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        });
+    let sse = expect_sse
+        || response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+            });
     if !sse {
         let bytes = tokio::time::timeout(
             Duration::from_secs(config.upstream_request_timeout_secs),
@@ -732,7 +749,7 @@ async fn consume_background_response(
             }),
         };
     }
-    let mut parser = SseParser::new(kind, config.sse_partial_event_limit);
+    let mut parser = SseParser::new(kind, config.sse_partial_event_limit, true);
     let mut stream = response.bytes_stream();
     let mut total = 0usize;
     while let Some(chunk) = tokio::time::timeout(
@@ -758,11 +775,7 @@ async fn consume_background_response(
         return Err(BackgroundReadError::SchemaSse);
     }
     let body = parser.terminal_body.ok_or(BackgroundReadError::SchemaSse)?;
-    let usage = parser
-        .usage
-        .as_ref()
-        .and_then(|value| provider.usage_from_json(value))
-        .or_else(|| provider.usage_from_json(&body));
+    let usage = parser.usage.or_else(|| provider.usage_from_json(&body));
     match (require_usage, usage) {
         (true, None) => Err(BackgroundReadError::SchemaSse),
         (_, Some(usage)) => Ok(BackgroundResponse { body, usage }),
@@ -778,7 +791,7 @@ fn is_provider_error(value: &serde_json::Value) -> bool {
         .into_iter()
         .flatten()
         .any(|value| {
-            value.get("error").is_some()
+            value.get("error").is_some_and(|error| !error.is_null())
                 || matches!(
                     value.get("object").and_then(serde_json::Value::as_str),
                     Some("error")
@@ -929,15 +942,20 @@ fn response(status: reqwest::StatusCode, headers: &HeaderMap, body: Body) -> Res
 
 struct SseParser {
     buffer: Vec<u8>,
-    usage: Option<serde_json::Value>,
+    usage: Option<Usage>,
     terminal: bool,
     terminal_body: Option<serde_json::Value>,
     error: bool,
     provider: crate::model::ProviderKind,
     max_partial_event_bytes: usize,
+    retain_terminal_body: bool,
 }
 impl SseParser {
-    fn new(provider: crate::model::ProviderKind, max_partial_event_bytes: usize) -> Self {
+    fn new(
+        provider: crate::model::ProviderKind,
+        max_partial_event_bytes: usize,
+        retain_terminal_body: bool,
+    ) -> Self {
         Self {
             buffer: Vec::new(),
             usage: None,
@@ -946,6 +964,7 @@ impl SseParser {
             error: false,
             provider,
             max_partial_event_bytes,
+            retain_terminal_body,
         }
     }
     fn push(&mut self, bytes: &[u8]) -> Result<(), ()> {
@@ -1012,15 +1031,15 @@ impl SseParser {
                         };
                     if terminal {
                         self.terminal = true;
-                        // Retain the documented terminal envelope: Responses
-                        // usage lives at /response/usage for this transport.
-                        self.terminal_body = Some(value.clone());
+                        if self.retain_terminal_body {
+                            // Background checkpoint extraction needs the
+                            // bounded terminal envelope. Foreground streams
+                            // retain only normalized usage counters.
+                            self.terminal_body = Some(value.clone());
+                        }
                     }
-                    if adapter(self.provider, false)
-                        .usage_from_json(&value)
-                        .is_some()
-                    {
-                        self.usage = Some(value);
+                    if let Some(usage) = adapter(self.provider, false).usage_from_json(&value) {
+                        self.usage = Some(usage);
                     }
                 }
             }
@@ -1086,7 +1105,6 @@ fn sse_boundary(bytes: &[u8]) -> Option<usize> {
 struct StreamCompletion {
     state: ProxyState,
     facts: RequestFacts,
-    provider: Box<dyn crate::provider::ProviderAdapter>,
     guard: Option<crate::sessions::GenerationGuard>,
     parser: SseParser,
     estimate: RequestEstimate,
@@ -1095,6 +1113,22 @@ struct StreamCompletion {
 struct Tee {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
     completion: Arc<Mutex<StreamCompletion>>,
+}
+
+fn finish_stream(done: &mut StreamCompletion) {
+    if done.failed || done.parser.error || !done.parser.terminal {
+        return;
+    }
+    let Some(guard) = done.guard.take() else {
+        return;
+    };
+    let state = done.state.clone();
+    let facts = done.facts.clone();
+    let usage = done.parser.usage.take();
+    let estimate = done.estimate;
+    tokio::spawn(async move {
+        complete_success(&state, facts, guard, usage, estimate).await;
+    });
 }
 
 struct IdleStream<S> {
@@ -1153,6 +1187,11 @@ impl Stream for Tee {
                             "SSE partial event exceeds configured limit",
                         ))));
                     }
+                    // A provider-native terminal event is the success
+                    // boundary. Codex may stop polling or the upstream may
+                    // keep the SSE connection open after that event, so
+                    // waiting for transport EOF loses valid usage/accounting.
+                    finish_stream(&mut done);
                 }
                 Poll::Ready(Some(Ok(bytes)))
             }
@@ -1165,22 +1204,7 @@ impl Stream for Tee {
             }
             Poll::Ready(None) => {
                 if let Ok(mut done) = this.completion.lock() {
-                    if !done.failed && !done.parser.error && done.parser.terminal {
-                        if let Some(guard) = done.guard.take() {
-                            let state = done.state.clone();
-                            let facts = done.facts.clone();
-                            let provider = std::mem::replace(
-                                &mut done.provider,
-                                adapter(facts.provider, false),
-                            );
-                            let usage = done.parser.usage.take();
-                            let estimate = done.estimate;
-                            tokio::spawn(async move {
-                                complete_success(&state, facts, provider, guard, usage, estimate)
-                                    .await;
-                            });
-                        }
-                    }
+                    finish_stream(&mut done);
                 }
                 Poll::Ready(None)
             }
@@ -1245,29 +1269,30 @@ mod tests {
     }
     #[test]
     fn fragmented_crlf_and_eof_require_terminal_event() {
-        let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 1024);
+        let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 1024, false);
         parser.push(b"data: {\"type\":\"response.com").unwrap();
         parser.push(b"pleted\",\"usage\":{}}\r\n\r\n").unwrap();
         assert!(parser.terminal);
-        let mut truncated = SseParser::new(ProviderKind::OpenAiResponses, 1024);
+        assert!(parser.terminal_body.is_none());
+        let mut truncated = SseParser::new(ProviderKind::OpenAiResponses, 1024, false);
         truncated
             .push(b"data: {\"type\":\"response.completed\"}")
             .unwrap();
         assert!(!truncated.terminal);
-        let mut done = SseParser::new(ProviderKind::OpenAiResponses, 1024);
+        let mut done = SseParser::new(ProviderKind::OpenAiResponses, 1024, false);
         done.push(b"data: [DONE]\n\n").unwrap();
         assert!(!done.terminal);
     }
     #[test]
     fn partial_event_limit_fails_closed_without_delimiter() {
-        let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 3);
+        let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 3, false);
         assert!(parser.push(b"data").is_err());
     }
     #[test]
     fn delimited_limit_is_checked_before_event_parsing_or_copying() {
-        let mut exact = SseParser::new(ProviderKind::OpenAiResponses, 8);
+        let mut exact = SseParser::new(ProviderKind::OpenAiResponses, 8, false);
         assert!(exact.push(b"data: x\n\n").is_ok());
-        let mut giant = SseParser::new(ProviderKind::OpenAiResponses, 8);
+        let mut giant = SseParser::new(ProviderKind::OpenAiResponses, 8, false);
         for fragment in [b"data: xx".as_slice(), b"xxxxxxxx\n", b"\n"] {
             if giant.push(fragment).is_err() {
                 break;

@@ -106,7 +106,7 @@ impl ProviderAdapter for OpenAi {
     fn successful_response(&self, body: &Value) -> bool {
         let response = body.get("response");
         if [Some(body), response].into_iter().flatten().any(|value| {
-            value.get("error").is_some()
+            value.get("error").is_some_and(|error| !error.is_null())
                 || matches!(value.get("object").and_then(Value::as_str), Some("error"))
                 || matches!(
                     value.get("type").and_then(Value::as_str),
