@@ -35,8 +35,18 @@ pub struct RequestFacts {
     pub session_id: String,
     pub stream: bool,
     pub ttl_secs: u64,
-    /// Conservative local estimate; provider counters are recorded separately.
+    /// Conservative local estimates; provider counters are recorded separately.
+    /// The cacheable prefix excludes the retained recent tail and is never
+    /// treated as the whole request.
+    pub whole_request_tokens: i64,
     pub cacheable_prefix_tokens: i64,
+    /// Upper bound for a rewritten request including stable instructions,
+    /// tools/protocol items, the retained tail, and the checkpoint output cap.
+    pub estimated_compacted_input_tokens: i64,
+    /// Provider-reported total input for the completed foreground generation.
+    /// Adaptive economics require this cap; local bytes/token estimates alone
+    /// cannot establish a billable input bound.
+    pub observed_total_input_tokens: Option<i64>,
     /// Whether provider cache-creation counters can be priced exactly for this
     /// request.  Kept outside the configured profile so a custom economics
     /// profile cannot erase a mixed-TTL fail-closed determination.
@@ -44,6 +54,13 @@ pub struct RequestFacts {
     pub profile: ModelProfile,
     pub canonical: serde_json::Value,
     pub recent_turns: usize,
+    /// Hash-only identity of the full client transcript that produced this
+    /// generation. The canonical payload may later be replaced with the exact
+    /// rewritten payload sent upstream, but this lineage must not change.
+    pub source_lineage: SourceLineage,
+    /// Evaluation replays are allowed only when the adapter can prove the
+    /// request is stateless and has no tool side effects.
+    pub keep_warm_safe: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelProfile {
@@ -81,6 +98,12 @@ pub struct ModelProfile {
 pub struct ActiveCheckpoint {
     pub generation: u64,
     pub value: Checkpoint,
+    pub source_lineage: SourceLineage,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLineage {
+    pub digest: [u8; 32],
+    pub item_count: usize,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

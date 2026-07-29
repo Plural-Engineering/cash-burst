@@ -1,6 +1,6 @@
 //! Loopback reverse proxy. Streaming bodies are forwarded byte-for-byte.
 use crate::{
-    checkpoint::{checkpoint_cost_micro_usd, economic_decision, validate},
+    checkpoint::{checkpoint_cost_micro_usd, request_economic_decision, validate},
     config::{CompactionPolicy, Config},
     model::{RequestFacts, Usage},
     provider::{adapter, kind_for_path},
@@ -229,6 +229,9 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     };
     facts.profile.cache_write_price_known &= facts.cache_write_price_known;
     facts.recent_turns = state.config.recent_turns;
+    if let Err(error) = provider.refresh_estimates(&mut facts) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
     state.scheduler.cancel(&facts.session_id).await;
     if !state.persistence_healthy.load(Ordering::Acquire) {
         if state.store.writer_probe_async().await.is_ok() {
@@ -265,7 +268,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     } else {
         recovered
     };
-    let guard = match state
+    let mut guard = match state
         .sessions
         .begin(
             facts.session_id.clone(),
@@ -294,6 +297,19 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     // Parsing is only for inspection.  An unrewritten client request must
     // retain its exact bytes (whitespace, key ordering, and numeric spelling).
     let rewritten = guard.active_checkpoint().is_some();
+    if rewritten {
+        let mut forwarded_facts = facts.clone();
+        forwarded_facts.canonical = upstream_json.clone();
+        if provider.refresh_estimates(&mut forwarded_facts).is_err()
+            || guard.set_forwarded_facts(forwarded_facts).is_err()
+        {
+            return (
+                StatusCode::CONFLICT,
+                "rewritten request state cannot be retained safely",
+            )
+                .into_response();
+        }
+    }
     let upstream_body = if !rewritten {
         body
     } else {
@@ -391,13 +407,27 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
 async fn complete_success(
     state: &ProxyState,
     facts: RequestFacts,
-    guard: crate::sessions::GenerationGuard,
+    mut guard: crate::sessions::GenerationGuard,
     usage: Option<Usage>,
     estimate: RequestEstimate,
 ) {
+    if let Some(total) = usage.as_ref().and_then(observed_total_input_tokens) {
+        let _ = guard.set_observed_total_input_tokens(total);
+    }
     record(state, &facts, usage, estimate).await;
     let completed = guard.complete();
     schedule_checkpoint(state.clone(), facts.session_id, completed.generation).await;
+}
+
+fn observed_total_input_tokens(usage: &Usage) -> Option<i64> {
+    let total = match usage.pricing_semantics {
+        crate::model::UsagePricingSemantics::OpenAiInputIncludesCacheSubsets => usage.input_tokens,
+        crate::model::UsagePricingSemantics::Disjoint => usage
+            .input_tokens
+            .checked_add(usage.cache_read_tokens)?
+            .checked_add(usage.cache_write_tokens)?,
+    };
+    (total > 0).then_some(total)
 }
 async fn schedule_checkpoint(state: ProxyState, id: String, generation: u64) {
     if matches!(state.config.compaction_policy, CompactionPolicy::None) {
@@ -440,14 +470,22 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         return;
     };
     if matches!(state.config.compaction_policy, CompactionPolicy::KeepWarm) {
-        // Deliberately synthetic and evaluation-only.  It is never selected by
-        // the production default, is charged as its own metric event, and does
-        // not create a checkpoint or alter the task conversation.
+        if !facts.keep_warm_safe {
+            record_background(&state, &facts, "keep_warm", "unsafe_stateful_skip", None).await;
+            return;
+        }
+        // Deliberately synthetic and evaluation-only. The adapter has proved
+        // this payload is non-persistent and tool-free; other requests are
+        // skipped rather than described as side-effect-free.
         keep_warm_once(&state, &facts, headers).await;
         return;
     }
+    if facts.source_lineage.item_count == 0 {
+        record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+        return;
+    }
     let profile = &facts.profile;
-    let economic_estimate = economic_decision(facts.cacheable_prefix_tokens, profile);
+    let economic_estimate = request_economic_decision(&facts);
     if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
         let Some(decision) = economic_estimate.as_ref() else {
             record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
@@ -530,22 +568,44 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
             return record_background(&state, &facts, "checkpoint", "provider_error", None).await;
         }
     };
+    let terminal_usage = response_json.usage.clone();
     let provider_checkpoint = match provider.checkpoint_from_json(&response_json.body) {
         Ok(v) => v,
         Err(_) => {
-            return record_background(&state, &facts, "checkpoint", "schema_error_sse", None).await;
+            return record_background(
+                &state,
+                &facts,
+                "checkpoint",
+                checkpoint_schema_outcome(response_json.streamed),
+                terminal_usage,
+            )
+            .await;
         }
     };
     let checkpoint_bytes = match serde_json::to_vec(&provider_checkpoint) {
         Ok(v) => v,
         Err(_) => {
-            return record_background(&state, &facts, "checkpoint", "schema_error_sse", None).await;
+            return record_background(
+                &state,
+                &facts,
+                "checkpoint",
+                checkpoint_schema_outcome(response_json.streamed),
+                terminal_usage,
+            )
+            .await;
         }
     };
     let checkpoint = match validate(&checkpoint_bytes, 64 * 1024, 8 * 1024) {
         Ok(v) => v,
         Err(_) => {
-            return record_background(&state, &facts, "checkpoint", "schema_error_sse", None).await;
+            return record_background(
+                &state,
+                &facts,
+                "checkpoint",
+                checkpoint_schema_outcome(response_json.streamed),
+                terminal_usage,
+            )
+            .await;
         }
     };
     let usage = response_json.usage;
@@ -586,8 +646,11 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         model: lease.facts().model.clone(),
         generation,
         created_at,
-        expires_at: created_at.saturating_add(i64::try_from(facts.ttl_secs).unwrap_or(i64::MAX)),
+        expires_at: created_at.saturating_add(
+            i64::try_from(state.config.checkpoint_retention_secs).unwrap_or(i64::MAX),
+        ),
         checkpoint,
+        source_lineage: facts.source_lineage.clone(),
         provenance: format!("{}:provider_structured_json", profile.name),
     };
     match state
@@ -692,6 +755,14 @@ fn status_outcome(status: reqwest::StatusCode) -> &'static str {
     }
 }
 
+fn checkpoint_schema_outcome(stream: bool) -> &'static str {
+    if stream {
+        "schema_error_sse"
+    } else {
+        "schema_error_json"
+    }
+}
+
 async fn record_background(
     state: &ProxyState,
     facts: &RequestFacts,
@@ -699,14 +770,23 @@ async fn record_background(
     outcome: &str,
     usage: Option<Usage>,
 ) {
-    let counting_method = if usage.is_some() {
-        "provider_reported_usage; background_operation"
-    } else {
-        "usage_unavailable; background_operation"
+    let (cost, counting_method) = match usage.as_ref() {
+        Some(usage) => match checkpoint_cost_micro_usd(usage, &facts.profile) {
+            Some(cost) => (
+                cost,
+                "provider_reported_usage+configured_pricing; background_operation",
+            ),
+            None => (
+                0,
+                "provider_reported_usage; pricing_unavailable; background_operation",
+            ),
+        },
+        None => (0, "usage_unavailable; background_operation"),
     };
     let mut event = MetricEvent::from_usage(facts, usage.unwrap_or_default());
     event.event_kind = kind.into();
     event.outcome = outcome.into();
+    event.checkpoint_cost_micro_usd = cost;
     event.counting_method = counting_method.into();
     event.pricing_profile_version = facts.profile.name.clone();
     if state.store.record_usage_async(event).await.is_err() {
@@ -726,6 +806,7 @@ enum BackgroundReadError {
 struct BackgroundResponse {
     body: serde_json::Value,
     usage: Option<Usage>,
+    streamed: bool,
 }
 
 async fn consume_background_response(
@@ -769,10 +850,12 @@ async fn consume_background_response(
             (_, Some(usage)) => Ok(BackgroundResponse {
                 body: value,
                 usage: Some(usage),
+                streamed: false,
             }),
             (false, None) => Ok(BackgroundResponse {
                 body: value,
                 usage: None,
+                streamed: false,
             }),
         };
     }
@@ -808,8 +891,13 @@ async fn consume_background_response(
         (_, Some(usage)) => Ok(BackgroundResponse {
             body,
             usage: Some(usage),
+            streamed: true,
         }),
-        (false, None) => Ok(BackgroundResponse { body, usage: None }),
+        (false, None) => Ok(BackgroundResponse {
+            body,
+            usage: None,
+            streamed: true,
+        }),
     }
 }
 
@@ -1340,11 +1428,19 @@ mod tests {
             session_id: "opaque".into(),
             stream: false,
             ttl_secs: 1800,
+            whole_request_tokens: 300_000,
             cacheable_prefix_tokens: 300_000,
+            estimated_compacted_input_tokens: 2048,
+            observed_total_input_tokens: Some(300_000),
             cache_write_price_known: true,
             profile,
             canonical: serde_json::json!({"input": "x".repeat(900_000)}),
             recent_turns: 2,
+            source_lineage: crate::model::SourceLineage {
+                digest: [1; 32],
+                item_count: 1,
+            },
+            keep_warm_safe: false,
         };
         let compact = estimates(&facts, &serde_json::json!({"input":"summary"}));
         assert!(compact.original > compact.forwarded);

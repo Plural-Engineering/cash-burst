@@ -6,7 +6,7 @@ pub mod metrics;
 
 use crate::{
     checkpoint,
-    model::{ActiveCheckpoint, Checkpoint},
+    model::{ActiveCheckpoint, Checkpoint, SourceLineage},
     store::metrics::{
         BackgroundOutcome, CheckpointOutcome, MetricEvent, ProviderModelStats, SessionStats,
         StatsFilter, StatsReport,
@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const DEFAULT_RETENTION_DAYS: i64 = 90;
 const DEFAULT_QUEUE_CAPACITY: usize = 128;
 const PRUNE_BATCH: usize = 256;
@@ -56,6 +56,7 @@ pub struct CheckpointActivation {
     pub created_at: i64,
     pub expires_at: i64,
     pub checkpoint: Checkpoint,
+    pub source_lineage: SourceLineage,
     pub provenance: String,
 }
 
@@ -76,7 +77,17 @@ pub struct RecoveredCheckpoint {
     pub model: String,
     pub provenance: String,
 }
-type StoredCheckpoint = (String, String, Vec<u8>, Vec<u8>, Vec<u8>, String);
+type StoredCheckpoint = (
+    String,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    i64,
+    String,
+);
+type ExistingCheckpoint = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
 
 enum Command {
     Record(Box<MetricEvent>, mpsc::Sender<Result<(), String>>),
@@ -200,6 +211,7 @@ impl Store {
             || activation.model.is_empty()
             || activation.provenance.is_empty()
             || activation.expires_at < activation.created_at
+            || activation.source_lineage.item_count == 0
         {
             return Err("invalid checkpoint activation metadata".into());
         }
@@ -210,11 +222,13 @@ impl Store {
         event.session_id = Some(activation.session_id.clone());
         event.event_kind = "checkpoint".into();
         self.call(|reply| {
+            let checkpoint_hash =
+                checkpoint_integrity(&checkpoint_bytes, &activation.source_lineage);
             Command::Activate(Box::new(ActivationCommand {
                 activation,
                 event,
                 bytes: checkpoint_bytes.clone(),
-                checkpoint_hash: blake3::hash(&checkpoint_bytes),
+                checkpoint_hash,
                 reply,
             }))
         })
@@ -243,14 +257,23 @@ impl Store {
         let conn = self.read_connection()?;
         let row: Option<StoredCheckpoint> = conn
             .query_row(
-                "SELECT provider,model,generation,checkpoint_json,checkpoint_hash,provenance FROM checkpoints WHERE session_hash=?1 AND expires_at>=?2",
+                "SELECT provider,model,generation,checkpoint_json,checkpoint_hash,source_hash,source_items,provenance FROM checkpoints WHERE session_hash=?1 AND expires_at>=?2",
                 params![hash.as_bytes(), request.now],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
             )
             .optional()
             .map_err(|_| "persistence read failed")?;
         row.map(
-            |(provider, model, generation, bytes, stored_hash, provenance)| {
+            |(
+                provider,
+                model,
+                generation,
+                bytes,
+                stored_hash,
+                source_hash,
+                source_items,
+                provenance,
+            )| {
                 if provider != request.provider || model != request.model {
                     return Err("stored checkpoint provider/model mismatch".into());
                 }
@@ -261,7 +284,22 @@ impl Store {
                     .map_err(|_| "stored checkpoint corrupted".to_owned())?;
                 if provenance.is_empty()
                     || stored_hash.len() != blake3::OUT_LEN
-                    || stored_hash.as_slice() != blake3::hash(&bytes).as_bytes()
+                    || source_hash.len() != blake3::OUT_LEN
+                    || source_items <= 0
+                {
+                    return Err("stored checkpoint integrity invalid".into());
+                }
+                let source_digest: [u8; blake3::OUT_LEN] = source_hash
+                    .try_into()
+                    .map_err(|_| "stored checkpoint integrity invalid")?;
+                let source_items = usize::try_from(source_items)
+                    .map_err(|_| "stored checkpoint integrity invalid")?;
+                let source_lineage = SourceLineage {
+                    digest: source_digest,
+                    item_count: source_items,
+                };
+                if stored_hash.as_slice()
+                    != checkpoint_integrity(&bytes, &source_lineage).as_bytes()
                 {
                     return Err("stored checkpoint integrity invalid".into());
                 }
@@ -269,6 +307,7 @@ impl Store {
                     checkpoint: ActiveCheckpoint {
                         generation: u64::from_be_bytes(generation),
                         value,
+                        source_lineage,
                     },
                     provider,
                     model,
@@ -351,6 +390,19 @@ impl Store {
     }
 }
 
+fn checkpoint_integrity(bytes: &[u8], source_lineage: &SourceLineage) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cash-burst/checkpoint-integrity/v1\0");
+    hasher.update(source_lineage.digest.as_slice());
+    hasher.update(
+        &u64::try_from(source_lineage.item_count)
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
 fn writer_loop(
     mut conn: Connection,
     receiver: mpsc::Receiver<Command>,
@@ -394,7 +446,7 @@ fn writer_loop(
             }
             Command::Prune(now, reply) => {
                 let cutoff = now.saturating_sub(retention_days.saturating_mul(86_400));
-                let _ = reply.send(prune_events(&mut conn, cutoff));
+                let _ = reply.send(prune_events(&mut conn, cutoff, now));
             }
             Command::Probe(reply) => {
                 let result = if injected_failure {
@@ -417,10 +469,15 @@ fn writer_loop(
     }
 }
 
-fn prune_events(conn: &mut Connection, cutoff: i64) -> Result<usize, String> {
+fn prune_events(conn: &mut Connection, cutoff: i64, now: i64) -> Result<usize, String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| "retention prune failed")?;
+    tx.execute(
+        "DELETE FROM checkpoints WHERE expires_at < ?1",
+        params![now],
+    )
+    .map_err(|_| "retention prune failed")?;
     let batch = "SELECT id FROM metric_events WHERE timestamp < ?1 ORDER BY id LIMIT ?2";
     tx.execute(
         &format!(
@@ -444,6 +501,13 @@ fn write_event(conn: &mut Connection, hash: &Hash, event: &MetricEvent) -> Resul
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| "persistence busy")?;
+    // A successful foreground ledger write also bounds durable checkpoint
+    // storage. Expired summaries are never needed for accounting rollups.
+    tx.execute(
+        "DELETE FROM checkpoints WHERE expires_at < ?1",
+        params![event.timestamp],
+    )
+    .map_err(|_| "persistence write failed")?;
     insert_event_and_rollups(&tx, hash, event)?;
     tx.commit().map_err(|_| "persistence write failed".into())
 }
@@ -459,21 +523,24 @@ fn write_activation(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| "persistence busy")?;
     let generation = activation.generation.to_be_bytes();
-    let changed = tx.execute("INSERT INTO checkpoints(session_hash,provider,model,generation,created_at,expires_at,checkpoint_json,checkpoint_hash,provenance) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(session_hash) DO UPDATE SET provider=excluded.provider,model=excluded.model,generation=excluded.generation,created_at=excluded.created_at,expires_at=excluded.expires_at,checkpoint_json=excluded.checkpoint_json,checkpoint_hash=excluded.checkpoint_hash,provenance=excluded.provenance WHERE excluded.generation > checkpoints.generation", params![hash.as_bytes(), activation.provider, activation.model, generation.as_slice(), activation.created_at, activation.expires_at, bytes, checkpoint_hash.as_bytes(), activation.provenance]).map_err(|_| "checkpoint persistence failed")?;
+    let source_items = i64::try_from(activation.source_lineage.item_count)
+        .map_err(|_| "checkpoint source lineage too large")?;
+    let changed = tx.execute("INSERT INTO checkpoints(session_hash,provider,model,generation,created_at,expires_at,checkpoint_json,checkpoint_hash,source_hash,source_items,provenance) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(session_hash) DO UPDATE SET provider=excluded.provider,model=excluded.model,generation=excluded.generation,created_at=excluded.created_at,expires_at=excluded.expires_at,checkpoint_json=excluded.checkpoint_json,checkpoint_hash=excluded.checkpoint_hash,source_hash=excluded.source_hash,source_items=excluded.source_items,provenance=excluded.provenance WHERE excluded.generation > checkpoints.generation", params![hash.as_bytes(), activation.provider, activation.model, generation.as_slice(), activation.created_at, activation.expires_at, bytes, checkpoint_hash.as_bytes(), activation.source_lineage.digest.as_slice(), source_items, activation.provenance]).map_err(|_| "checkpoint persistence failed")?;
     if changed == 0 {
-        let existing: Option<(Vec<u8>, Vec<u8>)> = tx
+        let existing: Option<ExistingCheckpoint> = tx
             .query_row(
-                "SELECT generation,checkpoint_hash FROM checkpoints WHERE session_hash=?1",
+                "SELECT generation,checkpoint_hash,source_hash,source_items FROM checkpoints WHERE session_hash=?1",
                 params![hash.as_bytes()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(|_| "checkpoint persistence failed")?;
-        if matches!(existing, Some((ref existing_generation, ref existing_hash)) if existing_generation == &generation && existing_hash == checkpoint_hash.as_bytes())
+        if matches!(existing, Some((ref existing_generation, ref existing_hash, ref existing_source, existing_items)) if existing_generation == &generation && existing_hash == checkpoint_hash.as_bytes() && existing_source == activation.source_lineage.digest.as_slice() && existing_items == source_items)
         {
             return Ok(ActiveCheckpoint {
                 generation: activation.generation,
                 value: activation.checkpoint,
+                source_lineage: activation.source_lineage,
             });
         }
         return Err("stale checkpoint activation".into());
@@ -483,6 +550,7 @@ fn write_activation(
     Ok(ActiveCheckpoint {
         generation: activation.generation,
         value: activation.checkpoint,
+        source_lineage: activation.source_lineage,
     })
 }
 
@@ -532,7 +600,7 @@ fn migrate(conn: &Connection) -> Result<(), String> {
                 conn.execute_batch("ALTER TABLE metric_events RENAME TO metric_events_v0;")
                     .map_err(|_| "persistence migration failed")?;
             }
-            conn.execute_batch("CREATE TABLE IF NOT EXISTS checkpoints(session_hash BLOB PRIMARY KEY NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, generation BLOB NOT NULL CHECK(length(generation)=8), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, checkpoint_json BLOB NOT NULL, checkpoint_hash BLOB NOT NULL, provenance TEXT NOT NULL);
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS checkpoints(session_hash BLOB PRIMARY KEY NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, generation BLOB NOT NULL CHECK(length(generation)=8), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, checkpoint_json BLOB NOT NULL, checkpoint_hash BLOB NOT NULL, source_hash BLOB NOT NULL CHECK(length(source_hash)=32), source_items INTEGER NOT NULL CHECK(source_items>0), provenance TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS metric_events(id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, session_hash BLOB NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, uncompacted_tokens INTEGER NOT NULL, forwarded_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, counting_method TEXT NOT NULL, pricing_profile TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS session_rollups(session_hash BLOB PRIMARY KEY NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS daily_rollups(day INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, event_kind TEXT NOT NULL, outcome TEXT NOT NULL, event_count INTEGER NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, avoided_tokens INTEGER NOT NULL, checkpoint_cost INTEGER NOT NULL, gross_savings INTEGER NOT NULL, net_savings INTEGER NOT NULL, PRIMARY KEY(day,provider,model,event_kind,outcome));
@@ -596,7 +664,18 @@ CREATE INDEX IF NOT EXISTS metric_events_provider_model_idx ON metric_events(pro
                     .map_err(|_| "persistence migration failed")?;
             }
         }
-        conn.execute_batch("PRAGMA user_version=4; COMMIT;")
+        if version < 5 && !table_has_column(conn, "checkpoints", "source_hash") {
+            // Legacy summaries were not bound to a source transcript. They
+            // cannot be upgraded safely, so invalidate only those summaries
+            // while retaining the metrics ledger and rollups.
+            conn.execute_batch(
+                "ALTER TABLE checkpoints RENAME TO checkpoints_without_lineage;
+CREATE TABLE checkpoints(session_hash BLOB PRIMARY KEY NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, generation BLOB NOT NULL CHECK(length(generation)=8), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, checkpoint_json BLOB NOT NULL, checkpoint_hash BLOB NOT NULL, source_hash BLOB NOT NULL CHECK(length(source_hash)=32), source_items INTEGER NOT NULL CHECK(source_items>0), provenance TEXT NOT NULL);
+DROP TABLE checkpoints_without_lineage;",
+            )
+            .map_err(|_| "persistence migration failed")?;
+        }
+        conn.execute_batch("PRAGMA user_version=5; COMMIT;")
             .map_err(|_| "persistence migration failed")?;
         Ok(())
     })();

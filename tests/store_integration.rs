@@ -34,6 +34,13 @@ fn checkpoint() -> Checkpoint {
         recent_context: "recent".into(),
     }
 }
+fn lineage() -> cash_burst::model::SourceLineage {
+    cash_burst::provider::source_lineage(
+        ProviderKind::OpenAiChat,
+        &serde_json::json!({"messages":[{"role":"user","content":"base"}]}),
+    )
+    .unwrap()
+}
 
 fn recover(
     store: &Store,
@@ -53,13 +60,20 @@ fn recover(
 }
 
 fn facts(session_id: &str) -> RequestFacts {
+    let canonical = serde_json::json!({"messages":[
+        {"role":"user","content":"base"},
+        {"role":"assistant","content":"extension"}
+    ]});
     RequestFacts {
         provider: ProviderKind::OpenAiChat,
         model: "gpt-test".into(),
         session_id: session_id.into(),
         stream: false,
         ttl_secs: 60,
+        whole_request_tokens: 1,
         cacheable_prefix_tokens: 0,
+        estimated_compacted_input_tokens: 1,
+        observed_total_input_tokens: Some(1),
         cache_write_price_known: true,
         profile: ModelProfile {
             name: "openai".into(),
@@ -80,8 +94,17 @@ fn facts(session_id: &str) -> RequestFacts {
             required_savings_micro_usd: 0,
             safety_margin_micro_usd: 0,
         },
-        canonical: serde_json::json!({}),
+        canonical,
         recent_turns: 0,
+        source_lineage: cash_burst::provider::source_lineage(
+            ProviderKind::OpenAiChat,
+            &serde_json::json!({"messages":[
+                {"role":"user","content":"base"},
+                {"role":"assistant","content":"extension"}
+            ]}),
+        )
+        .unwrap(),
+        keep_warm_safe: false,
     }
 }
 
@@ -98,7 +121,61 @@ fn migrations_are_idempotent_and_wal_state_reopens() {
     assert_eq!(
         conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        4
+        5
+    );
+}
+
+#[test]
+fn v4_migration_invalidates_unbound_checkpoints_but_preserves_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.sqlite");
+    let key = [23; 32];
+    let store = Store::open_with_key(&path, key).unwrap();
+    store
+        .activate_checkpoint(
+            CheckpointActivation {
+                session_id: "legacy-lineage".into(),
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                generation: 1,
+                created_at: 1,
+                expires_at: 100,
+                checkpoint: checkpoint(),
+                source_lineage: lineage(),
+                provenance: "legacy".into(),
+            },
+            event("legacy-lineage", 1),
+        )
+        .unwrap();
+    store.close_writer().unwrap();
+    drop(store);
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE checkpoints_v4(session_hash BLOB PRIMARY KEY NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL,generation BLOB NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,checkpoint_json BLOB NOT NULL,checkpoint_hash BLOB NOT NULL,provenance TEXT NOT NULL);
+INSERT INTO checkpoints_v4 SELECT session_hash,provider,model,generation,created_at,expires_at,checkpoint_json,checkpoint_hash,provenance FROM checkpoints;
+DROP TABLE checkpoints;
+ALTER TABLE checkpoints_v4 RENAME TO checkpoints;
+PRAGMA user_version=4;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let reopened = Store::open_with_key(&path, key).unwrap();
+    assert_eq!(
+        reopened.stats(StatsFilter::default()).unwrap().event_count,
+        1
+    );
+    assert!(
+        recover(&reopened, "legacy-lineage", "openai", "gpt-test", 2).is_none(),
+        "a summary without a persisted source fingerprint must fail closed"
+    );
+    assert_eq!(
+        Connection::open(&path)
+            .unwrap()
+            .query_row::<i64, _, _>("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap(),
+        5
     );
 }
 
@@ -186,7 +263,7 @@ fn filters_and_exact_integer_cost_accounting_work() {
 }
 
 #[test]
-fn activation_is_atomic_and_survives_restart() {
+fn activation_is_atomic_and_survives_restart_beyond_provider_ttl() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metrics.sqlite");
     let key = [4; 32];
@@ -197,8 +274,9 @@ fn activation_is_atomic_and_survives_restart() {
         model: "gpt-test".into(),
         generation: 8,
         created_at: 10,
-        expires_at: 1000,
+        expires_at: 604_810,
         checkpoint: checkpoint(),
+        source_lineage: lineage(),
         provenance: "opaque-operation-hash".into(),
     };
     let active = store
@@ -227,7 +305,24 @@ fn activation_is_atomic_and_survives_restart() {
             .generation,
         8
     );
-    assert!(recover(&reopened, "restartable", "openai", "gpt-test", 1001).is_none());
+    let after_provider_ttl =
+        recover(&reopened, "restartable", "openai", "gpt-test", 1_811).unwrap();
+    assert_eq!(after_provider_ttl.checkpoint.source_lineage, lineage());
+    assert!(
+        recover(&reopened, "restartable", "openai", "gpt-test", 604_811).is_none(),
+        "bounded local retention must eventually expire"
+    );
+    reopened
+        .record_usage(event("cleanup-trigger", 604_812))
+        .unwrap();
+    assert_eq!(
+        Connection::open(&path)
+            .unwrap()
+            .query_row::<i64, _, _>("SELECT count(*) FROM checkpoints", [], |row| row.get(0))
+            .unwrap(),
+        0,
+        "later local activity must physically prune expired checkpoint rows"
+    );
 }
 
 #[test]
@@ -241,6 +336,7 @@ fn checkpoint_generation_is_compare_and_set_and_equal_retries_are_idempotent() {
         created_at: 1,
         expires_at: 10,
         checkpoint: checkpoint(),
+        source_lineage: lineage(),
         provenance: "p".into(),
     };
     store
@@ -280,6 +376,7 @@ fn checkpoint_generations_use_unsigned_lexicographic_blobs() {
             recent_context: context.into(),
             ..checkpoint()
         },
+        source_lineage: lineage(),
         provenance: "p".into(),
     };
     store
@@ -316,6 +413,7 @@ fn corrupted_checkpoint_fails_closed() {
         created_at: 1,
         expires_at: 10,
         checkpoint: checkpoint(),
+        source_lineage: lineage(),
         provenance: "p".into(),
     };
     store
@@ -351,6 +449,7 @@ fn recovery_requires_exact_provider_and_model_and_returns_provenance() {
                 created_at: 1,
                 expires_at: 10,
                 checkpoint: checkpoint(),
+                source_lineage: lineage(),
                 provenance: "provider-structured-json".into(),
             },
             event("shared", 1),
@@ -369,6 +468,7 @@ fn recovery_requires_exact_provider_and_model_and_returns_provenance() {
                 created_at: 1,
                 expires_at: 10,
                 checkpoint: checkpoint(),
+                source_lineage: lineage(),
                 provenance: "provider-structured-json".into(),
             },
             event("anthropic-session", 1),
@@ -403,6 +503,7 @@ fn recovery_rejects_tampered_hash_and_secret_bearing_json() {
         created_at: 1,
         expires_at: 10,
         checkpoint: checkpoint(),
+        source_lineage: lineage(),
         provenance: "p".into(),
     };
     store
@@ -443,6 +544,23 @@ fn recovery_rejects_tampered_hash_and_secret_bearing_json() {
             .unwrap_err(),
         "stored checkpoint corrupted"
     );
+    let clean = serde_json::to_vec(&checkpoint()).unwrap();
+    conn.execute(
+        "UPDATE checkpoints SET checkpoint_json=?1, checkpoint_hash=?2, source_hash=zeroblob(32)",
+        rusqlite::params![&clean, blake3::hash(&clean).as_bytes()],
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "tampered".into(),
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                now: 2
+            })
+            .unwrap_err(),
+        "stored checkpoint integrity invalid"
+    );
 }
 
 #[tokio::test]
@@ -458,6 +576,7 @@ async fn recovery_seeds_next_generation_after_restart_and_rejects_u64_max() {
                 created_at: 1,
                 expires_at: 10,
                 checkpoint: checkpoint(),
+                source_lineage: lineage(),
                 provenance: "p".into(),
             },
             event("restart", 1),
@@ -497,6 +616,7 @@ async fn recovery_seeds_next_generation_after_restart_and_rejects_u64_max() {
                 created_at: 1,
                 expires_at: 10,
                 checkpoint: checkpoint(),
+                source_lineage: lineage(),
                 provenance: "p".into(),
             },
             event("max", 1),
@@ -524,6 +644,7 @@ async fn concurrent_first_recoveries_serialize_generation_assignment() {
     let recovered = cash_burst::model::ActiveCheckpoint {
         generation: 8,
         value: checkpoint(),
+        source_lineage: lineage(),
     };
     let one = {
         let registry = registry.clone();
@@ -587,7 +708,7 @@ fn failed_v1_migration_rolls_back_and_reopens_after_repair() {
             .unwrap()
             .query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        4
+        5
     );
 }
 
@@ -703,6 +824,7 @@ fn invalid_activation_rolls_back_without_event_or_checkpoint() {
         created_at: 1,
         expires_at: 2,
         checkpoint: bad,
+        source_lineage: lineage(),
         provenance: "p".into(),
     };
     assert!(
@@ -890,7 +1012,7 @@ fn v3_mixed_negative_and_nonnegative_rollups_rebuild_exactly_and_reopen() {
     assert_eq!(
         conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        4
+        5
     );
     drop(conn);
 

@@ -133,6 +133,8 @@ const fn default_checkpoint_cache_write_tokens() -> i64 {
 const fn default_compacted_input_tokens() -> i64 {
     2048
 }
+const DEFAULT_CHECKPOINT_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+const MAX_CHECKPOINT_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: String,
@@ -144,6 +146,9 @@ pub struct Config {
     pub max_session_bytes: usize,
     pub openai_ttl_secs: u64,
     pub anthropic_ttl_secs: u64,
+    /// Validated summaries outlive the transient provider cache and remain
+    /// local for a bounded recovery window.
+    pub checkpoint_retention_secs: u64,
     pub openai_url: String,
     pub chatgpt_codex_url: String,
     pub anthropic_url: String,
@@ -178,6 +183,7 @@ impl Default for Config {
             max_session_bytes: 8 * 1024 * 1024,
             openai_ttl_secs: 1800,
             anthropic_ttl_secs: 300,
+            checkpoint_retention_secs: DEFAULT_CHECKPOINT_RETENTION_SECS,
             openai_url: "https://api.openai.com".into(),
             chatgpt_codex_url: "https://chatgpt.com/backend-api/codex".into(),
             anthropic_url: "https://api.anthropic.com".into(),
@@ -201,7 +207,7 @@ impl Config {
     pub fn fingerprint(&self) -> String {
         blake3::hash(
             format!(
-                "{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}",
+                "{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{:?}",
                 self.listen,
                 self.state_dir.display(),
                 self.openai_url,
@@ -211,6 +217,7 @@ impl Config {
                 self.allow_private_upstreams,
                 self.max_sessions,
                 self.max_session_bytes,
+                self.checkpoint_retention_secs,
                 self.compaction_policy,
             )
             .as_bytes(),
@@ -255,6 +262,13 @@ impl Config {
         {
             return Err("TTL must exceed safety margin".into());
         };
+        if self.checkpoint_retention_secs <= self.openai_ttl_secs.max(self.anthropic_ttl_secs)
+            || self.checkpoint_retention_secs > MAX_CHECKPOINT_RETENTION_SECS
+        {
+            return Err(
+                "checkpoint retention must outlive provider TTLs and be at most 30 days".into(),
+            );
+        }
         for upstream in [
             &self.openai_url,
             &self.chatgpt_codex_url,
@@ -340,6 +354,11 @@ safety_margin_micro_usd = 1
         assert!(config.validate().is_ok());
         config.max_sessions = 0;
         assert!(config.validate().is_err());
+        let mut retention = Config::default();
+        retention.checkpoint_retention_secs = retention.openai_ttl_secs;
+        assert!(retention.validate().is_err());
+        retention.checkpoint_retention_secs = 31 * 24 * 60 * 60;
+        assert!(retention.validate().is_err());
 
         for address in [
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -418,6 +437,7 @@ struct FileConfig {
     max_session_bytes: Option<usize>,
     openai_ttl_secs: Option<u64>,
     anthropic_ttl_secs: Option<u64>,
+    checkpoint_retention_secs: Option<u64>,
     openai_url: Option<String>,
     chatgpt_codex_url: Option<String>,
     anthropic_url: Option<String>,
@@ -469,6 +489,9 @@ impl Config {
                 c.anthropic_ttl_secs = v;
                 c.anthropic_ttl_explicit = true;
             }
+            if let Some(v) = f.checkpoint_retention_secs {
+                c.checkpoint_retention_secs = v;
+            }
             if let Some(v) = f.openai_url {
                 c.openai_url = v;
             }
@@ -513,6 +536,11 @@ impl Config {
         }
         if let Ok(v) = std::env::var("CASH_BURST_LISTEN") {
             c.listen = v;
+        }
+        if let Ok(value) = std::env::var("CASH_BURST_CHECKPOINT_RETENTION_SECS") {
+            c.checkpoint_retention_secs = value
+                .parse()
+                .map_err(|_| "CASH_BURST_CHECKPOINT_RETENTION_SECS must be an unsigned integer")?;
         }
         for (name, target) in [
             ("CASH_BURST_OPENAI_TTL_SECS", &mut c.openai_ttl_secs),

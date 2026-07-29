@@ -1,5 +1,6 @@
 use crate::model::{
-    Checkpoint, ModelProfile, ProviderKind, RequestFacts, Usage, UsagePricingSemantics,
+    Checkpoint, ModelProfile, ProviderKind, RequestFacts, SourceLineage, Usage,
+    UsagePricingSemantics,
 };
 use http::HeaderMap;
 use serde_json::Value;
@@ -35,6 +36,112 @@ pub trait ProviderAdapter: Send + Sync {
         checkpoint: &Checkpoint,
     ) -> Result<Value, String>;
     fn checkpoint_from_json(&self, body: &Value) -> Result<Checkpoint, String>;
+    fn keep_warm_safe(&self, _body: &Value) -> bool {
+        false
+    }
+    fn refresh_estimates(&self, facts: &mut RequestFacts) -> Result<(), String> {
+        let items = conversation_items(facts.provider, &facts.canonical)?;
+        facts.whole_request_tokens = estimated_tokens(&facts.canonical);
+        let compactable = items.len().saturating_sub(facts.recent_turns);
+        facts.cacheable_prefix_tokens = if compactable == 0 {
+            0
+        } else {
+            estimated_tokens(&lineage_payload(
+                facts.provider,
+                &facts.canonical,
+                compactable,
+            )?)
+        };
+        let empty = Checkpoint {
+            facts: Vec::new(),
+            decisions: Vec::new(),
+            constraints: Vec::new(),
+            open_tasks: Vec::new(),
+            artifacts: Vec::new(),
+            recent_context: String::new(),
+        };
+        facts.estimated_compacted_input_tokens = self
+            .rewrite_request(facts, &empty)
+            .ok()
+            .map(|rewritten| {
+                estimated_tokens(&rewritten)
+                    .saturating_add(facts.profile.expected_output_tokens)
+                    .saturating_add(256)
+            })
+            // If the shape cannot be safely rewritten, make adaptive
+            // compaction uneconomic instead of guessing a small payload.
+            .unwrap_or_else(|| {
+                facts
+                    .whole_request_tokens
+                    .saturating_add(facts.profile.expected_output_tokens)
+            })
+            .max(facts.profile.estimated_compacted_input_tokens);
+        facts.keep_warm_safe = self.keep_warm_safe(&facts.canonical);
+        Ok(())
+    }
+}
+
+fn conversation_key(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::OpenAiResponses => "input",
+        ProviderKind::OpenAiChat | ProviderKind::AnthropicMessages => "messages",
+    }
+}
+
+fn conversation_items(kind: ProviderKind, body: &Value) -> Result<&[Value], String> {
+    body.get(conversation_key(kind))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| "unsupported conversation shape".to_string())
+}
+
+fn lineage_payload(kind: ProviderKind, body: &Value, item_count: usize) -> Result<Value, String> {
+    let mut prefix = body.clone();
+    let items = prefix
+        .get_mut(conversation_key(kind))
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "unsupported conversation shape".to_string())?;
+    if item_count > items.len() {
+        return Err("lineage item count exceeds request".into());
+    }
+    items.truncate(item_count);
+    Ok(prefix)
+}
+
+pub fn source_lineage(kind: ProviderKind, body: &Value) -> Result<SourceLineage, String> {
+    let count = conversation_items(kind, body)?.len();
+    source_lineage_at(kind, body, count)
+}
+
+fn source_lineage_at(
+    kind: ProviderKind,
+    body: &Value,
+    item_count: usize,
+) -> Result<SourceLineage, String> {
+    let payload = lineage_payload(kind, body, item_count)?;
+    let bytes =
+        serde_json::to_vec(&payload).map_err(|_| "unable to fingerprint request lineage")?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cash-burst/source-lineage/v1\0");
+    hasher.update(format!("{kind:?}\0").as_bytes());
+    hasher.update(&bytes);
+    Ok(SourceLineage {
+        digest: *hasher.finalize().as_bytes(),
+        item_count,
+    })
+}
+
+/// A checkpoint is eligible only when the new client transcript contains the
+/// exact hashed source transcript plus at least one appended item. Rewinds,
+/// branches, exact replays, changed request settings, and reused session IDs
+/// all bypass the checkpoint.
+pub fn request_extends_checkpoint(facts: &RequestFacts, checkpoint: &SourceLineage) -> bool {
+    let Ok(items) = conversation_items(facts.provider, &facts.canonical) else {
+        return false;
+    };
+    items.len() > checkpoint.item_count
+        && source_lineage_at(facts.provider, &facts.canonical, checkpoint.item_count)
+            .is_ok_and(|candidate| candidate.digest == checkpoint.digest)
 }
 pub fn model_profile(
     kind: ProviderKind,
@@ -46,28 +153,48 @@ pub fn model_profile(
         // routing labels.  Treat those labels as aliases, not unknown models,
         // so authenticated Codex traffic remains fail-closed on every other
         // model name.
-        (
-            ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat,
-            "gpt-5.6" | "gpt-5.6-terra" | "gpt-5.6-sol",
-        ) => ModelProfile {
-            name: "openai:gpt-5.6:2026-07-29".into(),
-            ttl_secs: 1800,
-            minimum_cacheable_tokens: 1024,
-            pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
-            pricing_known: true,
-            input_micro_usd_per_million_tokens: 2_500_000,
-            output_micro_usd_per_million_tokens: 15_000_000,
-            cache_read_micro_usd_per_million_tokens: 250_000,
-            cache_write_micro_usd_per_million_tokens: 3_125_000,
-            cache_write_price_known: true,
-            estimated_checkpoint_uncached_input_tokens: 256,
-            estimated_checkpoint_cache_write_tokens: 256,
-            expected_output_tokens: 1024,
-            estimated_compacted_input_tokens: 2048,
-            expected_resume_cache_reads: 1,
-            required_savings_micro_usd: 0,
-            safety_margin_micro_usd: 0,
-        },
+        (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-5.6-terra") => {
+            ModelProfile {
+                name: "openai:gpt-5.6-terra:2026-07-29".into(),
+                ttl_secs: 1800,
+                minimum_cacheable_tokens: 1024,
+                pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+                pricing_known: true,
+                input_micro_usd_per_million_tokens: 2_500_000,
+                output_micro_usd_per_million_tokens: 15_000_000,
+                cache_read_micro_usd_per_million_tokens: 250_000,
+                cache_write_micro_usd_per_million_tokens: 3_125_000,
+                cache_write_price_known: true,
+                estimated_checkpoint_uncached_input_tokens: 256,
+                estimated_checkpoint_cache_write_tokens: 256,
+                expected_output_tokens: 1024,
+                estimated_compacted_input_tokens: 2048,
+                expected_resume_cache_reads: 1,
+                required_savings_micro_usd: 0,
+                safety_margin_micro_usd: 0,
+            }
+        }
+        (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-5.6" | "gpt-5.6-sol") => {
+            ModelProfile {
+                name: "openai:gpt-5.6-sol:2026-07-29".into(),
+                ttl_secs: 1800,
+                minimum_cacheable_tokens: 1024,
+                pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+                pricing_known: true,
+                input_micro_usd_per_million_tokens: 5_000_000,
+                output_micro_usd_per_million_tokens: 30_000_000,
+                cache_read_micro_usd_per_million_tokens: 500_000,
+                cache_write_micro_usd_per_million_tokens: 6_250_000,
+                cache_write_price_known: true,
+                estimated_checkpoint_uncached_input_tokens: 256,
+                estimated_checkpoint_cache_write_tokens: 256,
+                expected_output_tokens: 1024,
+                estimated_compacted_input_tokens: 2048,
+                expected_resume_cache_reads: 1,
+                required_savings_micro_usd: 0,
+                safety_margin_micro_usd: 0,
+            }
+        }
         (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-4.1") => ModelProfile {
             name: "openai:gpt-4.1:2026-07-29".into(),
             // Legacy in-memory retention is generally 5-10 minutes.  An
@@ -319,8 +446,12 @@ pub(crate) fn explicit_header(h: &HeaderMap) -> Result<Option<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::ttl_seconds;
-    use crate::model::ProviderKind;
+    use super::{model_profile, request_extends_checkpoint, source_lineage, ttl_seconds};
+    use crate::{
+        model::{ProviderKind, RequestFacts},
+        provider::openai::OpenAi,
+    };
+    use http::{HeaderMap, HeaderValue};
     use serde_json::json;
     #[test]
     fn documented_ttl_strings_are_strict() {
@@ -341,5 +472,88 @@ mod tests {
             Some(86400)
         );
         assert!(ttl_seconds(Some(&json!("forever")), ProviderKind::OpenAiResponses).is_err());
+    }
+
+    #[test]
+    fn sol_alias_and_terra_use_distinct_current_prices() {
+        let terra = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
+        let sol = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-sol", None).unwrap();
+        let alias = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6", None).unwrap();
+        assert_eq!(
+            (
+                terra.input_micro_usd_per_million_tokens,
+                terra.cache_read_micro_usd_per_million_tokens,
+                terra.output_micro_usd_per_million_tokens,
+                terra.cache_write_micro_usd_per_million_tokens,
+            ),
+            (2_500_000, 250_000, 15_000_000, 3_125_000)
+        );
+        assert_eq!(
+            (
+                sol.input_micro_usd_per_million_tokens,
+                sol.cache_read_micro_usd_per_million_tokens,
+                sol.output_micro_usd_per_million_tokens,
+                sol.cache_write_micro_usd_per_million_tokens,
+            ),
+            (5_000_000, 500_000, 30_000_000, 6_250_000)
+        );
+        assert_eq!(alias, sol);
+    }
+
+    #[test]
+    fn lineage_proves_only_strict_append_with_identical_request_settings() {
+        use super::ProviderAdapter;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cash-burst-session-id",
+            HeaderValue::from_static("lineage"),
+        );
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let base = json!({
+            "model":"gpt-5.6-terra",
+            "store":false,
+            "input":[{"role":"user","content":"base"}]
+        });
+        let checkpoint = source_lineage(ProviderKind::OpenAiResponses, &base).unwrap();
+        let facts = |body| -> RequestFacts {
+            adapter
+                .inspect_request(&body, &headers)
+                .expect("valid facts")
+        };
+        assert!(request_extends_checkpoint(
+            &facts(json!({
+                "model":"gpt-5.6-terra",
+                "store":false,
+                "input":[
+                    {"role":"user","content":"base"},
+                    {"role":"assistant","content":"extension"}
+                ]
+            })),
+            &checkpoint
+        ));
+        for stale in [
+            base,
+            json!({
+                "model":"gpt-5.6-terra",
+                "store":false,
+                "input":[
+                    {"role":"user","content":"different"},
+                    {"role":"assistant","content":"extension"}
+                ]
+            }),
+            json!({
+                "model":"gpt-5.6-terra",
+                "store":true,
+                "input":[
+                    {"role":"user","content":"base"},
+                    {"role":"assistant","content":"extension"}
+                ]
+            }),
+        ] {
+            assert!(!request_extends_checkpoint(&facts(stale), &checkpoint));
+        }
     }
 }

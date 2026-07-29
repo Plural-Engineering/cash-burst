@@ -1,6 +1,6 @@
 use super::{
-    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, ttl_seconds,
-    unconfigured_profile, validate_session_id,
+    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, source_lineage,
+    ttl_seconds, unconfigured_profile, validate_session_id,
 };
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage, UsagePricingSemantics};
 use http::HeaderMap;
@@ -216,18 +216,26 @@ impl ProviderAdapter for OpenAi {
         };
         let profile = model_profile(kind, &model, ttl)
             .unwrap_or_else(|_| unconfigured_profile(&model, ttl.unwrap_or(1800)));
-        Ok(RequestFacts {
+        let lineage = source_lineage(kind, body)?;
+        let mut facts = RequestFacts {
             provider: kind,
             model,
             session_id,
             stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
             ttl_secs: profile.ttl_secs,
-            cacheable_prefix_tokens: estimated_tokens(body),
+            whole_request_tokens: estimated_tokens(body),
+            cacheable_prefix_tokens: 0,
+            estimated_compacted_input_tokens: profile.estimated_compacted_input_tokens,
+            observed_total_input_tokens: None,
             cache_write_price_known: true,
             profile,
             canonical: body.clone(),
             recent_turns: 2,
-        })
+            source_lineage: lineage,
+            keep_warm_safe: false,
+        };
+        self.refresh_estimates(&mut facts)?;
+        Ok(facts)
     }
     fn usage_from_json(&self, body: &Value) -> Option<Usage> {
         let u = body
@@ -375,6 +383,37 @@ impl ProviderAdapter for OpenAi {
             .and_then(Value::as_str)
             .ok_or("checkpoint response missing structured output")?;
         serde_json::from_str(value).map_err(|_| "checkpoint response schema invalid".into())
+    }
+    fn keep_warm_safe(&self, body: &Value) -> bool {
+        if body.get("store").and_then(Value::as_bool) != Some(false)
+            || body.get("previous_response_id").is_some()
+            || body.get("conversation").is_some()
+            || body.get("background").and_then(Value::as_bool) == Some(true)
+            || body
+                .get("tools")
+                .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
+        {
+            return false;
+        }
+        body.get(self.key())
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                !items.iter().any(|item| {
+                    item.get("role").and_then(Value::as_str) == Some("tool")
+                        || matches!(
+                            item.get("type").and_then(Value::as_str),
+                            Some(
+                                "function_call"
+                                    | "function_call_output"
+                                    | "computer_call"
+                                    | "computer_call_output"
+                                    | "custom_tool_call"
+                                    | "custom_tool_call_output"
+                            )
+                        )
+                        || item.get("tool_calls").is_some()
+                })
+            })
     }
 }
 
@@ -548,5 +587,76 @@ mod tests {
             ]
         });
         assert!(adapter.rewrite_request(&facts, &checkpoint).is_err());
+    }
+
+    #[test]
+    fn adaptive_shape_separates_prefix_whole_and_bounded_rewrite() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let request = json!({
+            "model":"gpt-5.6-terra",
+            "store":false,
+            "instructions":"stable",
+            "input":[
+                {"role":"user","content":"x".repeat(30_000)},
+                {"role":"assistant","content":"old answer"},
+                {"role":"user","content":"recent"},
+                {"role":"assistant","content":"tail"}
+            ]
+        });
+        let facts = adapter.inspect_request(&request, &headers()).unwrap();
+        assert!(facts.cacheable_prefix_tokens > 0);
+        assert!(facts.cacheable_prefix_tokens < facts.whole_request_tokens);
+        assert!(
+            facts.estimated_compacted_input_tokens >= facts.profile.expected_output_tokens,
+            "summary output cap must be included in the compacted upper bound"
+        );
+        assert!(facts.estimated_compacted_input_tokens < facts.whole_request_tokens);
+    }
+
+    #[test]
+    fn adaptive_rejects_unmodeled_long_context_price_tier() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let request = json!({
+            "model":"gpt-5.6-sol",
+            "store":false,
+            "input":[
+                {"role":"user","content":"x".repeat(900_000)},
+                {"role":"assistant","content":"old"},
+                {"role":"user","content":"recent"},
+                {"role":"assistant","content":"tail"}
+            ]
+        });
+        let facts = adapter.inspect_request(&request, &headers()).unwrap();
+        assert!(facts.whole_request_tokens > 272_000);
+        assert!(crate::checkpoint::request_economic_decision(&facts).is_none());
+    }
+
+    #[test]
+    fn keep_warm_requires_explicit_stateless_tool_free_request() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let safe = json!({
+            "model":"gpt-5.6-terra",
+            "store":false,
+            "input":[{"role":"user","content":"safe eval"}]
+        });
+        assert!(adapter.keep_warm_safe(&safe));
+        for unsafe_request in [
+            json!({"model":"gpt-5.6-terra","input":[]}),
+            json!({"model":"gpt-5.6-terra","store":true,"input":[]}),
+            json!({"model":"gpt-5.6-terra","store":false,"previous_response_id":"r","input":[]}),
+            json!({"model":"gpt-5.6-terra","store":false,"tools":[{"type":"web_search"}],"input":[]}),
+            json!({"model":"gpt-5.6-terra","store":false,"input":[{"type":"function_call","call_id":"c"}]}),
+        ] {
+            assert!(!adapter.keep_warm_safe(&unsafe_request));
+        }
     }
 }

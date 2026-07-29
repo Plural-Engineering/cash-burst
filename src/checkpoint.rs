@@ -1,4 +1,6 @@
-use crate::model::{Checkpoint, ModelProfile, Usage, UsagePricingSemantics};
+use crate::model::{
+    Checkpoint, ModelProfile, ProviderKind, RequestFacts, Usage, UsagePricingSemantics,
+};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EconomicDecision {
     pub estimated: bool,
@@ -99,6 +101,45 @@ pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<Economic
         safety_margin_micro_usd: profile.safety_margin_micro_usd,
         accepted: prefix >= profile.minimum_cacheable_tokens && total_savings_micro_usd > hurdle,
     })
+}
+
+pub fn request_economic_decision(facts: &RequestFacts) -> Option<EconomicDecision> {
+    let observed_input = facts
+        .observed_total_input_tokens
+        .filter(|tokens| *tokens > 0)?;
+    let expected_semantics = match facts.provider {
+        ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat => {
+            UsagePricingSemantics::OpenAiInputIncludesCacheSubsets
+        }
+        ProviderKind::AnthropicMessages => UsagePricingSemantics::Disjoint,
+    };
+    let unmodeled_long_context_tier = match facts.provider {
+        ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat => {
+            matches!(
+                facts.model.as_str(),
+                "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-terra"
+            ) && facts.whole_request_tokens > 272_000
+        }
+        // Current Anthropic profiles can enter premium long-context pricing.
+        // Until a profile expresses that tier explicitly, reject before the
+        // documented 200K boundary instead of applying the base rate.
+        ProviderKind::AnthropicMessages => facts.whole_request_tokens > 200_000,
+    };
+    if facts.whole_request_tokens <= 0
+        || facts.cacheable_prefix_tokens <= 0
+        || facts.cacheable_prefix_tokens > facts.whole_request_tokens
+        || facts.estimated_compacted_input_tokens < facts.profile.expected_output_tokens
+        || facts.profile.pricing_semantics != expected_semantics
+        || facts.profile.cache_write_price_known != facts.cache_write_price_known
+        || unmodeled_long_context_tier
+    {
+        return None;
+    }
+    let mut profile = facts.profile.clone();
+    profile.estimated_compacted_input_tokens = facts
+        .estimated_compacted_input_tokens
+        .max(profile.estimated_compacted_input_tokens);
+    economic_decision(facts.cacheable_prefix_tokens.min(observed_input), &profile)
 }
 pub fn economic_gate(cost: i64, savings: i64, resumes: i64, prefix: i64, minimum: i64) -> bool {
     prefix >= minimum

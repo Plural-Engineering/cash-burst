@@ -114,6 +114,14 @@ impl SessionRegistry {
             }
             break guard;
         };
+        if guard.checkpoint.as_ref().is_some_and(|checkpoint| {
+            !crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
+        }) {
+            guard.checkpoint = None;
+        }
+        let recovered = recovered.filter(|checkpoint| {
+            crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
+        });
         if guard.checkpoint.is_none() {
             if let Some(recovered) = recovered {
                 guard.generation = recovered
@@ -335,6 +343,33 @@ impl GenerationGuard {
     pub fn active_checkpoint(&self) -> Option<&ActiveCheckpoint> {
         self.guard.checkpoint.as_ref()
     }
+    pub fn set_forwarded_facts(&mut self, facts: RequestFacts) -> Result<(), String> {
+        let current = self
+            .guard
+            .facts
+            .as_ref()
+            .ok_or("generation facts unavailable")?;
+        if facts.provider != current.provider
+            || facts.model != current.model
+            || facts.session_id != current.session_id
+            || facts.source_lineage != current.source_lineage
+        {
+            return Err("forwarded facts changed request identity".into());
+        }
+        self.guard.facts = Some(facts);
+        Ok(())
+    }
+    pub fn set_observed_total_input_tokens(&mut self, tokens: i64) -> Result<(), String> {
+        if tokens <= 0 {
+            return Err("observed input tokens must be positive".into());
+        }
+        self.guard
+            .facts
+            .as_mut()
+            .ok_or("generation facts unavailable")?
+            .observed_total_input_tokens = Some(tokens);
+        Ok(())
+    }
     pub fn activate(&mut self, checkpoint: ActiveCheckpoint) -> Result<(), String> {
         if checkpoint.generation != self.generation || !self.guard.active {
             return Err("stale checkpoint activation".into());
@@ -376,21 +411,126 @@ pub struct CompletedGeneration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::ProviderKind, provider::model_profile};
+    use crate::{
+        model::{Checkpoint, ProviderKind, SourceLineage},
+        provider::{model_profile, source_lineage},
+    };
 
     fn facts() -> RequestFacts {
+        let canonical = serde_json::json!({
+            "model":"gpt-5.6-terra",
+            "input":[{"role":"user","content":"one"}]
+        });
         RequestFacts {
             provider: ProviderKind::OpenAiResponses,
             model: "gpt-5.6-terra".into(),
             session_id: "s".into(),
             stream: false,
             ttl_secs: 1800,
+            whole_request_tokens: 2048,
             cacheable_prefix_tokens: 2048,
+            estimated_compacted_input_tokens: 2048,
+            observed_total_input_tokens: Some(2048),
             cache_write_price_known: true,
             profile: model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap(),
-            canonical: serde_json::json!({"model":"gpt-5.6-terra","input":[]}),
+            source_lineage: crate::provider::source_lineage(
+                ProviderKind::OpenAiResponses,
+                &canonical,
+            )
+            .unwrap(),
+            canonical,
             recent_turns: 2,
+            keep_warm_safe: false,
         }
+    }
+
+    fn facts_for(input: serde_json::Value) -> RequestFacts {
+        let mut facts = facts();
+        facts.source_lineage = source_lineage(ProviderKind::OpenAiResponses, &input).unwrap();
+        facts.canonical = input;
+        facts
+    }
+
+    fn recovered(lineage: SourceLineage) -> ActiveCheckpoint {
+        ActiveCheckpoint {
+            generation: 7,
+            value: Checkpoint {
+                facts: vec!["bounded".into()],
+                decisions: Vec::new(),
+                constraints: Vec::new(),
+                open_tasks: Vec::new(),
+                artifacts: Vec::new(),
+                recent_context: "state".into(),
+            },
+            source_lineage: lineage,
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_requires_strict_source_extension_and_clears_branches() {
+        let base = serde_json::json!({
+            "model":"gpt-5.6-terra",
+            "store":false,
+            "input":[{"role":"user","content":"base fact"}]
+        });
+        let lineage = source_lineage(ProviderKind::OpenAiResponses, &base).unwrap();
+        let extension = serde_json::json!({
+            "model":"gpt-5.6-terra",
+            "store":false,
+            "input":[
+                {"role":"user","content":"base fact"},
+                {"role":"assistant","content":"new result"}
+            ]
+        });
+        let sessions = SessionRegistry::default();
+        let guard = sessions
+            .begin(
+                "lineage".into(),
+                facts_for(extension),
+                HeaderMap::new(),
+                Some(recovered(lineage.clone())),
+            )
+            .await
+            .unwrap();
+        assert!(guard.active_checkpoint().is_some());
+        guard.complete();
+
+        for stale in [
+            base.clone(),
+            serde_json::json!({
+                "model":"gpt-5.6-terra",
+                "store":false,
+                "input":[
+                    {"role":"user","content":"rewound and changed"},
+                    {"role":"assistant","content":"future branch"}
+                ]
+            }),
+            serde_json::json!({
+                "model":"gpt-5.6-terra",
+                "store":false,
+                "input":[
+                    {"role":"user","content":"unrelated reused session"},
+                    {"role":"assistant","content":"one"},
+                    {"role":"user","content":"two"}
+                ]
+            }),
+        ] {
+            let guard = sessions
+                .begin(
+                    "lineage".into(),
+                    facts_for(stale),
+                    HeaderMap::new(),
+                    Some(recovered(lineage.clone())),
+                )
+                .await
+                .unwrap();
+            assert!(
+                guard.active_checkpoint().is_none(),
+                "rewind, branch, replay, or reused identity must bypass"
+            );
+            guard.complete();
+        }
+        assert!(sessions.checkpoint("lineage").await.is_none());
     }
 
     #[tokio::test]

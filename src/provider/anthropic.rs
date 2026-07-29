@@ -1,11 +1,42 @@
 use super::{
-    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, ttl_seconds,
-    unconfigured_profile,
+    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, source_lineage,
+    ttl_seconds, unconfigured_profile,
 };
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage};
 use http::HeaderMap;
 use serde_json::{Value, json};
 pub struct Anthropic;
+
+fn checkpoint_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "facts": {"type": "array", "items": {"type": "string"}},
+            "decisions": {"type": "array", "items": {"type": "string"}},
+            "constraints": {"type": "array", "items": {"type": "string"}},
+            "open_tasks": {"type": "array", "items": {"type": "string"}},
+            "artifacts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "reference": {"type": "string"},
+                        "state": {"type": "string"}
+                    },
+                    "required": ["name", "reference", "state"],
+                    "additionalProperties": false
+                }
+            },
+            "recent_context": {"type": "string"}
+        },
+        "required": [
+            "facts", "decisions", "constraints", "open_tasks", "artifacts", "recent_context"
+        ],
+        "additionalProperties": false
+    })
+}
+
 impl ProviderAdapter for Anthropic {
     fn inspect_request(&self, b: &Value, h: &HeaderMap) -> Result<RequestFacts, String> {
         let session_id =
@@ -25,18 +56,26 @@ impl ProviderAdapter for Anthropic {
         // use the 5m write price when the provider has not split that counter.
         let cache_write_price_known = !(ttls.contains(&300) && ttls.contains(&3600));
         profile.cache_write_price_known = cache_write_price_known;
-        Ok(RequestFacts {
+        let lineage = source_lineage(ProviderKind::AnthropicMessages, b)?;
+        let mut facts = RequestFacts {
             provider: ProviderKind::AnthropicMessages,
             model,
             session_id,
             stream: b.get("stream").and_then(Value::as_bool).unwrap_or(false),
             ttl_secs: profile.ttl_secs,
-            cacheable_prefix_tokens: estimated_tokens(b),
+            whole_request_tokens: estimated_tokens(b),
+            cacheable_prefix_tokens: 0,
+            estimated_compacted_input_tokens: profile.estimated_compacted_input_tokens,
+            observed_total_input_tokens: None,
             cache_write_price_known,
             profile,
             canonical: b.clone(),
             recent_turns: 2,
-        })
+            source_lineage: lineage,
+            keep_warm_safe: false,
+        };
+        self.refresh_estimates(&mut facts)?;
+        Ok(facts)
     }
     fn usage_from_json(&self, b: &Value) -> Option<Usage> {
         let u = b.get("usage").or_else(|| b.pointer("/message/usage"))?;
@@ -64,6 +103,15 @@ impl ProviderAdapter for Anthropic {
             .filter(|limit| *limit > 0)
             .ok_or_else(|| "checkpoint output bound must be positive".to_string())?;
         o.insert("max_tokens".into(), output_limit.into());
+        let output_config = o
+            .entry("output_config")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| "Anthropic output_config must be an object".to_string())?;
+        output_config.insert(
+            "format".into(),
+            json!({"type": "json_schema", "schema": checkpoint_schema()}),
+        );
         let messages = o
             .get_mut("messages")
             .and_then(Value::as_array_mut)
@@ -156,6 +204,37 @@ impl ProviderAdapter for Anthropic {
             .ok_or("checkpoint response missing structured output")?;
         serde_json::from_str(text).map_err(|_| "checkpoint response schema invalid".into())
     }
+    fn keep_warm_safe(&self, body: &Value) -> bool {
+        if body
+            .get("tools")
+            .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
+        {
+            return false;
+        }
+        body.get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                !messages.iter().any(|message| {
+                    message
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|blocks| {
+                            blocks.iter().any(|block| {
+                                matches!(
+                                    block.get("type").and_then(Value::as_str),
+                                    Some(
+                                        "tool_use"
+                                            | "tool_result"
+                                            | "server_tool_use"
+                                            | "web_search_tool_result"
+                                            | "code_execution_tool_result"
+                                    )
+                                )
+                            })
+                        })
+                })
+            })
+    }
 }
 
 /// Cache controls are permitted at the request, tool, system, and message
@@ -209,7 +288,10 @@ mod tests {
             session_id: "s".into(),
             stream: false,
             ttl_secs: 300,
+            whole_request_tokens: 2000,
             cacheable_prefix_tokens: 2000,
+            estimated_compacted_input_tokens: 2048,
+            observed_total_input_tokens: Some(2000),
             cache_write_price_known: true,
             profile: model_profile(
                 ProviderKind::AnthropicMessages,
@@ -219,6 +301,11 @@ mod tests {
             .unwrap(),
             canonical,
             recent_turns: 1,
+            source_lineage: crate::model::SourceLineage {
+                digest: [1; 32],
+                item_count: 4,
+            },
+            keep_warm_safe: false,
         };
         let checkpoint = Checkpoint {
             facts: vec![],
@@ -280,6 +367,7 @@ mod tests {
         );
         let request = json!({
             "model":"claude-sonnet-4-6",
+            "output_config":{"effort":"low"},
             "system":[{"type":"text","text":"stable","cache_control":{"type":"ephemeral"}}],
             "tools":[{"name":"lookup","description":"stable","input_schema":{"type":"object"}}],
             "messages":[
@@ -300,6 +388,12 @@ mod tests {
         );
         assert_eq!(checkpoint_messages.len(), original_messages.len() + 1);
         assert_eq!(checkpoint["max_tokens"], 1024);
+        assert_eq!(checkpoint["output_config"]["effort"], "low");
+        assert_eq!(checkpoint["output_config"]["format"]["type"], "json_schema");
+        assert_eq!(
+            checkpoint["output_config"]["format"]["schema"]["additionalProperties"],
+            false
+        );
     }
 
     #[test]
@@ -319,7 +413,10 @@ mod tests {
                 session_id: "s".into(),
                 stream: false,
                 ttl_secs: 300,
+                whole_request_tokens: 2000,
                 cacheable_prefix_tokens: 2000,
+                estimated_compacted_input_tokens: 2048,
+                observed_total_input_tokens: Some(2000),
                 cache_write_price_known: true,
                 profile: model_profile(
                     ProviderKind::AnthropicMessages,
@@ -329,6 +426,11 @@ mod tests {
                 .unwrap(),
                 canonical: Value::Null,
                 recent_turns: 2,
+                source_lineage: crate::model::SourceLineage {
+                    digest: [1; 32],
+                    item_count: 5,
+                },
+                keep_warm_safe: false,
             }
         };
         let checkpoint = Checkpoint {

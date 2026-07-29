@@ -283,7 +283,17 @@ async fn eventually_seen(upstream: &Upstream, count: usize) {
 }
 
 fn long_responses_request() -> Vec<u8> {
-    format!(r#"{{"model":"gpt-5.6-terra","input":[{{"role":"user","content":"{}"}},{{"role":"assistant","content":"middle"}},{{"role":"user","content":"tail"}}]}}"#, "x".repeat(4096)).into_bytes()
+    format!(r#"{{"model":"gpt-5.6-terra","store":false,"input":[{{"role":"user","content":"{}"}},{{"role":"assistant","content":"middle"}},{{"role":"user","content":"tail"}}]}}"#, "x".repeat(4096)).into_bytes()
+}
+
+fn extended_long_responses_request(label: &str) -> Vec<u8> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&long_responses_request()).expect("valid fixture");
+    value["input"]
+        .as_array_mut()
+        .expect("Responses input")
+        .push(serde_json::json!({"role":"assistant","content":label}));
+    serde_json::to_vec(&value).unwrap()
 }
 
 async fn post(proxy: &str, path: &str, session: &str, bytes: Vec<u8>) -> reqwest::Response {
@@ -361,7 +371,7 @@ async fn checkpoint_never_activates_within(
 fn json(kind: &str, stream: bool) -> Vec<u8> {
     match kind {
         "chat" => format!(r#"{{ "model" : "gpt-5.6-terra", "stream":{stream}, "messages":[{{"role":"user","content":"hello"}}] }}"#).into_bytes(),
-        "responses" => format!(r#"{{ "model" : "gpt-5.6-terra", "stream":{stream}, "input":[{{"role":"user","content":"hello"}}] }}"#).into_bytes(),
+        "responses" => format!(r#"{{ "model" : "gpt-5.6-terra", "store":false, "stream":{stream}, "input":[{{"role":"user","content":"hello"}}] }}"#).into_bytes(),
         _ => format!(r#"{{ "model" : "claude-sonnet-4-20250514", "stream":{stream}, "max_tokens":4, "messages":[{{"role":"user","content":"hello"}}] }}"#).into_bytes(),
     }
 }
@@ -874,6 +884,123 @@ async fn short_ttl_pipeline_durably_activates_once() {
 }
 
 #[tokio::test]
+async fn rewritten_generation_checkpoints_the_exact_forwarded_canonical_prefix() {
+    let checkpoint = |context: &str| {
+        serde_json::to_string(&serde_json::json!({
+            "facts":[],
+            "decisions":[],
+            "constraints":[],
+            "open_tasks":[],
+            "artifacts":[],
+            "recent_context":context
+        }))
+        .unwrap()
+    };
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::Always;
+    let store = Store::memory_with_key([116; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        config,
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    serde_json::to_vec(&serde_json::json!({
+                        "output_text":checkpoint("first")
+                    }))
+                    .unwrap(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":300,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    serde_json::to_vec(&serde_json::json!({
+                        "output_text":checkpoint("second")
+                    }))
+                    .unwrap(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+
+    let _ = post(
+        &proxy,
+        "/v1/responses",
+        "forwarded-generation",
+        long_responses_request(),
+    )
+    .await
+    .bytes()
+    .await
+    .unwrap();
+    eventually_seen(&upstream, 2).await;
+    eventually_checkpoint(&sessions, "forwarded-generation").await;
+
+    let _ = post(
+        &proxy,
+        "/v1/responses",
+        "forwarded-generation",
+        extended_long_responses_request("new turn"),
+    )
+    .await
+    .bytes()
+    .await
+    .unwrap();
+    eventually_seen(&upstream, 4).await;
+    eventually_events(&store, 4).await;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if sessions
+                .checkpoint("forwarded-generation")
+                .await
+                .is_some_and(|checkpoint| checkpoint.generation == 2)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let seen = upstream.seen.lock().await;
+    let forwarded: serde_json::Value = serde_json::from_slice(&seen[2]).unwrap();
+    let next_checkpoint: serde_json::Value = serde_json::from_slice(&seen[3]).unwrap();
+    let forwarded_input = forwarded["input"].as_array().unwrap();
+    let checkpoint_input = next_checkpoint["input"].as_array().unwrap();
+    assert_eq!(
+        &checkpoint_input[..forwarded_input.len()],
+        forwarded_input.as_slice(),
+        "the next checkpoint must extend the exact payload observed upstream"
+    );
+    assert_eq!(checkpoint_input.len(), forwarded_input.len() + 1);
+    assert_eq!(next_checkpoint["model"], forwarded["model"]);
+    assert_eq!(next_checkpoint["store"], forwarded["store"]);
+}
+
+#[tokio::test]
 async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_semantics() {
     let original = long_responses_request();
 
@@ -914,7 +1041,7 @@ async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_s
     let mut warm = short_ttl_config();
     warm.compaction_policy = CompactionPolicy::KeepWarm;
     let warm_original =
-        br#"{"input":[{"content":"warm","role":"user"}],"model":"gpt-5.6-terra","stream":true}"#
+        br#"{"input":[{"content":"warm","role":"user"}],"model":"gpt-5.6-terra","store":false,"stream":true}"#
             .to_vec();
     let warm_store = Store::memory_with_key([102; 32]);
     let (proxy, upstream, sessions) = pipeline_with(
@@ -993,6 +1120,58 @@ data: {"response":{"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_de
     eventually_seen(&upstream, 2).await;
     eventually_checkpoint(&sessions, "always").await;
     eventually_events(&always_store, 2).await;
+}
+
+#[tokio::test]
+async fn keep_warm_skips_stateful_responses_without_replay() {
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::KeepWarm;
+    let store = Store::memory_with_key([115; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        config,
+        store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![
+                br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1}}"#.to_vec(),
+            ],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let mut stateful: serde_json::Value =
+        serde_json::from_slice(&long_responses_request()).unwrap();
+    stateful.as_object_mut().unwrap().remove("store");
+    let _ = post(
+        &proxy,
+        "/v1/responses",
+        "stateful-warm",
+        serde_json::to_vec(&stateful).unwrap(),
+    )
+    .await
+    .bytes()
+    .await
+    .unwrap();
+    eventually_events(&store, 2).await;
+    assert_eq!(
+        upstream.seen.lock().await.len(),
+        1,
+        "unsafe keep-warm must not emit provider traffic"
+    );
+    assert!(sessions.checkpoint("stateful-warm").await.is_none());
+    assert!(
+        store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .background_outcomes
+            .iter()
+            .any(|outcome| {
+                outcome.event_kind == "keep_warm"
+                    && outcome.outcome == "unsafe_stateful_skip"
+                    && outcome.event_count == 1
+            })
+    );
 }
 
 #[tokio::test]
@@ -1154,13 +1333,24 @@ data: {"response":{"usage":{"input_tokens":7,"output_tokens":1}}}
             .await
             .is_none()
     );
+    let report = store.stats(StatsFilter::default()).unwrap();
     assert!(
-        store
-            .stats(StatsFilter::default())
-            .unwrap()
+        report
             .background_outcomes
             .iter()
             .any(|o| o.event_kind == "checkpoint" && o.outcome == "schema_error_sse")
+    );
+    assert_eq!(
+        (
+            report.provider_reported_input_tokens,
+            report.provider_reported_output_tokens
+        ),
+        (2007, 2),
+        "billable terminal usage must survive checkpoint schema rejection"
+    );
+    assert!(
+        report.estimated_checkpoint_cost_micro_usd > 0,
+        "failed checkpoint provider traffic must still be charged"
     );
 }
 
@@ -1345,18 +1535,61 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
     );
     first.close(&first_store).await;
 
-    let resumed_store = Store::open_with_key(&database, key).unwrap();
+    let stale_store = Store::open_with_key(&database, key).unwrap();
+    let after_provider_ttl = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3;
     assert!(
-        resumed_store
+        stale_store
             .recover_checkpoint(CheckpointRecoveryRequest {
                 session_id: "restart".into(),
                 provider: "OpenAiResponses".into(),
                 model: "gpt-5.6-terra".into(),
-                now: 0
+                now: after_provider_ttl
             })
             .unwrap()
-            .is_some()
+            .is_some(),
+        "local checkpoint retention must outlive the two-second provider cache TTL"
     );
+    let stale = restartable_pipeline(
+        short_ttl_config(),
+        stale_store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![
+                br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+            ],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let mut branch: serde_json::Value =
+        serde_json::from_slice(&extended_long_responses_request("branch")).unwrap();
+    branch["input"][0]["content"] = serde_json::json!("different branch root");
+    assert_eq!(
+        post(
+            &stale.proxy,
+            "/v1/responses",
+            "restart",
+            serde_json::to_vec(&branch).unwrap()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&stale.upstream, 1).await;
+    assert!(
+        !String::from_utf8(stale.upstream.seen.lock().await[0].clone())
+            .unwrap()
+            .contains("Cash Burst validated checkpoint"),
+        "durable rewind or branch must bypass the saved checkpoint"
+    );
+    stale.close(&stale_store).await;
+
+    let resumed_store = Store::open_with_key(&database, key).unwrap();
     let resumed = restartable_pipeline(
         short_ttl_config(),
         resumed_store.clone(),
@@ -1373,7 +1606,7 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
             &resumed.proxy,
             "/v1/responses",
             "restart",
-            long_responses_request()
+            extended_long_responses_request("resume")
         )
         .await
         .status(),
@@ -1392,7 +1625,7 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
             .stats(StatsFilter::default())
             .unwrap()
             .event_count,
-        3
+        4
     );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1623,7 +1856,7 @@ async fn offline_evaluation_proves_economic_compaction_restart_and_hurdle_reject
             &resumed.proxy,
             "/v1/responses",
             "offline-proof",
-            original.clone()
+            extended_long_responses_request("offline resume")
         )
         .await
         .status(),
@@ -1713,7 +1946,7 @@ fn percentile_micros(samples: &mut [u128], percentile: usize) -> u128 {
 async fn release_benchmark_reports_honest_compacted_replay_baseline() {
     const WARMUPS: usize = 20;
     const SAMPLES: usize = 200;
-    const EXPECTED_FIXTURES: usize = 3 + 2 * (WARMUPS + SAMPLES);
+    const EXPECTED_FIXTURES: usize = 1 + 2 * (WARMUPS + SAMPLES);
     let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"benchmark"}"#;
     let reply = || Fixture {
         status: StatusCode::OK,
@@ -1722,42 +1955,47 @@ async fn release_benchmark_reports_honest_compacted_replay_baseline() {
         delay: Duration::ZERO,
     };
     let mut fixtures = Vec::with_capacity(EXPECTED_FIXTURES);
-    fixtures.extend([
-        reply(),
-        Fixture {
-            status: StatusCode::OK,
-            headers: vec![],
-            chunks: vec![
-                format!(
-                    r#"{{"output_text":{}}}"#,
-                    serde_json::to_string(checkpoint).unwrap()
-                )
-                .into_bytes(),
-            ],
-            delay: Duration::ZERO,
-        },
-    ]);
-    fixtures.extend((0..(1 + (WARMUPS + SAMPLES) * 2)).map(|_| reply()));
+    fixtures.extend((0..EXPECTED_FIXTURES).map(|_| reply()));
     assert_eq!(fixtures.len(), EXPECTED_FIXTURES);
     let store = Store::memory_with_key([97; 32]);
-    let pipeline = restartable_pipeline(short_ttl_config(), store.clone(), fixtures).await;
-    let cold = long_responses_request();
+    let base = long_responses_request();
+    let base_json: serde_json::Value = serde_json::from_slice(&base).unwrap();
+    store
+        .activate_checkpoint(
+            cash_burst::store::CheckpointActivation {
+                session_id: "benchmark".into(),
+                provider: "OpenAiResponses".into(),
+                model: "gpt-5.6-terra".into(),
+                generation: 1,
+                created_at: 0,
+                expires_at: i64::MAX,
+                checkpoint: serde_json::from_str(checkpoint).unwrap(),
+                source_lineage: cash_burst::provider::source_lineage(
+                    cash_burst::model::ProviderKind::OpenAiResponses,
+                    &base_json,
+                )
+                .unwrap(),
+                provenance: "release-benchmark-fixture".into(),
+            },
+            cash_burst::store::metrics::MetricEvent {
+                provider: "OpenAiResponses".into(),
+                model: "gpt-5.6-terra".into(),
+                counting_method: "test_fixture".into(),
+                pricing_profile_version: "test_fixture".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let pipeline = restartable_pipeline(Config::default(), store.clone(), fixtures).await;
+    let cold = extended_long_responses_request("benchmark extension");
     assert_eq!(
         post(&pipeline.proxy, "/v1/responses", "benchmark", cold.clone())
             .await
             .status(),
         StatusCode::OK
     );
-    eventually_seen(&pipeline.upstream, 2).await;
-    eventually_checkpoint(&pipeline.sessions, "benchmark").await;
-    assert_eq!(
-        post(&pipeline.proxy, "/v1/responses", "benchmark", cold.clone())
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    eventually_seen(&pipeline.upstream, 3).await;
-    let warm_body = pipeline.upstream.seen.lock().await[2].clone();
+    eventually_seen(&pipeline.upstream, 1).await;
+    let warm_body = pipeline.upstream.seen.lock().await[0].clone();
     let client = reqwest::Client::new();
     let direct_url = format!("{}/v1/responses", pipeline.upstream_url);
     let direct_request = || {
