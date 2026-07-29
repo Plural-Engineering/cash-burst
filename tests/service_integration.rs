@@ -707,10 +707,10 @@ fn install_upgrade_and_uninstall_are_planned_through_executor() {
 #[test]
 fn codex_preserves_unowned_bytes_and_refuses_conflict() {
     let old = "# keep this\nmodel = \"x\"\n";
-    let changed = codex::render_existing(old, "http://127.0.0.1:8787").unwrap();
+    let changed = codex::render_existing(old, "http://127.0.0.1:8787/v1").unwrap();
     assert!(changed.starts_with(old));
     assert!(changed.contains("prompt_cache_key_identity"));
-    assert!(codex::render_existing("broken = [", "http://127.0.0.1:8787").is_err());
+    assert!(codex::render_existing("broken = [", "http://127.0.0.1:8787/v1").is_err());
 }
 #[test]
 fn receipt_rejects_escape_and_symlink_paths() {
@@ -769,9 +769,10 @@ fn codex_restores_only_owned_fields_without_touching_comments() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "# keep\nmodel_provider = \"openai\"\nother = 7\n").unwrap();
-    let receipt = codex::apply(&path, "http://127.0.0.1:8787").unwrap();
+    let receipt = codex::apply(&path, "http://127.0.0.1:8787/v1").unwrap();
     let changed = std::fs::read_to_string(&path).unwrap();
     assert!(changed.contains("model_provider = \"cash_burst\""));
+    assert!(changed.contains("requires_openai_auth = true"));
     assert!(changed.contains("# keep"));
     codex::restore(&receipt).unwrap();
     let restored = std::fs::read_to_string(&path).unwrap();
@@ -791,7 +792,7 @@ fn codex_tolerates_unrelated_edits_but_refuses_owned_value_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "model_provider = \"openai\"\n").unwrap();
-    let receipt = codex::apply(&path, "http://127.0.0.1:8787").unwrap();
+    let receipt = codex::apply(&path, "http://127.0.0.1:8787/v1").unwrap();
     let current = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("unrelated = true\n{current}")).unwrap();
     codex::restore(&receipt).unwrap();
@@ -800,10 +801,10 @@ fn codex_tolerates_unrelated_edits_but_refuses_owned_value_changes() {
             .unwrap()
             .contains("unrelated = true")
     );
-    let receipt = codex::apply(&path, "http://127.0.0.1:8787").unwrap();
+    let receipt = codex::apply(&path, "http://127.0.0.1:8787/v1").unwrap();
     let changed = std::fs::read_to_string(&path)
         .unwrap()
-        .replace("http://127.0.0.1:8787", "http://127.0.0.1:9999");
+        .replace("http://127.0.0.1:8787/v1", "http://127.0.0.1:9999/v1");
     std::fs::write(&path, changed).unwrap();
     assert!(codex::restore(&receipt).is_err());
 }
@@ -933,5 +934,5 @@ fn codex_refuses_symlink_ancestors() {
     let outside = tempfile::tempdir().unwrap();
     let linked = dir.path().join("linked");
     symlink(outside.path(), &linked).unwrap();
-    assert!(codex::apply(&linked.join("config.toml"), "http://127.0.0.1:8787").is_err());
+    assert!(codex::apply(&linked.join("config.toml"), "http://127.0.0.1:8787/v1").is_err());
 }

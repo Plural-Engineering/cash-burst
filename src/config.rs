@@ -83,6 +83,7 @@ pub struct Config {
     pub openai_ttl_secs: u64,
     pub anthropic_ttl_secs: u64,
     pub openai_url: String,
+    pub chatgpt_codex_url: String,
     pub anthropic_url: String,
     pub upstream_allow_hosts: Vec<String>,
     pub allow_private_upstreams: bool,
@@ -107,6 +108,7 @@ impl Default for Config {
             openai_ttl_secs: 1800,
             anthropic_ttl_secs: 300,
             openai_url: "https://api.openai.com".into(),
+            chatgpt_codex_url: "https://chatgpt.com/backend-api/codex".into(),
             anthropic_url: "https://api.anthropic.com".into(),
             upstream_allow_hosts: Vec::new(),
             allow_private_upstreams: false,
@@ -124,10 +126,11 @@ impl Config {
     pub fn fingerprint(&self) -> String {
         blake3::hash(
             format!(
-                "{}|{}|{}|{}|{:?}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{:?}|{}|{}|{}",
                 self.listen,
                 self.state_dir.display(),
                 self.openai_url,
+                self.chatgpt_codex_url,
                 self.anthropic_url,
                 self.upstream_allow_hosts,
                 self.allow_private_upstreams,
@@ -172,7 +175,11 @@ impl Config {
         {
             return Err("TTL must exceed safety margin".into());
         };
-        for upstream in [&self.openai_url, &self.anthropic_url] {
+        for upstream in [
+            &self.openai_url,
+            &self.chatgpt_codex_url,
+            &self.anthropic_url,
+        ] {
             let url = url::Url::parse(upstream).map_err(|_| "upstream URL must be valid")?;
             if url.username() != "" || url.password().is_some() {
                 return Err("upstream URL must not contain credentials".into());
@@ -181,7 +188,7 @@ impl Config {
                 return Err("upstream URL must use HTTPS".into());
             }
             let host = url.host_str().ok_or("upstream URL requires a host")?;
-            let official = matches!(host, "api.openai.com" | "api.anthropic.com");
+            let official = matches!(host, "api.openai.com" | "api.anthropic.com" | "chatgpt.com");
             if !official
                 && !self
                     .upstream_allow_hosts
@@ -306,6 +313,7 @@ struct FileConfig {
     openai_ttl_secs: Option<u64>,
     anthropic_ttl_secs: Option<u64>,
     openai_url: Option<String>,
+    chatgpt_codex_url: Option<String>,
     anthropic_url: Option<String>,
     #[serde(default)]
     upstream_allow_hosts: Vec<String>,
@@ -354,6 +362,9 @@ impl Config {
             }
             if let Some(v) = f.openai_url {
                 c.openai_url = v;
+            }
+            if let Some(v) = f.chatgpt_codex_url {
+                c.chatgpt_codex_url = v;
             }
             if let Some(v) = f.anthropic_url {
                 c.anthropic_url = v;
@@ -411,6 +422,9 @@ impl Config {
         }
         if let Ok(v) = std::env::var("CASH_BURST_OPENAI_URL") {
             c.openai_url = v;
+        }
+        if let Ok(v) = std::env::var("CASH_BURST_CHATGPT_CODEX_URL") {
+            c.chatgpt_codex_url = v;
         }
         if let Ok(v) = std::env::var("CASH_BURST_ANTHROPIC_URL") {
             c.anthropic_url = v;

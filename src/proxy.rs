@@ -42,6 +42,49 @@ pub struct ProxyState {
     /// A failed durable write fails closed until a later write succeeds.
     pub persistence_healthy: Arc<AtomicBool>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenAiRoute {
+    Api,
+    ChatGptCodex,
+}
+
+/// Route only from explicit protocol metadata, never credential contents.
+/// Codex attaches `chatgpt-account-id` for ChatGPT OAuth; API-key requests do
+/// not.  Missing/contradictory metadata is rejected rather than guessed.
+fn openai_route(headers: &HeaderMap) -> Result<OpenAiRoute, &'static str> {
+    let chatgpt = headers
+        .get("chatgpt-account-id")
+        .is_some_and(|value| !value.as_bytes().is_empty());
+    let api_key = headers.contains_key("x-api-key") || headers.contains_key("api-key");
+    let bearer = headers.contains_key(http::header::AUTHORIZATION);
+    match (chatgpt, api_key, bearer) {
+        (true, false, true) => Ok(OpenAiRoute::ChatGptCodex),
+        (false, _, true) | (false, true, false) => Ok(OpenAiRoute::Api),
+        (true, _, false) | (true, true, _) => Err("ambiguous OpenAI authentication route"),
+        (false, false, false) => Err("missing OpenAI authentication metadata"),
+    }
+}
+
+fn upstream_target<'a>(
+    kind: crate::model::ProviderKind,
+    headers: &HeaderMap,
+    config: &'a Config,
+) -> Result<(&'a str, &'static str), &'static str> {
+    match kind {
+        crate::model::ProviderKind::OpenAiResponses => match openai_route(headers)? {
+            OpenAiRoute::Api => Ok((&config.openai_url, "/v1/responses")),
+            OpenAiRoute::ChatGptCodex => Ok((&config.chatgpt_codex_url, "/responses")),
+        },
+        crate::model::ProviderKind::OpenAiChat => match openai_route(headers)? {
+            OpenAiRoute::Api => Ok((&config.openai_url, "/v1/chat/completions")),
+            OpenAiRoute::ChatGptCodex => Err("ChatGPT Codex supports Responses requests only"),
+        },
+        crate::model::ProviderKind::AnthropicMessages => {
+            Ok((&config.anthropic_url, "/v1/messages"))
+        }
+    }
+}
 pub fn router(state: ProxyState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -243,10 +286,9 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     if rewritten {
         headers.remove(http::header::CONTENT_LENGTH);
     }
-    let base = if matches!(kind, crate::model::ProviderKind::AnthropicMessages) {
-        &state.config.anthropic_url
-    } else {
-        &state.config.openai_url
+    let (base, upstream_path) = match upstream_target(kind, &request_headers, &state.config) {
+        Ok(target) => target,
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
     };
     let client = match upstream_client(base, &state.config).await {
         Ok(client) => client,
@@ -255,7 +297,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         }
     };
     let upstream = match client
-        .post(format!("{}{}", base.trim_end_matches('/'), path))
+        .post(format!("{}{}", base.trim_end_matches('/'), upstream_path))
         .headers(headers)
         .body(upstream_body)
         .send()
@@ -374,18 +416,9 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         Ok(v) => v,
         Err(_) => return,
     };
-    let base = if matches!(
-        facts.provider,
-        crate::model::ProviderKind::AnthropicMessages
-    ) {
-        &state.config.anthropic_url
-    } else {
-        &state.config.openai_url
-    };
-    let path = match facts.provider {
-        crate::model::ProviderKind::OpenAiResponses => "/v1/responses",
-        crate::model::ProviderKind::OpenAiChat => "/v1/chat/completions",
-        crate::model::ProviderKind::AnthropicMessages => "/v1/messages",
+    let (base, path) = match upstream_target(facts.provider, &headers, &state.config) {
+        Ok(target) => target,
+        Err(_) => return,
     };
     let client = match upstream_client(base, &state.config).await {
         Ok(client) => client,
@@ -539,7 +572,7 @@ async fn upstream_client(base: &str, config: &Config) -> Result<reqwest::Client,
     if url.scheme() != "https" && !config.allow_private_upstreams {
         return Err("upstream URL must use HTTPS".into());
     }
-    let official = matches!(host, "api.openai.com" | "api.anthropic.com");
+    let official = matches!(host, "api.openai.com" | "api.anthropic.com" | "chatgpt.com");
     if !official
         && !config
             .upstream_allow_hosts
@@ -771,7 +804,10 @@ impl Stream for Tee {
 
 #[cfg(test)]
 mod tests {
-    use super::{SseParser, estimates, forward_headers, upstream_client};
+    use super::{
+        OpenAiRoute, SseParser, estimates, forward_headers, openai_route, upstream_client,
+        upstream_target,
+    };
     use crate::{
         config::Config,
         model::{ProviderKind, RequestFacts},
@@ -779,6 +815,47 @@ mod tests {
     };
     use axum::{Router, http::header::HOST, routing::post};
     use std::sync::{Arc, Mutex};
+    #[test]
+    fn codex_auth_routes_by_metadata_and_checkpoint_uses_the_same_target() {
+        let config = Config::default();
+        let mut api = http::HeaderMap::new();
+        api.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer redacted"),
+        );
+        assert_eq!(openai_route(&api), Ok(OpenAiRoute::Api));
+        assert_eq!(
+            upstream_target(ProviderKind::OpenAiResponses, &api, &config)
+                .unwrap()
+                .1,
+            "/v1/responses"
+        );
+        let mut api_key = http::HeaderMap::new();
+        api_key.insert("x-api-key", http::HeaderValue::from_static("redacted"));
+        assert_eq!(openai_route(&api_key), Ok(OpenAiRoute::Api));
+        assert_eq!(
+            upstream_target(ProviderKind::OpenAiResponses, &api_key, &config)
+                .unwrap()
+                .1,
+            "/v1/responses"
+        );
+        let mut chatgpt = api.clone();
+        chatgpt.insert(
+            "chatgpt-account-id",
+            http::HeaderValue::from_static("account"),
+        );
+        assert_eq!(openai_route(&chatgpt), Ok(OpenAiRoute::ChatGptCodex));
+        assert_eq!(
+            upstream_target(ProviderKind::OpenAiResponses, &chatgpt, &config)
+                .unwrap()
+                .1,
+            "/responses"
+        );
+        assert!(upstream_target(ProviderKind::OpenAiChat, &chatgpt, &config).is_err());
+        chatgpt.insert("x-api-key", http::HeaderValue::from_static("redacted"));
+        assert!(openai_route(&chatgpt).is_err());
+        assert!(openai_route(&http::HeaderMap::new()).is_err());
+    }
     #[test]
     fn fragmented_crlf_and_eof_require_terminal_event() {
         let mut parser = SseParser::new(ProviderKind::OpenAiResponses, 1024);

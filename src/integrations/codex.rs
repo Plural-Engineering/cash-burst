@@ -73,6 +73,10 @@ fn edit(doc: &mut DocumentMut, base_url: &str) -> Result<(Option<String>, String
     provider["name"] = value("Cash Burst");
     provider["base_url"] = value(base_url);
     provider["wire_api"] = value("responses");
+    // Ask Codex to use its existing login/API-key credential source.  Cash
+    // Burst receives the resulting request headers but never reads or stores
+    // credential values.
+    provider["requires_openai_auth"] = value(true);
     provider["prompt_cache_key_identity"] = value(true);
     doc["model_providers"]["cash_burst"] = Item::Table(provider);
     let owned = doc["model_providers"]["cash_burst"].to_string();
@@ -194,11 +198,12 @@ fn owned_provider_matches(provider: &Item, receipt: &Receipt) -> bool {
     table.get("name").and_then(Item::as_str) == Some("Cash Burst")
         && table.get("base_url").and_then(Item::as_str) == Some(receipt.owned_base_url.as_str())
         && table.get("wire_api").and_then(Item::as_str) == Some("responses")
+        && table.get("requires_openai_auth").and_then(Item::as_bool) == Some(true)
         && table
             .get("prompt_cache_key_identity")
             .and_then(Item::as_bool)
             == Some(true)
-        && table.len() == 4
+        && table.len() == 5
 }
 fn loopback(url: &str) -> Result<(), String> {
     if url.starts_with("http://127.") || url.starts_with("http://[::1]") {

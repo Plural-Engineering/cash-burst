@@ -107,6 +107,7 @@ async fn pipeline(fixtures: Vec<Fixture>) -> (String, Upstream, Store) {
     .await;
     let mut config = Config::default();
     config.openai_url = upstream_url.clone();
+    config.chatgpt_codex_url = upstream_url.clone();
     config.anthropic_url = upstream_url;
     config.allow_private_upstreams = true;
     config.upstream_allow_hosts = vec!["127.0.0.1".into()];
@@ -141,6 +142,7 @@ async fn pipeline_with(
     )
     .await;
     config.openai_url = upstream_url.clone();
+    config.chatgpt_codex_url = upstream_url.clone();
     config.anthropic_url = upstream_url;
     config.allow_private_upstreams = true;
     config.upstream_allow_hosts = vec!["127.0.0.1".into()];
@@ -165,6 +167,7 @@ struct RestartablePipeline {
     sessions: SessionRegistry,
     scheduler: Scheduler,
     shutdown: CancellationToken,
+    #[allow(dead_code)] // exercised by the recovery test when that fixture is enabled
     persistence_healthy: Arc<std::sync::atomic::AtomicBool>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -194,6 +197,7 @@ async fn restartable_pipeline(
     )
     .await;
     config.openai_url = upstream_url.clone();
+    config.chatgpt_codex_url = upstream_url.clone();
     config.anthropic_url = upstream_url.clone();
     config.allow_private_upstreams = true;
     config.upstream_allow_hosts = vec!["127.0.0.1".into()];
@@ -519,6 +523,7 @@ async fn loopback_non_success_truncation_and_oversized_event_never_activate_or_h
         reqwest::Client::new()
             .post(format!("{proxy}/v1/responses"))
             .header("x-cash-burst-session-id", "oversized")
+            .header("authorization", "Bearer private")
             .header("content-type", "application/json")
             .body(json("responses", true))
             .send(),

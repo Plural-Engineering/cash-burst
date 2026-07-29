@@ -376,7 +376,7 @@ fn install(json: bool, clients: Vec<String>) -> i32 {
         );
     }
     let config = codex::config_path(None);
-    let integration = match codex::apply(&config, "http://127.0.0.1:8787") {
+    let integration = match codex::apply(&config, "http://127.0.0.1:8787/v1") {
         Ok(x) => x,
         Err(e) => {
             let rollback = recover_workflow();
