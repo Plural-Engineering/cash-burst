@@ -17,6 +17,11 @@ pub struct Receipt {
     pub owned_model_provider: String,
     pub owned_provider: String,
     pub owned_base_url: String,
+    /// `false` is also the serde default for receipts written before Codex
+    /// exposed this provider capability.  Those receipts are migrated in
+    /// place after their five legacy owned fields have been verified exactly.
+    #[serde(default)]
+    pub owned_supports_websockets: bool,
 }
 /// A pure, inspectable Codex mutation.  The service transaction can persist
 /// this record before it changes either the backup or the configuration.
@@ -77,7 +82,10 @@ fn edit(doc: &mut DocumentMut, base_url: &str) -> Result<(Option<String>, String
     // Burst receives the resulting request headers but never reads or stores
     // credential values.
     provider["requires_openai_auth"] = value(true);
-    provider["prompt_cache_key_identity"] = value(true);
+    // Cash Burst only implements the HTTP/SSE Responses transport.  Without
+    // this explicit capability declaration, current Codex may select its
+    // websocket transport for this provider.
+    provider["supports_websockets"] = value(false);
     doc["model_providers"]["cash_burst"] = Item::Table(provider);
     let owned = doc["model_providers"]["cash_burst"].to_string();
     Ok((prior, owned))
@@ -110,6 +118,7 @@ pub fn prepare(path: &Path, base_url: &str) -> Result<PreparedEdit, String> {
             owned_model_provider: "cash_burst".into(),
             owned_provider,
             owned_base_url: base_url.into(),
+            owned_supports_websockets: false,
         },
         old,
         new: doc.to_string(),
@@ -130,7 +139,7 @@ pub fn restore(receipt: &Receipt) -> Result<(), String> {
         .get("model_providers")
         .and_then(Item::as_table)
         .and_then(|t| t.get("cash_burst"));
-    if provider.is_none_or(|p| !owned_provider_matches(p, receipt)) {
+    if provider.is_none_or(|p| !owned_provider_matches_or_legacy(p, receipt)) {
         return Err(
             "Cash Burst provider changed after install; refusing to overwrite user edits".into(),
         );
@@ -155,6 +164,7 @@ pub fn restore(receipt: &Receipt) -> Result<(), String> {
 
 pub fn validate_receipt(receipt: &Receipt) -> Result<(), String> {
     validate_receipt_paths(receipt)?;
+    migrate_legacy_provider(receipt)?;
     let current = fs::read_to_string(&receipt.config).map_err(|_| "unable to read Codex config")?;
     let doc = parse(&current)?;
     if doc.get("model_provider").and_then(Item::as_str) != Some("cash_burst") {
@@ -172,7 +182,10 @@ pub fn validate_receipt(receipt: &Receipt) -> Result<(), String> {
 
 /// Validate only receipt-owned locations; safe before recovery mutates either.
 pub fn validate_receipt_paths(receipt: &Receipt) -> Result<(), String> {
-    if receipt.config != config_path(None) || receipt.owned_model_provider != "cash_burst" {
+    if receipt.config != config_path(None)
+        || receipt.owned_model_provider != "cash_burst"
+        || receipt.owned_supports_websockets
+    {
         return Err("invalid Codex integration receipt".into());
     }
     reject_symlink_ancestors(&receipt.config)?;
@@ -191,7 +204,56 @@ pub fn validate_receipt_paths(receipt: &Receipt) -> Result<(), String> {
     Ok(())
 }
 
+fn owned_provider_matches_or_legacy(provider: &Item, receipt: &Receipt) -> bool {
+    !receipt.owned_supports_websockets
+        && (owned_provider_matches(provider, receipt)
+            || legacy_owned_provider_matches(provider, receipt))
+}
+
+/// A legacy receipt predates the explicitly owned `supports_websockets`
+/// field.  Migrate only an exact old owned table; a changed or extended table
+/// remains a user-drift conflict and is never overwritten.
+fn migrate_legacy_provider(receipt: &Receipt) -> Result<(), String> {
+    let current = fs::read_to_string(&receipt.config).map_err(|_| "unable to read Codex config")?;
+    let mut doc = parse(&current)?;
+    if doc.get("model_provider").and_then(Item::as_str) != Some("cash_burst") {
+        return Err("Codex model_provider changed after install".into());
+    }
+    let provider = doc
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .and_then(|t| t.get("cash_burst"));
+    let Some(provider) = provider else {
+        return Err("Cash Burst provider changed after install".into());
+    };
+    if owned_provider_matches(provider, receipt) {
+        return Ok(());
+    }
+    if !legacy_owned_provider_matches(provider, receipt) {
+        return Err("Cash Burst provider changed after install".into());
+    }
+    doc["model_providers"]["cash_burst"]
+        .as_table_like_mut()
+        .ok_or("invalid Cash Burst provider")?
+        .remove("prompt_cache_key_identity");
+    doc["model_providers"]["cash_burst"]["supports_websockets"] = value(false);
+    atomic_write(&receipt.config, doc.to_string().as_bytes())
+}
+
 fn owned_provider_matches(provider: &Item, receipt: &Receipt) -> bool {
+    let Some(table) = provider.as_table_like() else {
+        return false;
+    };
+    table.get("name").and_then(Item::as_str) == Some("Cash Burst")
+        && table.get("base_url").and_then(Item::as_str) == Some(receipt.owned_base_url.as_str())
+        && table.get("wire_api").and_then(Item::as_str) == Some("responses")
+        && table.get("requires_openai_auth").and_then(Item::as_bool) == Some(true)
+        && !receipt.owned_supports_websockets
+        && table.get("supports_websockets").and_then(Item::as_bool) == Some(false)
+        && table.len() == 5
+}
+
+fn legacy_owned_provider_matches(provider: &Item, receipt: &Receipt) -> bool {
     let Some(table) = provider.as_table_like() else {
         return false;
     };
@@ -203,6 +265,7 @@ fn owned_provider_matches(provider: &Item, receipt: &Receipt) -> bool {
             .get("prompt_cache_key_identity")
             .and_then(Item::as_bool)
             == Some(true)
+        && table.get("supports_websockets").is_none()
         && table.len() == 5
 }
 fn loopback(url: &str) -> Result<(), String> {
@@ -273,4 +336,91 @@ fn secure(path: &Path) -> Result<(), String> {
             .map_err(|_| "unable to secure Codex config")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE_URL: &str = "http://127.0.0.1:8787/v1";
+
+    #[test]
+    fn rendered_provider_explicitly_disables_websockets() {
+        let rendered = render_existing("# preserve me\nmodel = \"x\"\n", BASE_URL).unwrap();
+        assert!(rendered.contains("supports_websockets = false"));
+        assert!(rendered.starts_with("# preserve me\nmodel = \"x\"\n"));
+    }
+
+    #[test]
+    fn receipt_owns_the_websocket_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepare(&dir.path().join("config.toml"), BASE_URL).unwrap();
+        assert!(!prepared.receipt.owned_supports_websockets);
+        assert!(
+            prepared
+                .receipt
+                .owned_provider
+                .contains("supports_websockets = false")
+        );
+    }
+
+    #[test]
+    fn legacy_owned_table_migrates_in_place_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let prepared = prepare(&path, BASE_URL).unwrap();
+        let legacy = prepared.new.replace(
+            "supports_websockets = false\n",
+            "prompt_cache_key_identity = true\n",
+        );
+        fs::write(&path, format!("# user comment\n{legacy}")).unwrap();
+
+        migrate_legacy_provider(&prepared.receipt).unwrap();
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert!(migrated.contains("# user comment"));
+        assert!(migrated.contains("supports_websockets = false"));
+        assert!(!migrated.contains("prompt_cache_key_identity"));
+        migrate_legacy_provider(&prepared.receipt).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), migrated);
+        restore(&prepared.receipt).unwrap();
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("supports_websockets")
+        );
+    }
+
+    #[test]
+    fn legacy_migration_fails_closed_on_user_provider_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let prepared = prepare(&path, BASE_URL).unwrap();
+        let legacy = prepared
+            .new
+            .replace(
+                "supports_websockets = false\n",
+                "prompt_cache_key_identity = true\n",
+            )
+            .replace(
+                "requires_openai_auth = true",
+                "requires_openai_auth = false",
+            );
+        fs::write(&path, legacy.clone()).unwrap();
+
+        assert!(migrate_legacy_provider(&prepared.receipt).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    }
+
+    #[test]
+    fn restore_fails_closed_when_websocket_capability_drifts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let receipt = apply(&path, BASE_URL).unwrap();
+        let changed = fs::read_to_string(&path)
+            .unwrap()
+            .replace("supports_websockets = false", "supports_websockets = true");
+        fs::write(&path, changed).unwrap();
+
+        assert!(restore(&receipt).is_err());
+    }
 }

@@ -726,7 +726,7 @@ fn codex_preserves_unowned_bytes_and_refuses_conflict() {
     let old = "# keep this\nmodel = \"x\"\n";
     let changed = codex::render_existing(old, "http://127.0.0.1:8787/v1").unwrap();
     assert!(changed.starts_with(old));
-    assert!(changed.contains("prompt_cache_key_identity"));
+    assert!(changed.contains("supports_websockets = false"));
     assert!(codex::render_existing("broken = [", "http://127.0.0.1:8787/v1").is_err());
 }
 #[test]
