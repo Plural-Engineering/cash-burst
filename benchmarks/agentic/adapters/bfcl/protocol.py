@@ -1,0 +1,306 @@
+"""Fail-closed protocol and provenance helpers for the official BFCL adapter."""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import math
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+SOURCE_URL = "https://github.com/ShishirPatil/gorilla.git"
+SOURCE_REVISION = "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8"
+SOURCE_SUBDIR = "berkeley-function-call-leaderboard"
+BFCL_RELEASE = "2026.3.23"
+BFCL_WHEEL = "bfcl_eval-2026.3.23-py3-none-any.whl"
+BFCL_WHEEL_URL = (
+    "https://files.pythonhosted.org/packages/ba/41/"
+    "ed458527c770c50225b60bae3b0c3444b26804ee455fa2d8f187018d2cb2/"
+    "bfcl_eval-2026.3.23-py3-none-any.whl"
+)
+BFCL_WHEEL_SHA256 = "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a"
+
+TEST_CATEGORY = "multi_turn_base"
+TASK_ID = "multi_turn_base_1"
+TASK_SELECTOR = f"{TEST_CATEGORY}/{TASK_ID}"
+OFFICIAL_SCORER = (
+    "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker"
+)
+
+SOURCE_FILES = {
+    "dataset": (
+        "bfcl_eval/data/BFCL_v4_multi_turn_base.json",
+        "1a21a995d06fd6f20ba55de7bced30ef953ec35e998f502ec2ecf4d66ef1c43a",
+    ),
+    "ground_truth": (
+        "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_base.json",
+        "1fee67823b317571649177dd89d63969feaae4e810cc7448ee55ba797fb7c8fc",
+    ),
+    "function_docs": (
+        "bfcl_eval/data/multi_turn_func_doc/gorilla_file_system.json",
+        "c4c1b741c71e2a17c97a5dc9c4a91d89978c4eaece56494d14272d5df6c650e9",
+    ),
+    "scorer": (
+        "bfcl_eval/eval_checker/multi_turn_eval/multi_turn_checker.py",
+        "b3b787515eda3bf0e365e39634a8fc7f831763f010f716d35d86f96fd5aab1b5",
+    ),
+    "scorer_runtime": (
+        "bfcl_eval/eval_checker/multi_turn_eval/multi_turn_utils.py",
+        "9fdbd779ec715959c310445b54b431e91abaa8b45a302abb6fd8db8d61b62ba2",
+    ),
+}
+TASK_CANONICAL_SHA256 = (
+    "adbf36cd8ecb38eab1413c434b841f741af6a951903a191b7a940a90cf7ce346"
+)
+GROUND_TRUTH_CANONICAL_SHA256 = (
+    "0f8d143d8ae2cb533292be8746bbc7e2d1b80966f4e7d0cd91491a507f802905"
+)
+
+ACTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "kind": {"type": "string", "enum": ["tool", "done"]},
+        "tool_name": {"type": "string"},
+        "arguments_json": {"type": "string"},
+    },
+    "required": ["kind", "tool_name", "arguments_json"],
+    "additionalProperties": False,
+}
+
+
+class ProtocolError(RuntimeError):
+    """Input, source, or model output violated the registered adapter contract."""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def canonical_json_sha256(value: Any) -> str:
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def load_jsonl_entry(path: Path, entry_id: str) -> dict[str, Any]:
+    matches: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as exc:
+        raise ProtocolError(f"official source file is unreadable: {path}") from exc
+    for line_number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ProtocolError(
+                f"official JSONL is malformed at {path}:{line_number}"
+            ) from exc
+        if not isinstance(value, dict) or not isinstance(value.get("id"), str):
+            raise ProtocolError(
+                f"official JSONL entry is malformed at {path}:{line_number}"
+            )
+        if value["id"] == entry_id:
+            matches.append(value)
+    if len(matches) != 1:
+        raise ProtocolError(
+            f"expected one official entry {entry_id!r}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def load_function_docs(path: Path) -> list[dict[str, Any]]:
+    docs: list[dict[str, Any]] = []
+    for line_number, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ProtocolError(
+                f"official function docs are malformed at line {line_number}"
+            ) from exc
+        if (
+            not isinstance(value, dict)
+            or not isinstance(value.get("name"), str)
+            or not isinstance(value.get("parameters"), dict)
+        ):
+            raise ProtocolError(
+                f"official function doc is malformed at line {line_number}"
+            )
+        docs.append(value)
+    names = [doc["name"] for doc in docs]
+    if not docs or len(names) != len(set(names)):
+        raise ProtocolError("official function docs are empty or contain duplicates")
+    return docs
+
+
+def verify_official_payloads(
+    package_root: Path,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    observed: dict[str, str] = {}
+    for name, (relative, expected) in SOURCE_FILES.items():
+        path = package_root / relative
+        if not path.is_file():
+            raise ProtocolError(f"pinned official {name} file is missing")
+        observed[name] = sha256_file(path)
+        if observed[name] != expected:
+            raise ProtocolError(
+                f"pinned official {name} hash mismatch: {observed[name]}"
+            )
+    task = load_jsonl_entry(package_root / SOURCE_FILES["dataset"][0], TASK_ID)
+    ground_truth = load_jsonl_entry(
+        package_root / SOURCE_FILES["ground_truth"][0], TASK_ID
+    )
+    docs = load_function_docs(package_root / SOURCE_FILES["function_docs"][0])
+    if canonical_json_sha256(task) != TASK_CANONICAL_SHA256:
+        raise ProtocolError("registered BFCL task payload hash mismatch")
+    if canonical_json_sha256(ground_truth) != GROUND_TRUTH_CANONICAL_SHA256:
+        raise ProtocolError("registered BFCL ground truth hash mismatch")
+    if task.get("involved_classes") != ["GorillaFileSystem"]:
+        raise ProtocolError("registered BFCL task changed involved classes")
+    questions = task.get("question")
+    truth_turns = ground_truth.get("ground_truth")
+    if (
+        not isinstance(questions, list)
+        or len(questions) != 4
+        or not isinstance(truth_turns, list)
+        or len(truth_turns) != len(questions)
+    ):
+        raise ProtocolError("registered BFCL task turn structure changed")
+    return task, ground_truth, docs
+
+
+def validate_endpoint(endpoint: str) -> str:
+    if not isinstance(endpoint, str):
+        raise ProtocolError("Cash Burst endpoint must be a string")
+    parsed = urlsplit(endpoint)
+    if (
+        parsed.scheme != "http"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/", "/v1", "/v1/"}
+        or parsed.port is None
+    ):
+        raise ProtocolError(
+            "Cash Burst endpoint must be credential-free HTTP loopback with a port"
+        )
+    try:
+        host = ipaddress.ip_address(parsed.hostname or "")
+    except ValueError as exc:
+        if parsed.hostname != "localhost":
+            raise ProtocolError(
+                "Cash Burst endpoint must resolve syntactically to loopback"
+            ) from exc
+    else:
+        if not host.is_loopback:
+            raise ProtocolError("Cash Burst endpoint must be loopback")
+    return endpoint.rstrip("/")
+
+
+def validate_idle_seconds(value: float) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ProtocolError("idle duration must be numeric")
+    normalized = float(value)
+    if not math.isfinite(normalized) or not 0 <= normalized <= 3600:
+        raise ProtocolError("idle duration must be finite and between 0 and 3600")
+    return normalized
+
+
+def validate_action(value: Any, tool_docs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {
+        "kind",
+        "tool_name",
+        "arguments_json",
+    }:
+        raise ProtocolError("Codex output does not match the closed action schema")
+    if not all(isinstance(value[key], str) for key in value):
+        raise ProtocolError("Codex action fields must all be strings")
+    if value["kind"] == "done":
+        if value["tool_name"] or value["arguments_json"]:
+            raise ProtocolError("done action must leave tool fields empty")
+        return {"kind": "done"}
+    if value["kind"] != "tool" or value["tool_name"] not in tool_docs:
+        raise ProtocolError("Codex selected an unavailable BFCL tool")
+    try:
+        arguments = json.loads(value["arguments_json"])
+    except json.JSONDecodeError as exc:
+        raise ProtocolError("Codex emitted malformed tool arguments JSON") from exc
+    if not isinstance(arguments, dict):
+        raise ProtocolError("BFCL tool arguments must decode to an object")
+    _validate_arguments(arguments, tool_docs[value["tool_name"]]["parameters"])
+    return {
+        "kind": "tool",
+        "tool_name": value["tool_name"],
+        "arguments": arguments,
+        "arguments_json": value["arguments_json"],
+    }
+
+
+def _validate_arguments(arguments: dict[str, Any], schema: dict[str, Any]) -> None:
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        raise ProtocolError("official BFCL tool schema is malformed")
+    if not set(required).issubset(arguments):
+        raise ProtocolError("BFCL tool call omits required arguments")
+    if not set(arguments).issubset(properties):
+        raise ProtocolError("BFCL tool call includes unknown arguments")
+    for name, value in arguments.items():
+        expected = properties[name].get("type")
+        valid = {
+            "string": isinstance(value, str),
+            "integer": isinstance(value, int) and not isinstance(value, bool),
+            "float": isinstance(value, (int, float)) and not isinstance(value, bool),
+            "boolean": isinstance(value, bool),
+            "array": isinstance(value, list),
+            "dict": isinstance(value, dict),
+            "object": isinstance(value, dict),
+        }.get(expected, False)
+        if not valid:
+            raise ProtocolError(
+                f"BFCL tool argument {name!r} does not match official type {expected!r}"
+            )
+        enum = properties[name].get("enum")
+        if enum is not None and value not in enum:
+            raise ProtocolError(
+                f"BFCL tool argument {name!r} is outside its official enum"
+            )
+
+
+def action_to_official_call(action: dict[str, Any]) -> str:
+    if action.get("kind") != "tool":
+        raise ProtocolError("only tool actions map to official BFCL calls")
+    arguments = action["arguments"]
+    serialized = ",".join(f"{key}={value!r}" for key, value in arguments.items())
+    return f"{action['tool_name']}({serialized})"
+
+
+def scrub(text: str) -> str:
+    """Bound logs and redact common credential-shaped fields."""
+    import re
+
+    result = text
+    for marker in (
+        "authorization",
+        "access_token",
+        "refresh_token",
+        "api_key",
+        "password",
+    ):
+        result = re.sub(
+            rf"(?i)({marker}[\"'\s:=]+)[^\s,\"']+",
+            r"\1[redacted]",
+            result,
+        )
+    return result[-32_000:]
