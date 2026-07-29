@@ -1861,6 +1861,19 @@ fn adapter_and_header_contracts_remain_strict() {
             .cache_read_tokens,
         1
     );
+    let wrapped = json!({"response":{"status":"completed","output":[],"usage":{"input_tokens":13,"output_tokens":2,"input_tokens_details":{"cached_tokens":5}}}});
+    assert!(responses.successful_response(&wrapped));
+    assert_eq!(
+        responses
+            .usage_from_json(&wrapped)
+            .unwrap()
+            .cache_read_tokens,
+        5
+    );
+    assert!(!responses.successful_response(&json!({"response":{"status":"failed","output":[]}})));
+    assert!(!responses.successful_response(
+        &json!({"response":{"status":"completed","error":{"message":"nope"}}})
+    ));
     let mut profile = model_profile(
         ProviderKind::AnthropicMessages,
         "claude-sonnet-4-20250514",
@@ -1878,6 +1891,54 @@ fn adapter_and_header_contracts_remain_strict() {
         ),
         Some(1)
     );
+}
+
+#[tokio::test]
+async fn wrapped_json_keep_warm_response_records_usage_and_success() {
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::KeepWarm;
+    let original = long_responses_request();
+    let store = Store::memory_with_key([114; 32]);
+    let (proxy, upstream, _) = pipeline_with(
+        config,
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![("content-type", "application/json")],
+                chunks: vec![br#"{"response":{"status":"completed","output":[],"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_details":{"cached_tokens":88},"cache_write_tokens":3}}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+
+    let _ = post(&proxy, "/v1/responses", "wrapped-json", original.clone())
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    eventually_seen(&upstream, 2).await;
+    eventually_events(&store, 2).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&upstream.seen.lock().await[1]).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&original).unwrap(),
+        "keep-warm must replay the exact canonical request"
+    );
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.provider_reported_cache_read_tokens, 88);
+    assert_eq!(report.provider_reported_cache_write_tokens, 3);
+    assert!(report.background_outcomes.iter().any(|outcome| {
+        outcome.event_kind == "keep_warm"
+            && outcome.outcome == "success"
+            && outcome.event_count == 1
+    }));
 }
 
 #[test]

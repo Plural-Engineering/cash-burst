@@ -104,13 +104,16 @@ impl ProviderAdapter for OpenAi {
         })
     }
     fn successful_response(&self, body: &Value) -> bool {
-        if body.get("error").is_some()
-            || matches!(body.get("object").and_then(Value::as_str), Some("error"))
-            || matches!(
-                body.get("type").and_then(Value::as_str),
-                Some("error" | "response.failed")
-            )
-        {
+        let response = body.get("response");
+        if [Some(body), response].into_iter().flatten().any(|value| {
+            value.get("error").is_some()
+                || matches!(value.get("object").and_then(Value::as_str), Some("error"))
+                || matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some("error" | "response.failed")
+                )
+                || value.get("status").and_then(Value::as_str) == Some("failed")
+        }) {
             return false;
         }
         if self.chat {
@@ -122,6 +125,13 @@ impl ProviderAdapter for OpenAi {
                 // completed response with usage but no output array.
                 || body.get("status").and_then(Value::as_str) == Some("completed")
                 || body.get("type").and_then(Value::as_str) == Some("response.completed")
+                // The non-SSE Codex replay response is wrapped in a native
+                // response envelope. Only its documented terminal fields are
+                // accepted; arbitrary nested JSON is not a success.
+                || response.is_some_and(|value| {
+                    value.get("output").is_some_and(Value::is_array)
+                        || value.get("status").and_then(Value::as_str) == Some("completed")
+                })
         }
     }
     fn checkpoint_request(&self, f: &RequestFacts) -> Result<Value, String> {

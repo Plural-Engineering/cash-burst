@@ -774,15 +774,21 @@ async fn consume_background_response(
 }
 
 fn is_provider_error(value: &serde_json::Value) -> bool {
-    value.get("error").is_some()
-        || matches!(
-            value.get("object").and_then(serde_json::Value::as_str),
-            Some("error")
-        )
-        || matches!(
-            value.get("type").and_then(serde_json::Value::as_str),
-            Some("error" | "response.failed")
-        )
+    [Some(value), value.get("response")]
+        .into_iter()
+        .flatten()
+        .any(|value| {
+            value.get("error").is_some()
+                || matches!(
+                    value.get("object").and_then(serde_json::Value::as_str),
+                    Some("error")
+                )
+                || matches!(
+                    value.get("type").and_then(serde_json::Value::as_str),
+                    Some("error" | "response.failed")
+                )
+                || value.get("status").and_then(serde_json::Value::as_str) == Some("failed")
+        })
 }
 #[derive(Clone, Copy)]
 struct RequestEstimate {
