@@ -467,6 +467,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
             return record_background(&state, &facts, "checkpoint", "transport_error", None).await;
         }
     };
+    let headers = background_headers(headers, &facts);
     let response = match send_with_header_timeout(
         client
             .post(format!("{}{}", base.trim_end_matches('/'), path))
@@ -505,8 +506,12 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         Err(BackgroundReadError::Transport) => {
             return record_background(&state, &facts, "checkpoint", "transport_error", None).await;
         }
-        Err(BackgroundReadError::Schema) => {
-            return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+        Err(BackgroundReadError::SchemaSse) => {
+            return record_background(&state, &facts, "checkpoint", "schema_error_sse", None).await;
+        }
+        Err(BackgroundReadError::SchemaJson) => {
+            return record_background(&state, &facts, "checkpoint", "schema_error_json", None)
+                .await;
         }
         Err(BackgroundReadError::Provider) => {
             return record_background(&state, &facts, "checkpoint", "provider_error", None).await;
@@ -515,19 +520,19 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     let provider_checkpoint = match provider.checkpoint_from_json(&response_json.body) {
         Ok(v) => v,
         Err(_) => {
-            return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+            return record_background(&state, &facts, "checkpoint", "schema_error_sse", None).await;
         }
     };
     let checkpoint_bytes = match serde_json::to_vec(&provider_checkpoint) {
         Ok(v) => v,
         Err(_) => {
-            return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+            return record_background(&state, &facts, "checkpoint", "schema_error_sse", None).await;
         }
     };
     let checkpoint = match validate(&checkpoint_bytes, 64 * 1024, 8 * 1024) {
         Ok(v) => v,
         Err(_) => {
-            return record_background(&state, &facts, "checkpoint", "schema_error", None).await;
+            return record_background(&state, &facts, "checkpoint", "schema_error_sse", None).await;
         }
     };
     let usage = response_json.usage;
@@ -586,6 +591,7 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
     // from the completed user turn.  Do not inject a turn or change transport:
     // Codex uses SSE and cache eligibility depends on the exact prefix.
     let body = facts.canonical.clone();
+    let headers = background_headers(headers, facts);
     let client = match upstream_client(base, &state.config).await {
         Ok(client) => client,
         Err(_) => {
@@ -631,8 +637,11 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
         Err(BackgroundReadError::Transport) => {
             return record_background(state, facts, "keep_warm", "transport_error", None).await;
         }
-        Err(BackgroundReadError::Schema) => {
-            return record_background(state, facts, "keep_warm", "schema_error", None).await;
+        Err(BackgroundReadError::SchemaSse) => {
+            return record_background(state, facts, "keep_warm", "schema_error_sse", None).await;
+        }
+        Err(BackgroundReadError::SchemaJson) => {
+            return record_background(state, facts, "keep_warm", "schema_error_json", None).await;
         }
         Err(BackgroundReadError::Provider) => {
             return record_background(state, facts, "keep_warm", "provider_error", None).await;
@@ -668,7 +677,10 @@ async fn record_background(
 
 enum BackgroundReadError {
     Transport,
-    Schema,
+    /// A malformed or incomplete SSE terminal; no body content is persisted.
+    SchemaSse,
+    /// A malformed or incomplete JSON response; no body content is persisted.
+    SchemaJson,
     Provider,
 }
 
@@ -702,17 +714,17 @@ async fn consume_background_response(
         .await
         .map_err(|_| BackgroundReadError::Transport)?
         .map_err(|_| BackgroundReadError::Transport)?;
-        let value = serde_json::from_slice(&bytes).map_err(|_| BackgroundReadError::Schema)?;
+        let value = serde_json::from_slice(&bytes).map_err(|_| BackgroundReadError::SchemaJson)?;
         if !provider.successful_response(&value) {
             return Err(if is_provider_error(&value) {
                 BackgroundReadError::Provider
             } else {
-                BackgroundReadError::Schema
+                BackgroundReadError::SchemaJson
             });
         }
         let usage = provider.usage_from_json(&value);
         return match (require_usage, usage) {
-            (true, None) => Err(BackgroundReadError::Schema),
+            (true, None) => Err(BackgroundReadError::SchemaJson),
             (_, Some(usage)) => Ok(BackgroundResponse { body: value, usage }),
             (false, None) => Ok(BackgroundResponse {
                 body: value,
@@ -737,22 +749,22 @@ async fn consume_background_response(
             .ok_or(BackgroundReadError::Transport)?;
         parser
             .push(&chunk)
-            .map_err(|_| BackgroundReadError::Schema)?;
+            .map_err(|_| BackgroundReadError::SchemaSse)?;
     }
     if parser.error {
         return Err(BackgroundReadError::Provider);
     }
     if !parser.terminal {
-        return Err(BackgroundReadError::Schema);
+        return Err(BackgroundReadError::SchemaSse);
     }
-    let body = parser.terminal_body.ok_or(BackgroundReadError::Schema)?;
+    let body = parser.terminal_body.ok_or(BackgroundReadError::SchemaSse)?;
     let usage = parser
         .usage
         .as_ref()
         .and_then(|value| provider.usage_from_json(value))
         .or_else(|| provider.usage_from_json(&body));
     match (require_usage, usage) {
-        (true, None) => Err(BackgroundReadError::Schema),
+        (true, None) => Err(BackgroundReadError::SchemaSse),
         (_, Some(usage)) => Ok(BackgroundResponse { body, usage }),
         (false, None) => Ok(BackgroundResponse {
             body,
@@ -1035,6 +1047,22 @@ fn checkpoint_headers(headers: &HeaderMap) -> HeaderMap {
             saved.insert(name.clone(), value.clone());
             saved
         })
+}
+
+/// Background work is derived from canonical request facts, not arbitrary
+/// client headers.  A canonical streaming request must negotiate the same SSE
+/// envelope as its foreground counterpart; a non-streaming request must not
+/// accidentally inherit a client preference for SSE.
+fn background_headers(mut headers: HeaderMap, facts: &RequestFacts) -> HeaderMap {
+    if facts.stream {
+        headers.insert(
+            http::header::ACCEPT,
+            http::HeaderValue::from_static("text/event-stream"),
+        );
+    } else {
+        headers.remove(http::header::ACCEPT);
+    }
+    headers
 }
 
 fn sse_boundary(bytes: &[u8]) -> Option<usize> {

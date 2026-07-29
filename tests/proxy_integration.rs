@@ -291,6 +291,9 @@ async fn post(proxy: &str, path: &str, session: &str, bytes: Vec<u8>) -> reqwest
             .header("x-cash-burst-session-id", session)
             .header("authorization", "Bearer private")
             .header("x-api-key", "private-key")
+            .header("accept", "application/json")
+            .header("x-unrelated-client-header", "must-not-persist")
+            .header("x-extra-sensitive-header", "must-not-persist")
             .header("content-type", "application/json")
             .body(bytes)
             .send(),
@@ -776,6 +779,9 @@ async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_s
 
     let mut warm = short_ttl_config();
     warm.compaction_policy = CompactionPolicy::KeepWarm;
+    let warm_original =
+        br#"{"input":[{"content":"warm","role":"user"}],"model":"gpt-5.6-terra","stream":true}"#
+            .to_vec();
     let warm_store = Store::memory_with_key([102; 32]);
     let (proxy, upstream, sessions) = pipeline_with(
         warm,
@@ -783,8 +789,8 @@ async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_s
         vec![
             Fixture {
                 status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1}}"#.to_vec()],
+                headers: vec![("content-type", "text/event-stream")],
+                chunks: vec![b"event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n".to_vec()],
                 delay: Duration::ZERO,
             },
             Fixture {
@@ -799,7 +805,7 @@ data: {"response":{"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_de
         ],
     )
     .await;
-    let _ = post(&proxy, "/v1/responses", "warm", original.clone())
+    let _ = post(&proxy, "/v1/responses", "warm", warm_original.clone())
         .await
         .bytes()
         .await
@@ -807,12 +813,15 @@ data: {"response":{"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_de
     eventually_seen(&upstream, 2).await;
     eventually_events(&warm_store, 2).await;
     assert!(sessions.checkpoint("warm").await.is_none());
-    let replay: serde_json::Value = serde_json::from_slice(&upstream.seen.lock().await[1]).unwrap();
-    let sent: serde_json::Value = serde_json::from_slice(&original).unwrap();
     assert_eq!(
-        replay, sent,
+        upstream.seen.lock().await[1],
+        warm_original,
         "keep-warm must replay the exact canonical request"
     );
+    let headers = upstream.headers.lock().await;
+    assert_eq!(headers[1]["accept"], "text/event-stream");
+    assert!(!headers[1].contains_key("x-unrelated-client-header"));
+    assert!(!headers[1].contains_key("x-extra-sensitive-header"));
     let report = warm_store.stats(StatsFilter::default()).unwrap();
     assert_eq!(report.provider_reported_cache_read_tokens, 88);
     assert_eq!(report.provider_reported_cache_write_tokens, 3);
@@ -948,11 +957,9 @@ data: {"message":"busy"}
         .stats(StatsFilter::default())
         .unwrap()
         .background_outcomes;
-    assert!(
-        outcomes.iter().any(|o| o.event_kind == "keep_warm"
-            && o.outcome == "schema_error"
-            && o.event_count == 1)
-    );
+    assert!(outcomes.iter().any(|o| o.event_kind == "keep_warm"
+        && o.outcome == "schema_error_sse"
+        && o.event_count == 1));
     assert!(outcomes.iter().any(|o| o.event_kind == "keep_warm"
         && o.outcome == "provider_error"
         && o.event_count == 1));
@@ -1019,7 +1026,7 @@ data: {"response":{"usage":{"input_tokens":7,"output_tokens":1}}}
             .unwrap()
             .background_outcomes
             .iter()
-            .any(|o| o.event_kind == "checkpoint" && o.outcome == "schema_error")
+            .any(|o| o.event_kind == "checkpoint" && o.outcome == "schema_error_sse")
     );
 }
 
