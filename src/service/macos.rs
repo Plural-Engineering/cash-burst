@@ -10,8 +10,9 @@ impl ServiceManager for Macos {
         Ok(ServicePlan {
             file_name: "com.cash-burst.daemon.plist".into(),
             contents: format!(
-                "<?xml version=\"1.0\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>com.cash-burst.daemon</string><key>ProgramArguments</key><array><string>{}</string><string>daemon</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>",
+                "<?xml version=\"1.0\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>com.cash-burst.daemon</string><key>ProgramArguments</key><array><string>{}</string><string>daemon</string></array><key>EnvironmentVariables</key><dict><key>CASH_BURST_STATE_DIR</key><string>{}</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>",
                 xml(binary),
+                xml(&state.to_string_lossy()),
                 xml(&log.to_string_lossy()),
                 xml(&log.to_string_lossy())
             ),

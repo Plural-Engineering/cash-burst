@@ -72,10 +72,10 @@ pub fn inspect_launchctl_print(output: &str, binary: &Path) -> Inspection {
     if output.contains("Could not find service") {
         return Inspection::NotFound;
     }
-    if !output
-        .lines()
-        .any(|x| x.trim_start().starts_with("com.cash-burst.daemon ="))
-        || !output.contains("gui/")
+    if !output.lines().any(|x| {
+        let line = x.trim_start();
+        line.starts_with("com.cash-burst.daemon =") || line.contains("/com.cash-burst.daemon =")
+    }) || !output.contains("gui/")
     {
         return Inspection::Invalid("launchd registration is not in the GUI domain".into());
     }
@@ -86,9 +86,26 @@ pub fn inspect_launchctl_print(output: &str, binary: &Path) -> Inspection {
     let args = output
         .lines()
         .find_map(|x| x.trim().strip_prefix("arguments = "));
-    if !matches!((program, args), (Some(p), Some(a)) if p.trim_matches('"') == binary.display().to_string() && a.trim() == "daemon")
-        && !output.lines().any(|x| x.trim() == expected)
-    {
+    let multiline_args = output
+        .lines()
+        .position(|x| x.trim() == "arguments = {")
+        .and_then(|start| {
+            let values: Vec<_> = output
+                .lines()
+                .skip(start + 1)
+                .map(str::trim)
+                .take_while(|line| *line != "}")
+                .collect();
+            (values.len() == 2).then_some(values)
+        });
+    let inline_matches = matches!((program, args), (Some(p), Some(a)) if p.trim_matches('"') == binary.display().to_string() && a.trim() == "daemon");
+    let multiline_matches = program
+        .is_some_and(|p| p.trim_matches('"') == binary.display().to_string())
+        && multiline_args.is_some_and(|args| {
+            args[0].trim_matches('"') == binary.display().to_string()
+                && args[1].trim_matches('"') == "daemon"
+        });
+    if !inline_matches && !multiline_matches && !output.lines().any(|x| x.trim() == expected) {
         return Inspection::Invalid("launchd service points at a foreign executable".into());
     }
     if output.contains("state = running") || output.contains("pid =") {

@@ -638,6 +638,23 @@ fn every_platform_plan_escapes_hostile_path() {
 }
 
 #[test]
+fn macos_service_carries_its_owned_state_directory() {
+    let plan = Macos::plan_install("/tmp/cash-burst-state/bin/cash-burst").unwrap();
+    assert!(plan.contents.contains("CASH_BURST_STATE_DIR"));
+    assert!(plan.contents.contains("/tmp/cash-burst-state"));
+}
+
+#[test]
+fn launchctl_multiline_arguments_prove_the_daemon_identity() {
+    let binary = Path::new("/tmp/cash-burst/bin/cash-burst");
+    let output = "gui/501/com.cash-burst.daemon = {\nstate = running\nprogram = /tmp/cash-burst/bin/cash-burst\narguments = {\n  /tmp/cash-burst/bin/cash-burst\n  daemon\n}\n}";
+    assert!(matches!(
+        inspect_launchctl_print(output, binary),
+        Inspection::Valid
+    ));
+}
+
+#[test]
 fn windows_acl_allow_list_is_quoted_and_fails_closed() {
     let plan = windows_acl_plan(
         Path::new(r"C:\\Cash Burst\\state dir\\install.key"),

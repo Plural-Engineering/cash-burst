@@ -116,6 +116,10 @@ pub struct Config {
     pub safety_margin_anthropic_secs: u64,
     pub recent_turns: usize,
     pub sse_partial_event_limit: usize,
+    /// Every upstream request, including an idle checkpoint or evaluation
+    /// replay, is bounded so daemon shutdown cannot wait on provider I/O
+    /// indefinitely.
+    pub upstream_request_timeout_secs: u64,
     pub compaction_policy: CompactionPolicy,
     pub model_economics: BTreeMap<(ProviderKind, String), ModelEconomics>,
     openai_ttl_explicit: bool,
@@ -142,6 +146,7 @@ impl Default for Config {
             safety_margin_anthropic_secs: 30,
             recent_turns: 2,
             sse_partial_event_limit: 256 * 1024,
+            upstream_request_timeout_secs: 30,
             compaction_policy: CompactionPolicy::Adaptive,
             model_economics: BTreeMap::new(),
             openai_ttl_explicit: false,
@@ -192,8 +197,8 @@ impl Config {
         self.max_sessions
             .checked_mul(self.max_session_bytes)
             .ok_or("session memory bound overflows")?;
-        if self.sse_partial_event_limit == 0 {
-            return Err("SSE partial event limit must be positive".into());
+        if self.sse_partial_event_limit == 0 || self.upstream_request_timeout_secs == 0 {
+            return Err("SSE partial event and upstream timeout limits must be positive".into());
         }
         for value in self.model_economics.values() {
             value.validate()?;
@@ -371,6 +376,7 @@ struct FileConfig {
     safety_margin_anthropic_secs: Option<u64>,
     recent_turns: Option<usize>,
     sse_partial_event_limit: Option<usize>,
+    upstream_request_timeout_secs: Option<u64>,
     #[serde(default, alias = "models")]
     model_economics: Vec<ModelEconomics>,
 }
@@ -433,6 +439,9 @@ impl Config {
             }
             if let Some(v) = f.sse_partial_event_limit {
                 c.sse_partial_event_limit = v;
+            }
+            if let Some(v) = f.upstream_request_timeout_secs {
+                c.upstream_request_timeout_secs = v;
             }
             for model in f.model_economics {
                 model.validate()?;
@@ -517,6 +526,11 @@ impl Config {
                     .parse()
                     .map_err(|_| format!("{name} must be an unsigned integer"))?;
             }
+        }
+        if let Ok(value) = std::env::var("CASH_BURST_UPSTREAM_REQUEST_TIMEOUT_SECS") {
+            c.upstream_request_timeout_secs = value.parse().map_err(
+                |_| "CASH_BURST_UPSTREAM_REQUEST_TIMEOUT_SECS must be an unsigned integer",
+            )?;
         }
         c.validate()?;
         Ok(c)

@@ -521,15 +521,15 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
         Ok(target) => target,
         Err(_) => return,
     };
-    let body = match facts.provider {
-        crate::model::ProviderKind::OpenAiResponses | crate::model::ProviderKind::OpenAiChat => {
-            serde_json::json!({"model": facts.model, "input": "Evaluation-only cache keep-warm. Reply OK.", "stream": false})
-        }
-        crate::model::ProviderKind::AnthropicMessages => serde_json::json!({
-            "model": facts.model, "max_tokens": 4,
-            "messages": [{"role": "user", "content": "Evaluation-only cache keep-warm. Reply OK."}],
-        }),
+    // This is a separate evaluation request, never an injected conversation
+    // turn.  Its cacheable prefix is the exact canonical provider request
+    // from the completed user turn; only the transport/output control is
+    // changed to make accounting deterministic and avoid an SSE consumer.
+    let mut body = facts.canonical.clone();
+    let Some(object) = body.as_object_mut() else {
+        return;
     };
+    object.insert("stream".into(), serde_json::Value::Bool(false));
     let client = match upstream_client(base, &state.config).await {
         Ok(client) => client,
         Err(_) => return,
@@ -552,13 +552,12 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
         return;
     };
     let provider = adapter(facts.provider, state.codex_identity);
-    let Some(usage) = provider.usage_from_json(&value) else {
-        return;
-    };
-    let mut event = MetricEvent::from_usage(facts, usage);
+    let mut event =
+        MetricEvent::from_usage(facts, provider.usage_from_json(&value).unwrap_or_default());
     event.event_kind = "keep_warm".into();
     event.outcome = "success".into();
-    event.counting_method = "provider_reported_usage; evaluation-only synthetic keep-warm".into();
+    event.counting_method =
+        "provider_reported_usage; evaluation-only canonical-prefix replay".into();
     event.pricing_profile_version = facts.profile.name.clone();
     if state.store.record_usage_async(event).await.is_err() {
         state.persistence_healthy.store(false, Ordering::Release);
@@ -672,6 +671,10 @@ async fn upstream_client(base: &str, config: &Config) -> Result<reqwest::Client,
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host, &addresses)
+        // This covers connection, response headers, and body streaming.  It
+        // is the hard provider-I/O bound relied on by SIGINT/SIGTERM drain.
+        .timeout(Duration::from_secs(config.upstream_request_timeout_secs))
+        .connect_timeout(Duration::from_secs(config.upstream_request_timeout_secs))
         .build()
         .map_err(|_| "unable to construct upstream client".into())
 }

@@ -8,7 +8,7 @@ use axum::{
     routing::any,
 };
 use cash_burst::{
-    config::Config,
+    config::{CompactionPolicy, Config},
     proxy::{ProxyState, router},
     scheduler::Scheduler,
     sessions::SessionRegistry,
@@ -633,6 +633,160 @@ async fn short_ttl_pipeline_durably_activates_once() {
             .is_some()
     );
     assert!(!format!("{:?}", store.stats(StatsFilter::default()).unwrap()).contains("private"));
+}
+
+#[tokio::test]
+async fn explicit_policies_preserve_control_checkpoint_and_canonical_keep_warm_semantics() {
+    let original = long_responses_request();
+
+    let mut none = short_ttl_config();
+    none.compaction_policy = CompactionPolicy::None;
+    let none_store = Store::memory_with_key([101; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        none,
+        none_store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1,"input_tokens_details":{"cached_tokens":7}}}"#.to_vec()],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let _ = post(&proxy, "/v1/responses", "none", original.clone())
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    eventually_events(&none_store, 1).await;
+    assert_eq!(
+        upstream.seen.lock().await[0],
+        original,
+        "none must not rewrite traffic"
+    );
+    checkpoint_never_activates_within(&sessions, &upstream, "none", Duration::from_secs(2)).await;
+    assert_eq!(
+        none_store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .provider_reported_cache_read_tokens,
+        7
+    );
+
+    let mut warm = short_ttl_config();
+    warm.compaction_policy = CompactionPolicy::KeepWarm;
+    let warm_store = Store::memory_with_key([102; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        warm,
+        warm_store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_details":{"cached_tokens":88},"cache_write_tokens":3}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    let _ = post(&proxy, "/v1/responses", "warm", original.clone())
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    eventually_seen(&upstream, 2).await;
+    eventually_events(&warm_store, 2).await;
+    assert!(sessions.checkpoint("warm").await.is_none());
+    let replay: serde_json::Value = serde_json::from_slice(&upstream.seen.lock().await[1]).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(
+        replay["input"], sent["input"],
+        "keep-warm must replay the identical cacheable prefix"
+    );
+    assert_eq!(replay["model"], sent["model"]);
+    assert_eq!(
+        replay["stream"], false,
+        "only a provider-safe output control changes"
+    );
+    let report = warm_store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.provider_reported_cache_read_tokens, 88);
+    assert_eq!(report.provider_reported_cache_write_tokens, 3);
+
+    let mut always = rejected_hurdle_config();
+    always.compaction_policy = CompactionPolicy::Always;
+    let always_store = Store::memory_with_key([103; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        always,
+        always_store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![format!(r#"{{"output_text":{}}}"#, serde_json::to_string(r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"always"}"#).unwrap()).into_bytes()],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    let _ = post(&proxy, "/v1/responses", "always", original)
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    eventually_seen(&upstream, 2).await;
+    eventually_checkpoint(&sessions, "always").await;
+    eventually_events(&always_store, 2).await;
+}
+
+#[tokio::test]
+async fn shutdown_drain_is_bounded_while_upstream_work_is_active() {
+    let mut config = short_ttl_config();
+    config.upstream_request_timeout_secs = 1;
+    let store = Store::memory_with_key([104; 32]);
+    let pipeline = restartable_pipeline(
+        config,
+        store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![br#"{"output":[],"usage":{"input_tokens":1}}"#.to_vec()],
+            delay: Duration::from_secs(5),
+        }],
+    )
+    .await;
+    let request = tokio::spawn({
+        let proxy = pipeline.proxy.clone();
+        async move {
+            post(
+                &proxy,
+                "/v1/responses",
+                "shutdown",
+                json("responses", false),
+            )
+            .await
+        }
+    });
+    eventually_seen(&pipeline.upstream, 1).await;
+    pipeline.shutdown.cancel();
+    pipeline.scheduler.cancel_all().await;
+    timeout(Duration::from_secs(2), pipeline.server)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = timeout(Duration::from_secs(2), request).await;
+    store.close_writer().unwrap();
 }
 
 #[tokio::test]

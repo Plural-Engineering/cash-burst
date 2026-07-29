@@ -40,21 +40,26 @@ pub fn model_profile(
     ttl_override: Option<u64>,
 ) -> Result<ModelProfile, String> {
     let profile = match (kind, model) {
-        (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-5.6-terra") => {
-            ModelProfile {
-                name: "openai:gpt-5.6-terra".into(),
-                ttl_secs: 1800,
-                minimum_cacheable_tokens: 1024,
-                input_micro_usd_per_million_tokens: 2_500_000,
-                output_micro_usd_per_million_tokens: 15_000_000,
-                cache_read_micro_usd_per_million_tokens: 250_000,
-                cache_write_micro_usd_per_million_tokens: 3_125_000,
-                expected_output_tokens: 1024,
-                expected_resume_cache_reads: 1,
-                required_savings_micro_usd: 0,
-                safety_margin_micro_usd: 0,
-            }
-        }
+        // Codex exposes the same current OpenAI cache contract under its
+        // routing labels.  Treat those labels as aliases, not unknown models,
+        // so authenticated Codex traffic remains fail-closed on every other
+        // model name.
+        (
+            ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat,
+            "gpt-5.6-terra" | "gpt-5.6-sol",
+        ) => ModelProfile {
+            name: "openai:gpt-5.6-terra".into(),
+            ttl_secs: 1800,
+            minimum_cacheable_tokens: 1024,
+            input_micro_usd_per_million_tokens: 2_500_000,
+            output_micro_usd_per_million_tokens: 15_000_000,
+            cache_read_micro_usd_per_million_tokens: 250_000,
+            cache_write_micro_usd_per_million_tokens: 3_125_000,
+            expected_output_tokens: 1024,
+            expected_resume_cache_reads: 1,
+            required_savings_micro_usd: 0,
+            safety_margin_micro_usd: 0,
+        },
         (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-4.1") => ModelProfile {
             name: "openai:gpt-4.1".into(),
             ttl_secs: 600,

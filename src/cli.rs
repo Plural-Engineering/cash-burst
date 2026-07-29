@@ -541,6 +541,9 @@ fn daemon(json: bool) -> i32 {
 }
 
 async fn serve_daemon(json: bool) -> i32 {
+    // Provider I/O is bounded by Config::upstream_request_timeout_secs (30s
+    // by default); this is the outer finite drain bound for SIGINT/SIGTERM.
+    const SHUTDOWN_DRAIN_BOUND: Duration = Duration::from_secs(32);
     let config = match Config::load(None) {
         Ok(v) => Arc::new(v),
         Err(e) => {
@@ -622,7 +625,7 @@ async fn serve_daemon(json: bool) -> i32 {
         }
         _ = shutdown_signal() => {
             shutdown.cancel();
-            match tokio::time::timeout(Duration::from_secs(30), &mut server).await {
+            match tokio::time::timeout(SHUTDOWN_DRAIN_BOUND, &mut server).await {
                 Ok(Ok(())) => 0,
                 Ok(Err(_)) | Err(_) => ExitCode::DaemonUnavailable.code(),
             }
