@@ -5,6 +5,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from email.message import Message
 from pathlib import Path
@@ -162,6 +163,7 @@ class RelayTests(unittest.TestCase):
         self.assertNotEqual(replacement, initial_marker)
         self.assertEqual(len(replacement), len(initial_marker))
         self.assertRegex(replacement, re.compile(r"^[0-9a-f]{48}$"))
+        classifier.complete(resumed, now=118)
 
         immediate = classifier.classify(
             request_body("stable", user_text="immediate"), now=118
@@ -180,9 +182,61 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(resumed.classification, "foreground_resume_before_idle")
         self.assertFalse(resumed.rewritten)
 
+    def test_next_request_waits_for_prior_completion_before_measuring_idle(self):
+        """Reproduce the handler-finally ordering race from the live BFCL run."""
+
+        classifier = relay.Classifier(idle_seconds=16, policy="always")
+        initial = classifier.classify(request_body("stable"), now=100)
+        result: list[relay.Classification] = []
+        errors: list[BaseException] = []
+        finished = threading.Event()
+
+        def classify_next() -> None:
+            try:
+                # This enters before the prior handler completes.  The 167s
+                # request-arrival gap includes 166s of provider work, not user
+                # idleness; after completion only one second has elapsed.
+                result.append(
+                    classifier.classify(
+                        request_body("stable", user_text="next"), now=267
+                    )
+                )
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                finished.set()
+
+        thread = threading.Thread(target=classify_next)
+        thread.start()
+        self.assertFalse(finished.wait(0.05))
+        classifier.complete(initial, now=266)
+        self.assertTrue(finished.wait(1))
+        thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(result[0].classification, "foreground_resume_before_idle")
+        self.assertEqual(result[0].elapsed_since_foreground, 1)
+        self.assertFalse(result[0].rewritten)
+
+    def test_failed_or_missing_foreground_completion_fails_session_closed(self):
+        failed = relay.Classifier(idle_seconds=16, policy="always")
+        initial = failed.classify(request_body("stable"), now=100)
+        failed.complete(initial, successful=False, now=200)
+        with self.assertRaisesRegex(
+            relay.RelaySafetyError, "did not complete successfully"
+        ):
+            failed.classify(request_body("stable", user_text="next"), now=201)
+
+        missing = relay.Classifier(
+            idle_seconds=16, policy="always", completion_wait_seconds=0.01
+        )
+        missing.classify(request_body("missing"), now=100)
+        with self.assertRaisesRegex(relay.RelaySafetyError, "completion timed out"):
+            missing.classify(request_body("missing", user_text="next"), now=101)
+
     def test_checkpoint_marker_requires_exact_generated_structure(self):
         classifier = relay.Classifier(idle_seconds=16, policy="always")
-        classifier.classify(request_body("stable"), now=100)
+        initial = classifier.classify(request_body("stable"), now=100)
+        classifier.complete(initial, now=100)
         near_miss = json.loads(checkpoint_body("stable"))
         near_miss["input"][-1]["content"] = relay.CHECKPOINT_INSTRUCTION
         result = classifier.classify(
@@ -195,6 +249,7 @@ class RelayTests(unittest.TestCase):
         classifier = relay.Classifier(idle_seconds=16, policy="always")
         initial_body = request_body("sensitive-session-key")
         initial = classifier.classify(initial_body, now=100)
+        classifier.complete(initial, now=100)
         resumed = classifier.classify(
             request_body("sensitive-session-key", user_text="resume"), now=117
         )

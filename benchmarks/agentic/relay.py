@@ -197,7 +197,9 @@ class SessionState:
     last_foreground_digest: bytes
     last_foreground_at: float
     marker: str
-    foreground_count: int = 1
+    foreground_count: int = 0
+    pending_generation: int | None = None
+    failed_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,8 @@ class Classification:
     control_marker_applied: bool
     session_key: bytes
     foreground_generation: int | None
+    foreground_digest: bytes | None = None
+    foreground_marker: str | None = None
 
 
 def _top_level_string_span(text: str, wanted: str) -> tuple[int, int, str]:
@@ -369,36 +373,80 @@ def _is_checkpoint(value: dict[str, Any]) -> bool:
 class Classifier:
     """Classify requests in memory and force a miss only at the safe boundary."""
 
-    def __init__(self, *, idle_seconds: float, policy: str):
+    def __init__(
+        self,
+        *,
+        idle_seconds: float,
+        policy: str,
+        completion_wait_seconds: float = 600,
+    ):
         if idle_seconds <= 0:
             raise RelaySafetyError("idle boundary must be positive")
         if policy not in {"none", "keep_warm", "always", "adaptive"}:
             raise RelaySafetyError("unknown Cash Burst policy")
+        if not 0 < completion_wait_seconds <= 600:
+            raise RelaySafetyError("completion wait must be between 0 and 600 seconds")
         self.idle_seconds = idle_seconds
         self.policy = policy
+        self.completion_wait_seconds = completion_wait_seconds
         self._salt = secrets.token_bytes(32)
         self._states: dict[bytes, SessionState] = {}
         self._lock = threading.Lock()
+        self._completed = threading.Condition(self._lock)
 
     @staticmethod
     def _new_marker() -> str:
         return secrets.token_hex(24)
 
     def complete(
-        self, result: Classification, *, now: float | None = None
+        self,
+        result: Classification,
+        *,
+        successful: bool = True,
+        now: float | None = None,
     ) -> None:
-        """Anchor idle time to response completion, excluding provider latency."""
+        """Publish one foreground request's terminal decision.
+
+        A later request may only measure idle time after this decision.  Failed
+        or abandoned foreground work poisons the session rather than advancing
+        its activity anchor.
+        """
 
         if result.foreground_generation is None:
             return
         clock = time.monotonic() if now is None else now
-        with self._lock:
+        with self._completed:
             state = self._states.get(result.session_key)
             if (
                 state is not None
-                and state.foreground_count == result.foreground_generation
+                and state.pending_generation == result.foreground_generation
             ):
-                state.last_foreground_at = clock
+                if successful:
+                    if (
+                        result.foreground_digest is None
+                        or result.foreground_marker is None
+                    ):
+                        raise RelaySafetyError("foreground completion is missing state")
+                    state.last_foreground_digest = result.foreground_digest
+                    state.last_foreground_at = clock
+                    state.marker = result.foreground_marker
+                    state.foreground_count = result.foreground_generation
+                else:
+                    state.failed_generation = result.foreground_generation
+                state.pending_generation = None
+                self._completed.notify_all()
+
+    def _wait_for_prior_foreground(self, state: SessionState) -> None:
+        """Wait for the preceding foreground decision or fail closed."""
+
+        deadline = time.monotonic() + self.completion_wait_seconds
+        while state.pending_generation is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RelaySafetyError("previous foreground completion timed out")
+            self._completed.wait(remaining)
+        if state.failed_generation is not None:
+            raise RelaySafetyError("previous foreground did not complete successfully")
 
     def classify(
         self, body: bytes, *, now: float | None = None, background_checkpoint: bool = False
@@ -414,18 +462,17 @@ class Classifier:
         private_key = hashlib.sha256(self._salt + prompt_key.encode()).digest()
         session_tag = private_key.hex()[:16]
         digest = _canonical_digest(value)
-        with self._lock:
+        with self._completed:
             state = self._states.get(private_key)
-            elapsed = (
-                None if state is None else max(0.0, clock - state.last_foreground_at)
-            )
             if state is None:
                 if background_checkpoint:
                     raise RelaySafetyError(
                         "background checkpoint arrived before its foreground"
                     )
                 marker = self._new_marker()
-                self._states[private_key] = SessionState(digest, clock, marker)
+                self._states[private_key] = SessionState(
+                    b"", clock, marker, pending_generation=1
+                )
                 return Classification(
                     "foreground_initial",
                     False,
@@ -435,7 +482,16 @@ class Classifier:
                     True,
                     private_key,
                     1,
+                    digest,
+                    marker,
                 )
+            self._wait_for_prior_foreground(state)
+            # A next request can enter while the previous handler is still in
+            # its finally block.  Measure after that completion is published,
+            # not at request arrival, so upstream latency cannot become idle.
+            if now is None:
+                clock = time.monotonic()
+            elapsed = max(0.0, clock - state.last_foreground_at)
             if background_checkpoint or _is_checkpoint(value):
                 return Classification(
                     "background_checkpoint",
@@ -464,11 +520,9 @@ class Classifier:
 
             after_idle = elapsed is not None and elapsed >= self.idle_seconds
             force_burst = after_idle and self.policy != "keep_warm"
-            if force_burst:
-                state.marker = self._new_marker()
-            state.last_foreground_digest = digest
-            state.last_foreground_at = clock
-            state.foreground_count += 1
+            marker = self._new_marker() if force_burst else state.marker
+            generation = state.foreground_count + 1
+            state.pending_generation = generation
             return Classification(
                 (
                     "foreground_resume_after_idle"
@@ -476,12 +530,14 @@ class Classifier:
                     else "foreground_resume_before_idle"
                 ),
                 force_burst,
-                apply_control_marker(body, state.marker),
+                apply_control_marker(body, marker),
                 session_tag,
                 elapsed,
                 True,
                 private_key,
-                state.foreground_count,
+                generation,
+                digest,
+                marker,
             )
 
 
@@ -691,14 +747,16 @@ class Handler(BaseHTTPRequestHandler):
             self.runtime.ledger.unsafe("unsafe_unclassifiable_request")
             self.send_error(422)
             return
-        index = self.runtime.ledger.begin(classified, len(body))
-        upstream = http.client.HTTPSConnection(
-            self.runtime.host,
-            self.runtime.port,
-            timeout=self.runtime.timeout_seconds,
-            context=self.runtime.ssl_context,
-        )
+        upstream: http.client.HTTPSConnection | None = None
+        successful_foreground = False
         try:
+            index = self.runtime.ledger.begin(classified, len(body))
+            upstream = http.client.HTTPSConnection(
+                self.runtime.host,
+                self.runtime.port,
+                timeout=self.runtime.timeout_seconds,
+                context=self.runtime.ssl_context,
+            )
             headers = forward_request_headers(self.headers)
             headers["Content-Length"] = str(len(classified.forwarded_body))
             upstream.request(
@@ -765,6 +823,11 @@ class Handler(BaseHTTPRequestHandler):
                 response_body=bytes(diagnostic_body),
                 response_body_truncated=diagnostic_body_truncated,
             )
+            # Completion is only published after every response byte (and the
+            # terminating chunk, when applicable) reached the downstream
+            # client.  Non-2xx, truncation, writer failures, and transport
+            # errors all leave this false and therefore fail the session closed.
+            successful_foreground = 200 <= response.status < 300
         except (OSError, http.client.HTTPException):
             self.runtime.ledger.unsafe("unsafe_upstream_transport_failure")
             if not self.wfile.closed:
@@ -773,8 +836,11 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
         finally:
-            self.runtime.classifier.complete(classified)
-            upstream.close()
+            self.runtime.classifier.complete(
+                classified, successful=successful_foreground
+            )
+            if upstream is not None:
+                upstream.close()
 
 
 class RelayServer(ThreadingHTTPServer):
