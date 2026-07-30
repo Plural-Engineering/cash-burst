@@ -647,8 +647,8 @@ def run_adapter(
                 "endpoint": endpoint,
                 "artifact_dir": str(artifact_dir),
                 "runtime_dir": str(
-                    RUNTIME_CACHE / "browsergym_miniwob"
-                    if suite == "browsergym_miniwob"
+                    RUNTIME_CACHE / suite
+                    if suite in {"browsergym_miniwob", "bfcl_v4_multi_turn"}
                     else runtime_dir
                 ),
                 "codex_home": str(HOST_CODEX_HOME),
