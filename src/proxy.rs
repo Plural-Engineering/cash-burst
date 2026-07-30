@@ -296,7 +296,11 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "session unavailable").into_response(),
     };
     let upstream_json = match guard.active_checkpoint() {
-        Some(checkpoint) => match provider.rewrite_request(&facts, &checkpoint.value) {
+        Some(checkpoint) => match provider.rewrite_request(
+            &facts,
+            &checkpoint.value,
+            checkpoint.source_lineage.item_count,
+        ) {
             Ok(v) => v,
             Err(_) => {
                 return (

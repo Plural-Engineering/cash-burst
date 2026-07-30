@@ -119,7 +119,12 @@ impl ProviderAdapter for Anthropic {
         messages.push(json!({"role":"user","content":[{"type":"text","text":"Return only a JSON object with facts, decisions, constraints, open_tasks, artifacts, recent_context. Never include secrets, credentials, hidden reasoning, or unsupported claims."}]}));
         Ok(v)
     }
-    fn rewrite_request(&self, f: &RequestFacts, c: &Checkpoint) -> Result<Value, String> {
+    fn rewrite_request(
+        &self,
+        f: &RequestFacts,
+        c: &Checkpoint,
+        _checkpoint_source_items: usize,
+    ) -> Result<Value, String> {
         let mut v = f.canonical.clone();
         let a = v
             .get_mut("messages")
@@ -316,7 +321,7 @@ mod tests {
             recent_context: "r".into(),
             provider_native_output: Vec::new(),
         };
-        let rewritten = Anthropic.rewrite_request(&facts, &checkpoint).unwrap();
+        let rewritten = Anthropic.rewrite_request(&facts, &checkpoint, 0).unwrap();
         let messages = rewritten["messages"].as_array().unwrap();
         assert!(
             messages
@@ -443,7 +448,7 @@ mod tests {
             recent_context: "r".into(),
             provider_native_output: Vec::new(),
         };
-        let messages = Anthropic.rewrite_request(&facts, &checkpoint).unwrap()["messages"]
+        let messages = Anthropic.rewrite_request(&facts, &checkpoint, 0).unwrap()["messages"]
             .as_array()
             .unwrap()
             .clone();
@@ -487,6 +492,6 @@ mod tests {
             recent_turns: 1,
             ..facts
         };
-        assert!(Anthropic.rewrite_request(&orphan, &checkpoint).is_err());
+        assert!(Anthropic.rewrite_request(&orphan, &checkpoint, 0).is_err());
     }
 }

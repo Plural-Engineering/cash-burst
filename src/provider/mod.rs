@@ -34,6 +34,7 @@ pub trait ProviderAdapter: Send + Sync {
         &self,
         facts: &RequestFacts,
         checkpoint: &Checkpoint,
+        checkpoint_source_items: usize,
     ) -> Result<Value, String>;
     fn checkpoint_from_json(&self, body: &Value) -> Result<Checkpoint, String>;
     fn keep_warm_safe(&self, _body: &Value) -> bool {
@@ -62,7 +63,7 @@ pub trait ProviderAdapter: Send + Sync {
             provider_native_output: Vec::new(),
         };
         facts.estimated_compacted_input_tokens = self
-            .rewrite_request(facts, &empty)
+            .rewrite_request(facts, &empty, facts.source_lineage.item_count)
             .ok()
             .map(|rewritten| {
                 estimated_tokens(&rewritten)

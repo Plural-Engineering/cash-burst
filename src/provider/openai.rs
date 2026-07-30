@@ -340,7 +340,12 @@ impl ProviderAdapter for OpenAi {
         }
         Ok(v)
     }
-    fn rewrite_request(&self, f: &RequestFacts, c: &Checkpoint) -> Result<Value, String> {
+    fn rewrite_request(
+        &self,
+        f: &RequestFacts,
+        c: &Checkpoint,
+        checkpoint_source_items: usize,
+    ) -> Result<Value, String> {
         let mut v = f.canonical.clone();
         let turns = v
             .get_mut(self.key())
@@ -348,6 +353,21 @@ impl ProviderAdapter for OpenAi {
             .ok_or_else(|| "unsupported conversation shape".to_string())?;
         if self.chat {
             rewrite_chat_messages(turns, f.recent_turns, c)?;
+            return Ok(v);
+        }
+        if !c.provider_native_output.is_empty() {
+            // A native compaction result is the provider's canonical next
+            // context window.  It replaces the checkpoint source exactly;
+            // only client items appended after that source may follow it.
+            // Session admission has already cryptographically bound this
+            // source count to the request lineage.
+            if checkpoint_source_items == 0 || turns.len() <= checkpoint_source_items {
+                return Err("request does not safely extend checkpoint source".into());
+            }
+            let suffix = turns.split_off(checkpoint_source_items);
+            turns.clear();
+            turns.extend(c.provider_native_output.iter().cloned());
+            turns.extend(suffix);
             return Ok(v);
         }
         if turns.len() <= f.recent_turns {
@@ -362,12 +382,8 @@ impl ProviderAdapter for OpenAi {
             Some("system" | "developer" | "tool") | None => true,
             Some(_) => false,
         });
-        if c.provider_native_output.is_empty() {
-            let checkpoint = serde_json::to_string(c).map_err(|_| "checkpoint serialization")?;
-            turns.push(json!({"role":"system","content":[{"type":"input_text","text":format!("[Cash Burst validated checkpoint]\\n{checkpoint}")} ]}));
-        } else {
-            turns.extend(c.provider_native_output.iter().cloned());
-        }
+        let checkpoint = serde_json::to_string(c).map_err(|_| "checkpoint serialization")?;
+        turns.push(json!({"role":"system","content":[{"type":"input_text","text":format!("[Cash Burst validated checkpoint]\\n{checkpoint}")} ]}));
         turns.extend(tail);
         Ok(v)
     }
@@ -379,13 +395,15 @@ impl ProviderAdapter for OpenAi {
                 .and_then(Value::as_array)
                 .filter(|output| !output.is_empty())
                 .ok_or("checkpoint response missing provider-native output")?;
-            if output.iter().any(|item| {
-                item.get("type").and_then(Value::as_str) != Some("compaction")
-                    || !item
-                        .get("encrypted_content")
-                        .and_then(Value::as_str)
-                        .is_some_and(|content| !content.is_empty())
-            }) {
+            if !output.iter().all(Value::is_object)
+                || !output.iter().any(|item| {
+                    item.get("type").and_then(Value::as_str) == Some("compaction")
+                        && item
+                            .get("encrypted_content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|content| !content.is_empty())
+                })
+            {
                 return Err("checkpoint response contains unsupported provider-native output".into());
             }
             return Ok(Checkpoint {
@@ -542,11 +560,24 @@ mod tests {
         let mut facts = adapter.inspect_request(&request, &headers()).unwrap();
         facts.recent_turns = 1;
         let checkpoint = adapter.checkpoint_from_json(&json!({"output":[{"type":"compaction","encrypted_content":"opaque"}]})).unwrap();
-        let rewritten = adapter.rewrite_request(&facts, &checkpoint).unwrap();
+        let rewritten = adapter.rewrite_request(&facts, &checkpoint, 2).unwrap();
         assert_eq!(rewritten["input"], json!([
             {"type":"compaction","encrypted_content":"opaque"},
             {"role":"user","content":"tail"}
         ]));
+        let canonical = adapter
+            .checkpoint_from_json(&json!({"output":[
+                {"type":"message","id":"item_1","content":"canonical context"},
+                {"type":"compaction","encrypted_content":"opaque"}
+            ]}))
+            .unwrap();
+        let canonical_rewrite = adapter.rewrite_request(&facts, &canonical, 2).unwrap();
+        assert_eq!(canonical_rewrite["input"], json!([
+            {"type":"message","id":"item_1","content":"canonical context"},
+            {"type":"compaction","encrypted_content":"opaque"},
+            {"role":"user","content":"tail"}
+        ]));
+        assert!(adapter.rewrite_request(&facts, &canonical, 3).is_err());
         assert!(adapter
             .checkpoint_from_json(&json!({"output":[{"type":"message","content":"raw history"}]}))
             .is_err());
@@ -592,7 +623,7 @@ mod tests {
             recent_context: "state".into(),
             provider_native_output: Vec::new(),
         };
-        let rewritten = adapter.rewrite_request(&facts, &checkpoint).unwrap();
+        let rewritten = adapter.rewrite_request(&facts, &checkpoint, 0).unwrap();
         let rewritten_messages = rewritten["messages"].as_array().unwrap();
         let use_index = rewritten_messages
             .iter()
@@ -621,7 +652,7 @@ mod tests {
                 {"role":"user","content":"tail"}
             ]
         });
-        assert!(adapter.rewrite_request(&facts, &checkpoint).is_err());
+        assert!(adapter.rewrite_request(&facts, &checkpoint, 0).is_err());
 
         facts.canonical = json!({
             "model":"gpt-5.6-terra",
@@ -631,7 +662,7 @@ mod tests {
                 {"role":"user","content":"tail"}
             ]
         });
-        assert!(adapter.rewrite_request(&facts, &checkpoint).is_err());
+        assert!(adapter.rewrite_request(&facts, &checkpoint, 0).is_err());
     }
 
     #[test]

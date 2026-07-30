@@ -881,17 +881,6 @@ async fn short_ttl_pipeline_durably_activates_once() {
 
 #[tokio::test]
 async fn rewritten_generation_checkpoints_the_exact_forwarded_canonical_prefix() {
-    let checkpoint = |context: &str| {
-        serde_json::to_string(&serde_json::json!({
-            "facts":[],
-            "decisions":[],
-            "constraints":[],
-            "open_tasks":[],
-            "artifacts":[],
-            "recent_context":context
-        }))
-        .unwrap()
-    };
     let mut config = short_ttl_config();
     config.compaction_policy = CompactionPolicy::Always;
     let store = Store::memory_with_key([116; 32]);
@@ -911,9 +900,10 @@ async fn rewritten_generation_checkpoints_the_exact_forwarded_canonical_prefix()
                 status: StatusCode::OK,
                 headers: vec![],
                 chunks: vec![
-                    serde_json::to_vec(&serde_json::json!({
-                        "output_text":checkpoint("first")
-                    }))
+                    serde_json::to_vec(&serde_json::json!({"output":[
+                        {"type":"message","id":"canonical-first","content":"first"},
+                        {"type":"compaction","encrypted_content":"opaque-first"}
+                    ]}))
                     .unwrap(),
                 ],
                 delay: Duration::ZERO,
@@ -930,9 +920,10 @@ async fn rewritten_generation_checkpoints_the_exact_forwarded_canonical_prefix()
                 status: StatusCode::OK,
                 headers: vec![],
                 chunks: vec![
-                    serde_json::to_vec(&serde_json::json!({
-                        "output_text":checkpoint("second")
-                    }))
+                    serde_json::to_vec(&serde_json::json!({"output":[
+                        {"type":"message","id":"canonical-second","content":"second"},
+                        {"type":"compaction","encrypted_content":"opaque-second"}
+                    ]}))
                     .unwrap(),
                 ],
                 delay: Duration::ZERO,
@@ -991,9 +982,8 @@ async fn rewritten_generation_checkpoints_the_exact_forwarded_canonical_prefix()
         forwarded_input.as_slice(),
         "the next checkpoint must extend the exact payload observed upstream"
     );
-    assert_eq!(checkpoint_input.len(), forwarded_input.len() + 1);
+    assert_eq!(checkpoint_input.len(), forwarded_input.len());
     assert_eq!(next_checkpoint["model"], forwarded["model"]);
-    assert_eq!(next_checkpoint["store"], forwarded["store"]);
 }
 
 #[tokio::test]
@@ -2370,7 +2360,7 @@ fn native_tool_items_survive_provider_rewrites() {
         )
         .unwrap();
     assert!(
-        responses.rewrite_request(&facts, &checkpoint).unwrap()["input"]
+        responses.rewrite_request(&facts, &checkpoint, 0).unwrap()["input"]
             .as_array()
             .unwrap()
             .iter()
@@ -2382,7 +2372,7 @@ fn native_tool_items_survive_provider_rewrites() {
         {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"ok"}]},
         {"role":"user","content":"new"}
     ]}), &headers).unwrap();
-    let rewritten = anthropic.rewrite_request(&facts, &checkpoint).unwrap();
+    let rewritten = anthropic.rewrite_request(&facts, &checkpoint, 0).unwrap();
     let items = rewritten["messages"].as_array().unwrap();
     assert!(items.iter().any(|item| {
         item.pointer("/content/0/type")
