@@ -190,6 +190,15 @@ impl ProviderAdapter for OpenAi {
         } else {
             ProviderKind::OpenAiResponses
         };
+        if !self.chat
+            && (body.get("previous_response_id").is_some() || body.get("conversation").is_some())
+        {
+            // Prefix lineage is stateless: a provider-side ancestor could add
+            // input semantics we cannot bind to the client transcript.
+            return Err(
+                "Responses previous_response_id and conversation state are unsupported".into(),
+            );
+        }
         let current_options = body.get("prompt_cache_options");
         let legacy_retention = body.get("prompt_cache_retention");
         if current_options.is_some() && legacy_retention.is_some() {
@@ -555,6 +564,25 @@ mod tests {
         assert!(checkpoint["text"].get("format").is_none());
         for forbidden in ["stream", "store", "include", "tool_choice", "client_metadata"] {
             assert!(checkpoint.get(forbidden).is_none());
+        }
+    }
+
+    #[test]
+    fn responses_rejects_server_side_conversation_ancestors() {
+        let adapter = OpenAi { chat: false, allow_prompt_cache_key: false };
+        for request in [
+            json!({
+                "model":"gpt-5.6-terra",
+                "previous_response_id":"resp_ancestor",
+                "input":[]
+            }),
+            json!({
+                "model":"gpt-5.6-terra",
+                "conversation":"conv_ancestor",
+                "input":[]
+            }),
+        ] {
+            assert!(adapter.inspect_request(&request, &headers()).is_err());
         }
     }
 

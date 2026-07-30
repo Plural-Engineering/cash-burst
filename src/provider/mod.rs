@@ -3,7 +3,7 @@ use crate::model::{
     UsagePricingSemantics,
 };
 use http::HeaderMap;
-use serde_json::Value;
+use serde_json::{Map, Value};
 pub mod anthropic;
 pub mod openai;
 
@@ -98,6 +98,44 @@ fn conversation_items(kind: ProviderKind, body: &Value) -> Result<&[Value], Stri
 }
 
 fn lineage_payload(kind: ProviderKind, body: &Value, item_count: usize) -> Result<Value, String> {
+    if kind == ProviderKind::OpenAiResponses {
+        let items = body
+            .get("input")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "unsupported conversation shape".to_string())?;
+        if item_count > items.len() {
+            return Err("lineage item count exceeds request".into());
+        }
+
+        // Responses clients legitimately vary output and transport controls
+        // between turns (notably `text.format`).  A checkpoint still binds to
+        // the exact transcript prefix, but only request fields that can alter
+        // its input semantics participate in that binding.
+        let mut semantic = Map::new();
+        for key in [
+            "model",
+            "instructions",
+            "tools",
+            "parallel_tool_calls",
+            "reasoning",
+        ] {
+            if let Some(value) = body.get(key) {
+                semantic.insert(key.to_owned(), value.clone());
+            }
+        }
+        semantic.insert("input".into(), Value::Array(items[..item_count].to_vec()));
+        if let Some(verbosity) = body.pointer("/text/verbosity") {
+            semantic.insert(
+                "text".into(),
+                Value::Object(Map::from_iter([(
+                    String::from("verbosity"),
+                    verbosity.clone(),
+                )])),
+            );
+        }
+        return Ok(Value::Object(semantic));
+    }
+
     let mut prefix = body.clone();
     let items = prefix
         .get_mut(conversation_key(kind))
@@ -503,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn lineage_proves_only_strict_append_with_identical_request_settings() {
+    fn responses_lineage_ignores_output_controls_but_binds_input_semantics() {
         use super::ProviderAdapter;
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -516,7 +554,20 @@ mod tests {
         };
         let base = json!({
             "model":"gpt-5.6-terra",
+            "instructions":"stable instructions",
+            "tools":[{"type":"function","name":"lookup"}],
+            "parallel_tool_calls":true,
+            "reasoning":{"effort":"medium"},
+            "text":{"verbosity":"low","format":{"type":"json_schema","name":"plan"}},
             "store":false,
+            "stream":false,
+            "include":["reasoning.encrypted_content"],
+            "tool_choice":"auto",
+            "service_tier":"default",
+            "prompt_cache_key":"lineage",
+            "client_metadata":{"turn":"plan"},
+            "context_management":{"mode":"auto"},
+            "max_output_tokens":1024,
             "input":[{"role":"user","content":"base"}]
         });
         let checkpoint = source_lineage(ProviderKind::OpenAiResponses, &base).unwrap();
@@ -528,7 +579,20 @@ mod tests {
         assert!(request_extends_checkpoint(
             &facts(json!({
                 "model":"gpt-5.6-terra",
-                "store":false,
+                "instructions":"stable instructions",
+                "tools":[{"type":"function","name":"lookup"}],
+                "parallel_tool_calls":true,
+                "reasoning":{"effort":"medium"},
+                "text":{"verbosity":"low","format":{"type":"json_schema","name":"action"}},
+                "store":true,
+                "stream":true,
+                "include":["reasoning.summary"],
+                "tool_choice":{"type":"function","name":"lookup"},
+                "service_tier":"flex",
+                "prompt_cache_key":"different-turn-key",
+                "client_metadata":{"turn":"action"},
+                "context_management":{"mode":"compact"},
+                "max_output_tokens":64,
                 "input":[
                     {"role":"user","content":"base"},
                     {"role":"assistant","content":"extension"}
@@ -537,18 +601,49 @@ mod tests {
             &checkpoint
         ));
         for stale in [
-            base,
             json!({
                 "model":"gpt-5.6-terra",
-                "store":false,
+                "instructions":"stable instructions",
+                "tools":[{"type":"function","name":"lookup"}],
+                "parallel_tool_calls":true,
+                "reasoning":{"effort":"medium"},
+                "text":{"verbosity":"low"},
                 "input":[
                     {"role":"user","content":"different"},
                     {"role":"assistant","content":"extension"}
                 ]
             }),
             json!({
+                "model":"gpt-5.6-sol",
+                "instructions":"stable instructions",
+                "tools":[{"type":"function","name":"lookup"}],
+                "parallel_tool_calls":true,
+                "reasoning":{"effort":"medium"},
+                "text":{"verbosity":"low"},
+                "input":[
+                    {"role":"user","content":"base"},
+                    {"role":"assistant","content":"extension"}
+                ]
+            }),
+            json!({
                 "model":"gpt-5.6-terra",
-                "store":true,
+                "instructions":"changed instructions",
+                "tools":[{"type":"function","name":"lookup"}],
+                "parallel_tool_calls":true,
+                "reasoning":{"effort":"medium"},
+                "text":{"verbosity":"low"},
+                "input":[
+                    {"role":"user","content":"base"},
+                    {"role":"assistant","content":"extension"}
+                ]
+            }),
+            json!({
+                "model":"gpt-5.6-terra",
+                "instructions":"stable instructions",
+                "tools":[{"type":"function","name":"changed"}],
+                "parallel_tool_calls":false,
+                "reasoning":{"effort":"high"},
+                "text":{"verbosity":"high"},
                 "input":[
                     {"role":"user","content":"base"},
                     {"role":"assistant","content":"extension"}
