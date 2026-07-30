@@ -624,7 +624,16 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
             .await;
         }
     };
-    let checkpoint = match validate(&checkpoint_bytes, 64 * 1024, 8 * 1024) {
+    // Provider-native compaction is an opaque encrypted context item, not the
+    // small plaintext summary used by chat/Anthropic adapters. The response
+    // body was already read through the configured checkpoint bound, so do
+    // not reapply the legacy 64 KiB summary limit to a valid native payload.
+    let checkpoint_limit = if provider_checkpoint.provider_native_output.is_empty() {
+        64 * 1024
+    } else {
+        state.config.checkpoint_response_limit
+    };
+    let checkpoint = match validate(&checkpoint_bytes, checkpoint_limit, 8 * 1024) {
         Ok(v) => v,
         Err(_) => {
             return record_background(

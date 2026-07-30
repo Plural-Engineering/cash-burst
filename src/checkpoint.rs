@@ -325,6 +325,25 @@ mod tests {
     }
 
     #[test]
+    fn provider_native_checkpoint_uses_the_configured_response_bound() {
+        let checkpoint = Checkpoint {
+            facts: vec![],
+            decisions: vec![],
+            constraints: vec![],
+            open_tasks: vec![],
+            artifacts: vec![],
+            recent_context: String::new(),
+            provider_native_output: vec![serde_json::json!({
+                "type": "compaction",
+                "encrypted_content": "x".repeat(96 * 1024)
+            })],
+        };
+        let bytes = serde_json::to_vec(&checkpoint).unwrap();
+        assert!(validate(&bytes, 64 * 1024, 8 * 1024).is_err());
+        assert!(validate(&bytes, 256 * 1024, 8 * 1024).is_ok());
+    }
+
+    #[test]
     fn adaptive_prices_checkpoint_bins_and_expired_to_compacted_resume() {
         let profile = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
         let decision = economic_decision(10_000, &profile).unwrap();
