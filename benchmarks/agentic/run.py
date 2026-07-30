@@ -620,6 +620,17 @@ def run_adapter(
                 "codex_home": str(HOST_CODEX_HOME),
                 "codex_bin": str(CODEX_BIN),
                 "idle_seconds": idle,
+                # The forced condition must observe a completed background
+                # compaction before issuing its one resumed request.  Native
+                # compaction is asynchronous relative to the foreground
+                # trajectory, so retain one bounded idle interval only for
+                # this exact forced always proof.
+                "checkpoint_settle_seconds": (
+                    idle
+                    if plan["condition"] == "forced_cache_burst"
+                    and plan["policy"] == "always"
+                    else 0
+                ),
                 "model": preregistration["model"],
                 "seed": plan["seed"],
             },

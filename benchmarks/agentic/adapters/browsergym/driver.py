@@ -132,8 +132,9 @@ def run_agent(request: dict[str, Any], artifacts: Path) -> dict[str, Any]:
     if not codex_home.is_dir() or not codex_bin.is_file():
         raise ProtocolError("Codex authentication home or binary is unavailable")
     idle_seconds = float(request["idle_seconds"])
+    checkpoint_settle_seconds = float(request.get("checkpoint_settle_seconds", 0))
     max_steps = int(request["max_steps"])
-    if idle_seconds < 0 or max_steps < 1:
+    if idle_seconds < 0 or checkpoint_settle_seconds < 0 or max_steps < 1:
         raise ProtocolError("invalid idle duration or maximum step count")
 
     env, obs, reset_info = _open_environment(int(request["seed"]))
@@ -187,6 +188,8 @@ def run_agent(request: dict[str, Any], artifacts: Path) -> dict[str, Any]:
         while steps < max_steps and not (terminated or truncated):
             idle_started = time.monotonic()
             time.sleep(idle_seconds)
+            if checkpoint_settle_seconds:
+                time.sleep(checkpoint_settle_seconds)
             observed_idle = time.monotonic() - idle_started
             prompt = _prompt(obs, action_space, planning=False)
             turn = _codex_turn(
