@@ -963,9 +963,14 @@ fn background_response_success(
 fn native_openai_compaction_envelope(value: &serde_json::Value) -> bool {
     value
         .get("output")
-        .or_else(|| value.pointer("/response/output"))
         .and_then(serde_json::Value::as_array)
         .filter(|output| !output.is_empty())
+        .or_else(|| {
+            value
+                .pointer("/response/output")
+                .and_then(serde_json::Value::as_array)
+                .filter(|output| !output.is_empty())
+        })
         .is_some()
 }
 

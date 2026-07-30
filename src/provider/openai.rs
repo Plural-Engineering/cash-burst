@@ -8,6 +8,16 @@ use serde_json::{Value, json};
 
 const CHECKPOINT_INSTRUCTION: &str = "Return only a JSON object with required fields facts, decisions, constraints, open_tasks, artifacts, recent_context. Do not include credentials, secrets, hidden reasoning, or claims unsupported by the conversation.";
 
+fn is_native_compaction_item(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("compaction" | "compaction_summary" | "context_compaction")
+    ) && item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|content| !content.is_empty())
+}
+
 fn checkpoint_schema() -> Value {
     json!({
         "type": "object",
@@ -391,18 +401,16 @@ impl ProviderAdapter for OpenAi {
         if !self.chat {
             let output = body
                 .get("output")
-                .or_else(|| body.pointer("/response/output"))
                 .and_then(Value::as_array)
                 .filter(|output| !output.is_empty())
+                .or_else(|| {
+                    body.pointer("/response/output")
+                        .and_then(Value::as_array)
+                        .filter(|output| !output.is_empty())
+                })
                 .ok_or("checkpoint response missing provider-native output")?;
             if !output.iter().all(Value::is_object)
-                || !output.iter().any(|item| {
-                    item.get("type").and_then(Value::as_str) == Some("compaction")
-                        && item
-                            .get("encrypted_content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|content| !content.is_empty())
-                })
+                || !output.iter().any(is_native_compaction_item)
             {
                 return Err("checkpoint response contains unsupported provider-native output".into());
             }
@@ -579,8 +587,34 @@ mod tests {
         ]));
         assert!(adapter.rewrite_request(&facts, &canonical, 3).is_err());
         assert!(adapter
+            .checkpoint_from_json(&json!({
+                "output": [],
+                "response": {"output": canonical.provider_native_output}
+            }))
+            .is_ok());
+        assert!(adapter
             .checkpoint_from_json(&json!({"output":[{"type":"message","content":"raw history"}]}))
             .is_err());
+    }
+
+    #[test]
+    fn responses_accepts_official_native_compaction_variants_with_encryption() {
+        let adapter = OpenAi { chat: false, allow_prompt_cache_key: false };
+        for kind in ["compaction", "compaction_summary", "context_compaction"] {
+            let output = json!([
+                {"type":"message","id":"item_1","content":"canonical context"},
+                {"type":kind,"encrypted_content":"opaque"}
+            ]);
+            let checkpoint = adapter.checkpoint_from_json(&json!({"output": output})).unwrap();
+            assert_eq!(Value::Array(checkpoint.provider_native_output), output);
+        }
+        for output in [
+            json!([{"type":"unknown_compaction","encrypted_content":"opaque"}]),
+            json!([{"type":"context_compaction"}]),
+            json!([{"type":"compaction_summary","encrypted_content":""}]),
+        ] {
+            assert!(adapter.checkpoint_from_json(&json!({"output": output})).is_err());
+        }
     }
 
     #[test]
