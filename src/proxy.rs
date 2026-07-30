@@ -1,11 +1,14 @@
 //! Loopback reverse proxy. Streaming bodies are forwarded byte-for-byte.
 use crate::{
-    checkpoint::{checkpoint_cost_micro_usd, request_economic_decision, validate},
+    checkpoint::{
+        checkpoint_cost_micro_usd, observed_reuse_economic_decision, request_economic_decision,
+        validate,
+    },
     config::{CompactionPolicy, Config},
     model::{RequestFacts, Usage},
     provider::{adapter, kind_for_path},
     scheduler::Scheduler,
-    sessions::SessionRegistry,
+    sessions::{AdaptiveCheckpointState, SessionRegistry},
     store::{CheckpointRecoveryRequest, Store, metrics::MetricEvent},
 };
 use axum::{
@@ -431,6 +434,7 @@ async fn complete_success(
 ) {
     if let Some(total) = usage.as_ref().and_then(observed_total_input_tokens) {
         let _ = guard.set_observed_total_input_tokens(total);
+        guard.record_post_idle_reuse();
     }
     record(state, &facts, usage, estimate).await;
     let completed = guard.complete();
@@ -503,8 +507,31 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         return;
     }
     let profile = &facts.profile;
-    let economic_estimate = request_economic_decision(&facts);
+    let mut economic_estimate = request_economic_decision(&facts);
     if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
+        // Reaching this callback proves only that the session was idle. It
+        // says nothing about whether users resume it after expiry, so capture
+        // an idle boundary and require previous provider-accounted resumes
+        // from this exact session before creating paid background traffic.
+        if !state.sessions.mark_idle_boundary(&id, generation).await {
+            return;
+        }
+        let Some(adaptive_state) = state
+            .sessions
+            .adaptive_checkpoint_state(&id, generation)
+            .await
+        else {
+            return;
+        };
+        let observed_reuse = match adaptive_state {
+            AdaptiveCheckpointState::ActiveCheckpoint => {
+                record_background(&state, &facts, "checkpoint", "active_checkpoint_skip", None)
+                    .await;
+                return;
+            }
+            AdaptiveCheckpointState::ObservedReuse(count) => count,
+        };
+        economic_estimate = observed_reuse_economic_decision(&facts, observed_reuse);
         let Some(decision) = economic_estimate.as_ref() else {
             record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
             return;

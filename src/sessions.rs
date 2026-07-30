@@ -26,6 +26,14 @@ struct Session {
     facts: Option<RequestFacts>,
     headers: HeaderMap,
     checkpoint: Option<ActiveCheckpoint>,
+    /// A completed foreground turn after a scheduler-observed idle boundary is
+    /// evidence that this particular local session is actually resumed after
+    /// idle. It is deliberately volatile and provider/model scoped: restart,
+    /// eviction, or a different provider/model starts from no evidence.
+    observed_post_idle_reuses: i64,
+    reuse_provider: Option<crate::model::ProviderKind>,
+    reuse_model: Option<String>,
+    idle_boundary_generation: Option<u64>,
     /// A checkpoint write owns this generation until the durable transaction
     /// commits or fails.  New requests wait rather than racing a durable CAS.
     activation_lease: Option<u64>,
@@ -37,6 +45,16 @@ pub struct GenerationGuard {
     id: String,
     generation: u64,
     guard: OwnedMutexGuard<Session>,
+    post_idle_resume: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptiveCheckpointState {
+    /// A valid checkpoint already owns this lineage. Adaptive policy never
+    /// creates a second checkpoint until that checkpoint is no longer active.
+    ActiveCheckpoint,
+    /// Historical, provider-accounted post-idle resumes for this session.
+    ObservedReuse(i64),
 }
 
 /// Owns the activation reservation.  Dropping it releases the reservation,
@@ -114,10 +132,22 @@ impl SessionRegistry {
             }
             break guard;
         };
+        if guard.reuse_provider != Some(facts.provider)
+            || guard.reuse_model.as_deref() != Some(&facts.model)
+        {
+            guard.observed_post_idle_reuses = 0;
+            guard.reuse_provider = Some(facts.provider);
+            guard.reuse_model = Some(facts.model.clone());
+            guard.idle_boundary_generation = None;
+        }
         if guard.checkpoint.as_ref().is_some_and(|checkpoint| {
             !crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
         }) {
             guard.checkpoint = None;
+            // A transcript branch is not evidence that the newly selected
+            // lineage will be resumed after idle.
+            guard.observed_post_idle_reuses = 0;
+            guard.idle_boundary_generation = None;
         }
         let recovered = recovered.filter(|checkpoint| {
             crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
@@ -146,10 +176,12 @@ impl SessionRegistry {
         guard.facts = Some(facts);
         guard.headers = headers;
         let generation = guard.generation;
+        let post_idle_resume = guard.idle_boundary_generation.take().is_some();
         Ok(GenerationGuard {
             id,
             generation,
             guard,
+            post_idle_resume,
         })
     }
 
@@ -182,6 +214,42 @@ impl SessionRegistry {
         (state.generation == generation && !state.active)
             .then(|| Some((state.facts.clone()?, state.headers.clone())))
             .flatten()
+    }
+
+    /// Records that the scheduler reached the provider-cache idle boundary
+    /// while this generation was inactive. A later successful request is the
+    /// only event that can turn this into reuse evidence.
+    pub async fn mark_idle_boundary(&self, id: &str, generation: u64) -> bool {
+        let Some(cell) = self.sessions.lock().ok().and_then(|m| m.get(id).cloned()) else {
+            return false;
+        };
+        let mut state = cell.lock().await;
+        if state.generation != generation || state.active {
+            return false;
+        }
+        state.idle_boundary_generation = Some(generation);
+        true
+    }
+
+    /// Returns only evidence safe for adaptive admission. An active checkpoint
+    /// always wins over historical reuse, preventing repeated compaction along
+    /// a still-valid conversation lineage.
+    pub async fn adaptive_checkpoint_state(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Option<AdaptiveCheckpointState> {
+        let cell = self.sessions.lock().ok()?.get(id)?.clone();
+        let state = cell.lock().await;
+        if state.generation != generation || state.active {
+            return None;
+        }
+        if state.checkpoint.is_some() {
+            return Some(AdaptiveCheckpointState::ActiveCheckpoint);
+        }
+        Some(AdaptiveCheckpointState::ObservedReuse(
+            state.observed_post_idle_reuses,
+        ))
     }
 
     pub async fn activate_if_current(
@@ -369,6 +437,15 @@ impl GenerationGuard {
             .ok_or("generation facts unavailable")?
             .observed_total_input_tokens = Some(tokens);
         Ok(())
+    }
+    /// Counts only a completed post-idle resume with provider usage. Missing
+    /// usage must not bootstrap the adaptive policy from a local estimate.
+    pub fn record_post_idle_reuse(&mut self) {
+        if self.post_idle_resume {
+            self.guard.observed_post_idle_reuses =
+                self.guard.observed_post_idle_reuses.saturating_add(1);
+            self.post_idle_resume = false;
+        }
     }
     pub fn activate(&mut self, checkpoint: ActiveCheckpoint) -> Result<(), String> {
         if checkpoint.generation != self.generation || !self.guard.active {
@@ -658,6 +735,72 @@ mod tests {
                 .begin("large".into(), oversized, HeaderMap::new(), None)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_reuse_requires_a_completed_post_idle_provider_turn() {
+        let sessions = SessionRegistry::default();
+        let first = sessions
+            .begin("reuse".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap()
+            .complete();
+        assert!(sessions.mark_idle_boundary("reuse", first.generation).await);
+        assert_eq!(
+            sessions
+                .adaptive_checkpoint_state("reuse", first.generation)
+                .await,
+            Some(AdaptiveCheckpointState::ObservedReuse(0))
+        );
+
+        let mut resumed = sessions
+            .begin("reuse".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        // Merely beginning a request cannot create evidence; it must be a
+        // completed provider-accounted foreground generation.
+        resumed.record_post_idle_reuse();
+        let resumed = resumed.complete();
+        assert!(
+            sessions
+                .mark_idle_boundary("reuse", resumed.generation)
+                .await
+        );
+        assert_eq!(
+            sessions
+                .adaptive_checkpoint_state("reuse", resumed.generation)
+                .await,
+            Some(AdaptiveCheckpointState::ObservedReuse(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_never_recompacts_an_active_checkpoint_lineage() {
+        let sessions = SessionRegistry::default();
+        let mut generation = sessions
+            .begin("checkpointed".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        let number = generation.generation();
+        generation
+            .activate(ActiveCheckpoint {
+                generation: number,
+                value: recovered(generation.facts().unwrap().source_lineage.clone()).value,
+                source_lineage: generation.facts().unwrap().source_lineage.clone(),
+            })
+            .unwrap();
+        let completed = generation.complete();
+        assert!(
+            sessions
+                .mark_idle_boundary("checkpointed", completed.generation)
+                .await
+        );
+        assert_eq!(
+            sessions
+                .adaptive_checkpoint_state("checkpointed", completed.generation)
+                .await,
+            Some(AdaptiveCheckpointState::ActiveCheckpoint)
         );
     }
 }

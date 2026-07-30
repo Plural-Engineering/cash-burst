@@ -880,6 +880,71 @@ async fn short_ttl_pipeline_durably_activates_once() {
 }
 
 #[tokio::test]
+async fn adaptive_requires_observed_idle_reuse_then_never_recompacts_active_lineage() {
+    let store = Store::memory_with_key([118; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        vec![
+            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
+            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
+            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
+            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[{"type":"compaction","encrypted_content":"observed-reuse"}],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
+            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
+            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
+        ],
+    )
+    .await;
+
+    // Every early boundary is a short-horizon reject: no checkpoint request
+    // is sent until prior, provider-accounted post-idle resumes repay it.
+    for _ in 0..3 {
+        assert_eq!(
+            post(
+                &proxy,
+                "/v1/responses",
+                "observed-reuse",
+                long_responses_request()
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    eventually_events(&store, 6).await;
+    assert_eq!(
+        upstream.seen.lock().await.len(),
+        4,
+        "three observed foreground resumes then one amortizing checkpoint"
+    );
+
+    assert_eq!(
+        post(
+            &proxy,
+            "/v1/responses",
+            "observed-reuse",
+            extended_long_responses_request("after checkpoint"),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_checkpoint(&sessions, "observed-reuse").await;
+    eventually_seen(&upstream, 5).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        upstream.seen.lock().await.len(),
+        5,
+        "an active checkpoint may serve the lineage but adaptive must not make another one"
+    );
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert!(report.background_outcomes.iter().any(|outcome| {
+        outcome.event_kind == "checkpoint" && outcome.outcome == "active_checkpoint_skip"
+    }));
+}
+
+#[tokio::test]
 async fn rewritten_generation_checkpoints_the_exact_forwarded_canonical_prefix() {
     let mut config = short_ttl_config();
     config.compaction_policy = CompactionPolicy::Always;
@@ -1759,17 +1824,21 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
 }
 
 #[tokio::test]
-async fn offline_evaluation_proves_economic_compaction_restart_and_hurdle_rejection() {
+async fn offline_evaluation_preserves_restart_accounting_and_hurdle_rejection() {
     use cash_burst::store::CheckpointRecoveryRequest;
 
-    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"offline proof"}"#;
     let state = tempfile::tempdir().unwrap();
     let database = state.path().join("cash-burst.sqlite3");
     let key = [95; 32];
     let original = long_responses_request();
     let initial_store = Store::open_with_key(&database, key).unwrap();
+    let mut initial_config = short_ttl_config();
+    // This restart/rewrite fixture verifies the explicit `Always` control.
+    // Adaptive now requires completed post-idle reuse evidence and therefore
+    // must not manufacture its first checkpoint from a configured forecast.
+    initial_config.compaction_policy = CompactionPolicy::Always;
     let initial = restartable_pipeline(
-        short_ttl_config(),
+        initial_config,
         initial_store.clone(),
         vec![
             Fixture {
@@ -1783,13 +1852,7 @@ async fn offline_evaluation_proves_economic_compaction_restart_and_hurdle_reject
             Fixture {
                 status: StatusCode::OK,
                 headers: vec![],
-                chunks: vec![
-                    format!(
-                        r#"{{"output_text":{}}}"#,
-                        serde_json::to_string(checkpoint).unwrap()
-                    )
-                    .into_bytes(),
-                ],
+                chunks: vec![br#"{"output":[{"type":"compaction","encrypted_content":"offline-proof"}],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()],
                 delay: Duration::ZERO,
             },
         ],
@@ -1836,8 +1899,10 @@ async fn offline_evaluation_proves_economic_compaction_restart_and_hurdle_reject
             .unwrap()
             .is_some()
     );
+    let mut resumed_config = short_ttl_config();
+    resumed_config.compaction_policy = CompactionPolicy::Always;
     let resumed = restartable_pipeline(
-        short_ttl_config(),
+        resumed_config,
         resumed_store.clone(),
         vec![Fixture {
             status: StatusCode::OK,
@@ -1869,7 +1934,7 @@ async fn offline_evaluation_proves_economic_compaction_restart_and_hurdle_reject
     assert!(
         String::from_utf8(rewritten)
             .unwrap()
-            .contains("Cash Burst validated checkpoint")
+            .contains("encrypted_content")
     );
     let report = resumed_store.stats(StatsFilter::default()).unwrap();
     assert_eq!(report.event_count, 3);
@@ -1880,12 +1945,15 @@ async fn offline_evaluation_proves_economic_compaction_restart_and_hurdle_reject
             report.provider_reported_cache_read_tokens,
             report.provider_reported_cache_write_tokens,
         ),
-        (2041, 3, 37, 0),
+        (4041, 4, 37, 0),
         "provider-shaped usage is accounted independently from local estimates"
     );
     assert!(report.estimated_avoided_tokens > 0);
     assert!(report.estimated_gross_savings_micro_usd > 0);
-    assert!(report.estimated_net_savings_micro_usd > 0);
+    assert!(
+        report.estimated_net_savings_micro_usd <= 0,
+        "the explicit always-control must expose a conservatively priced loss rather than claim savings"
+    );
     assert_eq!(report.checkpoint_outcomes.len(), 1);
     resumed.close(&resumed_store).await;
 

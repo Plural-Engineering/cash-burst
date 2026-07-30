@@ -43,8 +43,16 @@ pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<Economic
     {
         return None;
     }
+    // A scheduled checkpoint has no provider response yet.  In particular,
+    // OpenAI's prefix-cache routing and retention are not a promise that this
+    // background request will read the prefix.  Price every provider-visible
+    // prefix token as ordinary input at admission time.  If the provider later
+    // reports an actual cache read, metrics record that measured counter and
+    // its exact price separately.
     let checkpoint_input_tokens = match profile.pricing_semantics {
-        UsagePricingSemantics::Disjoint => profile.estimated_checkpoint_uncached_input_tokens,
+        UsagePricingSemantics::Disjoint => {
+            prefix.checked_add(profile.estimated_checkpoint_uncached_input_tokens)?
+        }
         UsagePricingSemantics::OpenAiInputIncludesCacheSubsets => prefix
             .checked_add(profile.estimated_checkpoint_uncached_input_tokens)?
             .checked_add(profile.estimated_checkpoint_cache_write_tokens)?,
@@ -53,7 +61,7 @@ pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<Economic
         &Usage {
             input_tokens: checkpoint_input_tokens,
             output_tokens: profile.expected_output_tokens,
-            cache_read_tokens: prefix,
+            cache_read_tokens: 0,
             cache_write_tokens: profile.estimated_checkpoint_cache_write_tokens,
             pricing_semantics: profile.pricing_semantics,
         },
@@ -86,7 +94,7 @@ pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<Economic
     Some(EconomicDecision {
         estimated: true,
         prefix_tokens: prefix,
-        checkpoint_cache_read_tokens: prefix,
+        checkpoint_cache_read_tokens: 0,
         checkpoint_uncached_input_tokens: profile.estimated_checkpoint_uncached_input_tokens,
         checkpoint_cache_write_tokens: profile.estimated_checkpoint_cache_write_tokens,
         checkpoint_output_tokens: profile.expected_output_tokens,
@@ -120,9 +128,6 @@ pub fn request_economic_decision(facts: &RequestFacts) -> Option<EconomicDecisio
                 "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-terra"
             ) && facts.whole_request_tokens > 272_000
         }
-        // Current Anthropic profiles can enter premium long-context pricing.
-        // Until a profile expresses that tier explicitly, reject before the
-        // documented 200K boundary instead of applying the base rate.
         ProviderKind::AnthropicMessages => facts.whole_request_tokens > 200_000,
     };
     if facts.whole_request_tokens <= 0
@@ -140,6 +145,24 @@ pub fn request_economic_decision(facts: &RequestFacts) -> Option<EconomicDecisio
         .estimated_compacted_input_tokens
         .max(profile.estimated_compacted_input_tokens);
     economic_decision(facts.cacheable_prefix_tokens.min(observed_input), &profile)
+}
+
+/// Computes an adaptive decision only from completed, provider-accounted
+/// post-idle resumes observed in this exact local session.  Configured resume
+/// counts are intentionally not an input: they are planning hints, not proof
+/// that a future user turn will arrive.
+pub fn observed_reuse_economic_decision(
+    facts: &RequestFacts,
+    observed_post_idle_reuses: i64,
+) -> Option<EconomicDecision> {
+    if observed_post_idle_reuses <= 0 {
+        return None;
+    }
+    let mut profile = facts.profile.clone();
+    profile.expected_resume_cache_reads = observed_post_idle_reuses;
+    let mut observed_facts = facts.clone();
+    observed_facts.profile = profile;
+    request_economic_decision(&observed_facts)
 }
 pub fn economic_gate(cost: i64, savings: i64, resumes: i64, prefix: i64, minimum: i64) -> bool {
     prefix >= minimum
@@ -347,15 +370,51 @@ mod tests {
     fn adaptive_prices_checkpoint_bins_and_expired_to_compacted_resume() {
         let profile = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
         let decision = economic_decision(10_000, &profile).unwrap();
-        assert_eq!(decision.checkpoint_cache_read_tokens, 10_000);
+        assert_eq!(decision.checkpoint_cache_read_tokens, 0);
         assert_eq!(decision.checkpoint_uncached_input_tokens, 256);
         assert_eq!(decision.checkpoint_cache_write_tokens, 256);
         assert_eq!(decision.checkpoint_output_tokens, 1024);
         assert_eq!(decision.estimated_compacted_input_tokens, 2048);
-        assert_eq!(decision.checkpoint_cost_micro_usd, 19_300);
+        assert_eq!(decision.checkpoint_cost_micro_usd, 41_800);
         assert_eq!(decision.expired_input_cost_micro_usd, 25_000);
         assert_eq!(decision.compacted_input_cost_micro_usd, 5_120);
         assert_eq!(decision.per_resume_savings_micro_usd, 19_880);
+        assert!(
+            !decision.accepted,
+            "one configured future resume must not repay a conservatively priced checkpoint"
+        );
+    }
+
+    #[test]
+    fn adaptive_requires_observed_reuse_and_prices_native_prefix_as_uncached() {
+        let mut facts = RequestFacts {
+            provider: ProviderKind::OpenAiResponses,
+            model: "gpt-5.6-terra".into(),
+            session_id: "session".into(),
+            stream: false,
+            ttl_secs: 1800,
+            whole_request_tokens: 40_000,
+            cacheable_prefix_tokens: 30_000,
+            estimated_compacted_input_tokens: 2_048,
+            observed_total_input_tokens: Some(40_000),
+            cache_write_price_known: true,
+            profile: model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap(),
+            canonical: serde_json::json!({"input": []}),
+            recent_turns: 2,
+            source_lineage: crate::model::SourceLineage {
+                digest: [0; 32],
+                item_count: 1,
+            },
+            keep_warm_safe: false,
+        };
+        facts.profile.expected_output_tokens = 1;
+        facts.profile.required_savings_micro_usd = 0;
+        facts.profile.safety_margin_micro_usd = 0;
+        assert!(observed_reuse_economic_decision(&facts, 0).is_none());
+        let decision = observed_reuse_economic_decision(&facts, 3).unwrap();
+        assert_eq!(decision.checkpoint_cache_read_tokens, 0);
+        assert!(decision.checkpoint_cost_micro_usd > 75_000);
+        assert_eq!(decision.expected_resume_cache_reads, 3);
         assert!(decision.accepted);
     }
 
@@ -383,9 +442,9 @@ mod tests {
         let profile =
             model_profile(ProviderKind::AnthropicMessages, "claude-sonnet-4-6", None).unwrap();
         let decision = economic_decision(10_000, &profile).unwrap();
-        assert_eq!(decision.checkpoint_cost_micro_usd, 19_128);
+        assert_eq!(decision.checkpoint_cost_micro_usd, 46_128);
         assert_eq!(decision.expired_input_cost_micro_usd, 30_000);
         assert_eq!(decision.compacted_input_cost_micro_usd, 6_144);
-        assert!(decision.accepted);
+        assert!(!decision.accepted);
     }
 }
