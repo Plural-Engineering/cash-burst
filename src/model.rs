@@ -114,6 +114,8 @@ pub struct Checkpoint {
     pub open_tasks: Vec<String>,
     pub artifacts: Vec<Artifact>,
     pub recent_context: String,
+    #[serde(default)]
+    pub provider_native_output: Vec<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artifact {

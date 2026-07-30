@@ -355,7 +355,9 @@ class Classifier:
         self._states: dict[bytes, SessionState] = {}
         self._lock = threading.Lock()
 
-    def classify(self, body: bytes, *, now: float | None = None) -> Classification:
+    def classify(
+        self, body: bytes, *, now: float | None = None, background_checkpoint: bool = False
+    ) -> Classification:
         clock = time.monotonic() if now is None else now
         try:
             value = json.loads(body)
@@ -372,7 +374,7 @@ class Classifier:
             elapsed = (
                 None if state is None else max(0.0, clock - state.last_foreground_at)
             )
-            if _is_checkpoint(value):
+            if background_checkpoint or _is_checkpoint(value):
                 return Classification(
                     "background_checkpoint", False, body, session_tag, elapsed
                 )
@@ -585,7 +587,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:
-        if self.path != "/responses":
+        if self.path not in {"/responses", "/responses/compact"}:
             self.runtime.ledger.unsafe("unsafe_unexpected_path")
             self.send_error(404)
             return
@@ -603,7 +605,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         try:
-            classified = self.runtime.classifier.classify(body)
+            classified = self.runtime.classifier.classify(
+                body, background_checkpoint=self.path == "/responses/compact"
+            )
         except RelaySafetyError:
             self.runtime.ledger.unsafe("unsafe_unclassifiable_request")
             self.send_error(422)

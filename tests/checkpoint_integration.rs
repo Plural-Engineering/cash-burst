@@ -17,6 +17,7 @@ fn gate_and_schema_are_strict() {
             state: "s".into(),
         }],
         recent_context: "x".into(),
+        provider_native_output: Vec::new(),
     };
     let b = serde_json::to_vec(&c).unwrap();
     assert!(validate(&b, 1024, 32).is_ok());

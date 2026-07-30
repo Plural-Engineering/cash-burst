@@ -59,6 +59,7 @@ pub trait ProviderAdapter: Send + Sync {
             open_tasks: Vec::new(),
             artifacts: Vec::new(),
             recent_context: String::new(),
+            provider_native_output: Vec::new(),
         };
         facts.estimated_compacted_input_tokens = self
             .rewrite_request(facts, &empty)

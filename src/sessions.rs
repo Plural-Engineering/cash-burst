@@ -461,6 +461,7 @@ mod tests {
                 open_tasks: Vec::new(),
                 artifacts: Vec::new(),
                 recent_context: "state".into(),
+                provider_native_output: Vec::new(),
             },
             source_lineage: lineage,
         }

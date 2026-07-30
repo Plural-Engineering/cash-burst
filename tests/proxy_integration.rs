@@ -36,12 +36,14 @@ struct Upstream {
     fixtures: Arc<Mutex<VecDeque<Fixture>>>,
     seen: Arc<Mutex<Vec<Vec<u8>>>>,
     headers: Arc<Mutex<Vec<HeaderMap>>>,
+    paths: Arc<Mutex<Vec<String>>>,
 }
 
 async fn upstream_handler(
     State(upstream): State<Upstream>,
     request: Request<Body>,
 ) -> Response<Body> {
+    upstream.paths.lock().await.push(request.uri().path().to_owned());
     upstream
         .headers
         .lock()
@@ -824,7 +826,6 @@ async fn buffered_provider_error_envelopes_are_never_successful_activity() {
 
 #[tokio::test]
 async fn short_ttl_pipeline_durably_activates_once() {
-    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"saved"}"#;
     let store = Store::memory_with_key([91; 32]);
     let (proxy, upstream, sessions) = pipeline_with(
         short_ttl_config(),
@@ -841,13 +842,7 @@ async fn short_ttl_pipeline_durably_activates_once() {
             Fixture {
                 status: StatusCode::OK,
                 headers: vec![],
-                chunks: vec![
-                    format!(
-                        r#"{{"output_text":{}}}"#,
-                        serde_json::to_string(checkpoint).unwrap()
-                    )
-                    .into_bytes(),
-                ],
+                chunks: vec![br#"{"output":[{"type":"compaction","encrypted_content":"opaque"}],"usage":{"input_tokens":7,"output_tokens":1}}"#.to_vec()],
                 delay: Duration::ZERO,
             },
         ],
@@ -866,6 +861,7 @@ async fn short_ttl_pipeline_durably_activates_once() {
     eventually_seen(&upstream, 2).await;
     eventually_events(&store, 2).await;
     eventually_checkpoint(&sessions, "ttl").await;
+    assert_eq!(upstream.paths.lock().await[1], "/v1/responses/compact");
     assert!(
         store
             .recover_checkpoint(cash_burst::store::CheckpointRecoveryRequest {
@@ -2360,6 +2356,7 @@ fn native_tool_items_survive_provider_rewrites() {
         open_tasks: vec![],
         artifacts: vec![],
         recent_context: "x".into(),
+        provider_native_output: Vec::new(),
     };
     let responses = adapter(ProviderKind::OpenAiResponses, false);
     let facts = responses

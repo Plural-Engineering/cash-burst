@@ -32,6 +32,7 @@ fn checkpoint() -> Checkpoint {
         open_tasks: vec![],
         artifacts: vec![],
         recent_context: "recent".into(),
+        provider_native_output: Vec::new(),
     }
 }
 fn lineage() -> cash_burst::model::SourceLineage {

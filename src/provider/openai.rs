@@ -43,15 +43,6 @@ fn checkpoint_schema() -> Value {
     })
 }
 
-fn responses_checkpoint_format() -> Value {
-    json!({
-        "type": "json_schema",
-        "name": "cash_burst_checkpoint",
-        "strict": true,
-        "schema": checkpoint_schema()
-    })
-}
-
 fn chat_checkpoint_format() -> Value {
     json!({
         "type": "json_schema",
@@ -302,6 +293,31 @@ impl ProviderAdapter for OpenAi {
         }
     }
     fn checkpoint_request(&self, f: &RequestFacts) -> Result<Value, String> {
+        if !self.chat {
+            let source = f
+                .canonical
+                .as_object()
+                .ok_or_else(|| "request must be object".to_string())?;
+            const ALLOWED: &[&str] = &[
+                "model", "input", "instructions", "tools", "parallel_tool_calls",
+                "reasoning", "service_tier", "prompt_cache_key", "text",
+            ];
+            let mut compact = serde_json::Map::new();
+            for key in ALLOWED {
+                if let Some(value) = source.get(*key) {
+                    compact.insert((*key).to_owned(), value.clone());
+                }
+            }
+            if !compact.contains_key("model") || !compact.contains_key("input") {
+                return Err("unsupported conversation shape".into());
+            }
+            if let Some(text) = compact.get_mut("text") {
+                text.as_object_mut()
+                    .ok_or_else(|| "Responses text configuration must be an object".to_string())?
+                    .remove("format");
+            }
+            return Ok(Value::Object(compact));
+        }
         let mut v = f.canonical.clone();
         let a = v
             .as_object_mut()
@@ -321,24 +337,6 @@ impl ProviderAdapter for OpenAi {
             messages.push(json!({"role":"user","content":CHECKPOINT_INSTRUCTION}));
             a.insert("response_format".into(), chat_checkpoint_format());
             a.insert("max_completion_tokens".into(), output_limit.into());
-        } else {
-            let input = a
-                .get_mut("input")
-                .and_then(Value::as_array_mut)
-                .ok_or_else(|| "unsupported conversation shape".to_string())?;
-            input.push(json!({
-                "role": "user",
-                "content": [{"type": "input_text", "text": CHECKPOINT_INSTRUCTION}]
-            }));
-            if !a.contains_key("text") {
-                a.insert("text".into(), json!({}));
-            }
-            let text = a
-                .get_mut("text")
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| "Responses text configuration must be an object".to_string())?;
-            text.insert("format".into(), responses_checkpoint_format());
-            a.insert("max_output_tokens".into(), output_limit.into());
         }
         Ok(v)
     }
@@ -364,13 +362,42 @@ impl ProviderAdapter for OpenAi {
             Some("system" | "developer" | "tool") | None => true,
             Some(_) => false,
         });
-        let checkpoint = serde_json::to_string(c).map_err(|_| "checkpoint serialization")?;
-        let item = json!({"role":"system","content":[{"type":"input_text","text":format!("[Cash Burst validated checkpoint]\\n{checkpoint}")} ]});
-        turns.push(item);
+        if c.provider_native_output.is_empty() {
+            let checkpoint = serde_json::to_string(c).map_err(|_| "checkpoint serialization")?;
+            turns.push(json!({"role":"system","content":[{"type":"input_text","text":format!("[Cash Burst validated checkpoint]\\n{checkpoint}")} ]}));
+        } else {
+            turns.extend(c.provider_native_output.iter().cloned());
+        }
         turns.extend(tail);
         Ok(v)
     }
     fn checkpoint_from_json(&self, body: &Value) -> Result<Checkpoint, String> {
+        if !self.chat {
+            let output = body
+                .get("output")
+                .or_else(|| body.pointer("/response/output"))
+                .and_then(Value::as_array)
+                .filter(|output| !output.is_empty())
+                .ok_or("checkpoint response missing provider-native output")?;
+            if output.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) != Some("compaction")
+                    || !item
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|content| !content.is_empty())
+            }) {
+                return Err("checkpoint response contains unsupported provider-native output".into());
+            }
+            return Ok(Checkpoint {
+                facts: Vec::new(),
+                decisions: Vec::new(),
+                constraints: Vec::new(),
+                open_tasks: Vec::new(),
+                artifacts: Vec::new(),
+                recent_context: String::new(),
+                provider_native_output: output.to_vec(),
+            });
+        }
         let text = if self.chat {
             body.pointer("/choices/0/message/content")
         } else {
@@ -474,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_checkpoint_preserves_exact_prompt_prefix_and_text_options() {
+    fn responses_compact_request_is_unary_and_allowlisted() {
         let adapter = OpenAi {
             chat: false,
             allow_prompt_cache_key: false,
@@ -487,25 +514,42 @@ mod tests {
                 {"role":"assistant","content":[{"type":"output_text","text":"second"}]}
             ],
             "text": {"verbosity": "low", "format": {"type": "text"}},
-            "prompt_cache_options": {"ttl":"30m"}
+            "prompt_cache_key":"session",
+            "stream":true,
+            "store":false,
+            "include":["reasoning.encrypted_content"],
+            "tool_choice":"auto",
+            "client_metadata":{"private":"no"}
         });
         let facts = adapter.inspect_request(&request, &headers()).unwrap();
         let checkpoint = adapter.checkpoint_request(&facts).unwrap();
         assert_eq!(checkpoint["instructions"], request["instructions"]);
-        let original_input = request["input"].as_array().unwrap();
-        let checkpoint_input = checkpoint["input"].as_array().unwrap();
-        assert_eq!(
-            &checkpoint_input[..original_input.len()],
-            original_input.as_slice()
-        );
-        assert_eq!(checkpoint_input.len(), original_input.len() + 1);
+        assert_eq!(checkpoint["input"], request["input"]);
         assert_eq!(checkpoint["text"]["verbosity"], "low");
-        assert_eq!(checkpoint["text"]["format"]["type"], "json_schema");
-        assert_eq!(
-            checkpoint["text"]["format"]["name"],
-            "cash_burst_checkpoint"
-        );
-        assert_eq!(checkpoint["max_output_tokens"], 1024);
+        assert!(checkpoint["text"].get("format").is_none());
+        for forbidden in ["stream", "store", "include", "tool_choice", "client_metadata"] {
+            assert!(checkpoint.get(forbidden).is_none());
+        }
+    }
+
+    #[test]
+    fn responses_compaction_output_is_replayed_verbatim() {
+        let adapter = OpenAi { chat: false, allow_prompt_cache_key: false };
+        let request = json!({"model":"gpt-5.6-terra","input":[
+            {"role":"user","content":"old"}, {"role":"assistant","content":"old answer"},
+            {"role":"user","content":"tail"}
+        ]});
+        let mut facts = adapter.inspect_request(&request, &headers()).unwrap();
+        facts.recent_turns = 1;
+        let checkpoint = adapter.checkpoint_from_json(&json!({"output":[{"type":"compaction","encrypted_content":"opaque"}]})).unwrap();
+        let rewritten = adapter.rewrite_request(&facts, &checkpoint).unwrap();
+        assert_eq!(rewritten["input"], json!([
+            {"type":"compaction","encrypted_content":"opaque"},
+            {"role":"user","content":"tail"}
+        ]));
+        assert!(adapter
+            .checkpoint_from_json(&json!({"output":[{"type":"message","content":"raw history"}]}))
+            .is_err());
     }
 
     #[test]
@@ -546,6 +590,7 @@ mod tests {
             open_tasks: vec![],
             artifacts: vec![],
             recent_context: "state".into(),
+            provider_native_output: Vec::new(),
         };
         let rewritten = adapter.rewrite_request(&facts, &checkpoint).unwrap();
         let rewritten_messages = rewritten["messages"].as_array().unwrap();

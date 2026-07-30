@@ -314,6 +314,7 @@ mod tests {
             open_tasks: vec![],
             artifacts: vec![],
             recent_context: "r".into(),
+            provider_native_output: Vec::new(),
         };
         let rewritten = Anthropic.rewrite_request(&facts, &checkpoint).unwrap();
         let messages = rewritten["messages"].as_array().unwrap();
@@ -440,6 +441,7 @@ mod tests {
             open_tasks: vec![],
             artifacts: vec![],
             recent_context: "r".into(),
+            provider_native_output: Vec::new(),
         };
         let messages = Anthropic.rewrite_request(&facts, &checkpoint).unwrap()["messages"]
             .as_array()

@@ -87,6 +87,20 @@ fn upstream_target<'a>(
     }
 }
 
+fn checkpoint_target<'a>(
+    kind: crate::model::ProviderKind,
+    headers: &HeaderMap,
+    config: &'a Config,
+) -> Result<(&'a str, &'static str), &'static str> {
+    match kind {
+        crate::model::ProviderKind::OpenAiResponses => match openai_route(headers)? {
+            OpenAiRoute::Api => Ok((&config.openai_url, "/v1/responses/compact")),
+            OpenAiRoute::ChatGptCodex => Ok((&config.chatgpt_codex_url, "/responses/compact")),
+        },
+        _ => upstream_target(kind, headers, config),
+    }
+}
+
 pub fn router(state: ProxyState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -504,7 +518,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
             return;
         }
     };
-    let (base, path) = match upstream_target(facts.provider, &headers, &state.config) {
+    let (base, path) = match checkpoint_target(facts.provider, &headers, &state.config) {
         Ok(target) => target,
         Err(_) => {
             record_background(&state, &facts, "checkpoint", "transport_error", None).await;
@@ -517,7 +531,13 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
             return record_background(&state, &facts, "checkpoint", "transport_error", None).await;
         }
     };
-    let headers = background_headers(headers, &facts);
+    // Native Responses compaction is unary regardless of the foreground
+    // transport.  Do not negotiate SSE or forward a streaming request flag.
+    let headers = if matches!(facts.provider, crate::model::ProviderKind::OpenAiResponses) {
+        headers
+    } else {
+        background_headers(headers, &facts)
+    };
     let response = match send_with_header_timeout(
         client
             .post(format!("{}{}", base.trim_end_matches('/'), path))
@@ -547,7 +567,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         facts.provider,
         provider.as_ref(),
         &state.config,
-        facts.stream,
+        !matches!(facts.provider, crate::model::ProviderKind::OpenAiResponses) && facts.stream,
         state.config.checkpoint_response_limit,
         false,
     )
@@ -651,7 +671,7 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         ),
         checkpoint,
         source_lineage: facts.source_lineage.clone(),
-        provenance: format!("{}:provider_structured_json", profile.name),
+        provenance: format!("{}:provider_native_compaction", profile.name),
     };
     match state
         .store
