@@ -660,9 +660,11 @@ def run_adapter(
                 # trajectory, so retain one bounded idle interval only for
                 # this exact forced always proof.
                 "checkpoint_settle_seconds": (
-                    idle * 3
+                    preregistration["idle_mechanism"][
+                        "background_settle_seconds"
+                    ]
                     if plan["condition"] == "forced_cache_burst"
-                    and plan["policy"] == "always"
+                    and plan["policy"] in {"always", "keep_warm"}
                     else 0
                 ),
                 "model": preregistration["model"],
@@ -1289,7 +1291,7 @@ def analyze(
                 ),
             }
     return {
-        "schema_version": 4,
+        "schema_version": 5,
         "trajectory_count": len(records),
         "completed_official_trajectories": len(complete),
         "incomplete_trajectories": len(incomplete),

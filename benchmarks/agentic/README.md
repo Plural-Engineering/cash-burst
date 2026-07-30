@@ -19,7 +19,7 @@ is supplied solely as one-off config overrides. The runner collects metrics
 before stopping the daemon and runs `uninstall --purge-data` under the same
 temporary environment. It never reads, copies, or emits authentication values.
 
-The accelerated 15-second TTL is a **scheduler/mechanism pilot only**, not a
+The accelerated 60-second TTL is a **scheduler/mechanism pilot only**, not a
 claim about provider cache retention. In the controlled cache-burst condition,
 the no-log relay uses a same-length inert instruction marker and provider
 counters must verify either a burst or keep-warm retention. This is a fault

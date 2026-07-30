@@ -1,7 +1,7 @@
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "registered_before_outcomes": true,
-  "registration_note": "Schema 4 replaced two failed controls: prompt_cache_key rotation did not reliably burst the cache, and this authenticated Codex endpoint rejected prompt_cache_options. Before any accepted paired compaction outcome, the transport bound was amended from 30 to 180 seconds after one compaction attempt was invalidated by a duplicate retry at the old bound.",
+  "registration_note": "Schema 5 replaces three invalidated pilots: prompt_cache_key rotation did not reliably burst the cache, this authenticated Codex endpoint rejected prompt_cache_options, and a 15-second accelerated TTL misclassified 25-to-42-second BFCL agent-loop processing gaps as user idle. Before any schema-5 outcome, the controlled boundary was moved above those observed gaps. The transport bound remains the preregistered 180 seconds after one earlier compaction attempt was invalidated by a duplicate retry at the old 30-second bound.",
   "primary_question": "On the same pinned official agentic tasks and provider model, when the upstream prompt cache is either left natural or subjected to a provider-verified controlled prefix burst after an idle boundary, do Cash Burst policies preserve official task success and reduce all provider-charged traffic versus policy none?",
   "model": "gpt-5.6-terra",
   "conditions": [
@@ -32,12 +32,14 @@
   "registered_trajectory_count": 96,
   "paired_block": ["suite", "repeat", "condition"],
   "idle_mechanism": {
-    "idle_seconds": 16,
-    "cash_burst_ttl_seconds": 15,
+    "idle_seconds": 61,
+    "cash_burst_ttl_seconds": 60,
     "cash_burst_safety_margin_seconds": 1,
+    "background_settle_seconds": 60,
     "upstream_timeout_seconds": 180,
     "idle_clock_anchor": "completed foreground response, excluding provider latency",
-    "label": "accelerated scheduler plus controlled prompt-prefix fault; not a claim about provider cache TTL"
+    "pilot_scaling_rationale": "the controlled boundary exceeds the maximum 42-second non-user BFCL agent-loop gap observed in invalidated schema-4 runs",
+    "label": "accelerated registered-user-idle scheduler plus controlled prompt-prefix fault; not a claim about provider cache TTL"
   },
   "controlled_cache_burst": {
     "location": "loopback relay after Cash Burst and before the authenticated provider endpoint",

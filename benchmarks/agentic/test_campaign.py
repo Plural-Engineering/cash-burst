@@ -681,6 +681,11 @@ class CampaignAnalysisTests(unittest.TestCase):
             for policy in campaign.POLICIES
         }
         self.assertEqual(set(counts.values()), {12})
+        mechanism = self.prereg["idle_mechanism"]
+        self.assertEqual(mechanism["cash_burst_ttl_seconds"], 60)
+        self.assertEqual(mechanism["idle_seconds"], 61)
+        self.assertGreater(mechanism["idle_seconds"], 42)
+        self.assertEqual(mechanism["background_settle_seconds"], 60)
 
     def test_paired_policy_decision_uses_success_and_charged_cost(self):
         records = []
