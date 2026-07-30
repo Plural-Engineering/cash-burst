@@ -626,7 +626,7 @@ def run_adapter(
                 # trajectory, so retain one bounded idle interval only for
                 # this exact forced always proof.
                 "checkpoint_settle_seconds": (
-                    idle
+                    idle * 3
                     if plan["condition"] == "forced_cache_burst"
                     and plan["policy"] == "always"
                     else 0
