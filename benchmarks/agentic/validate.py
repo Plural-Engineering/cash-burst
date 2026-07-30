@@ -36,6 +36,13 @@ def validate_metrics(
     )
     if raw != metrics.get("raw_total_input_plus_output_tokens"):
         errors.append(f"{trajectory_id}: raw token total double-count or drift")
+    for field in (
+        "post_initial_raw_total_input_plus_output_tokens",
+        "post_initial_charged_cost_nano_usd",
+        "post_initial_event_count",
+    ):
+        if not isinstance(metrics.get(field), int) or metrics[field] < 0:
+            errors.append(f"{trajectory_id}: {field} is absent or invalid")
     try:
         charged = sum(
             campaign.event_cost_nano_usd(
@@ -156,6 +163,14 @@ def main(run_root: Path) -> int:
             and record.get("harbor_container_cleanup", {}).get("complete") is not True
         ):
             errors.append(f"{trajectory_id}: Harbor containers remained after cleanup")
+        if record["suite"] == "bfcl_v4_multi_turn":
+            result = record.get("adapter_result", {})
+            if (
+                result.get("task_selector") != "multi_turn_base/multi_turn_base_1"
+                or result.get("provider_turn_count", 0) < 4
+                or len(result.get("observed_idle_seconds", [])) != 4
+            ):
+                errors.append(f"{trajectory_id}: BFCL four-turn single-thread invariant missing")
         validate_metrics(
             record.get("provider_metrics", {}),
             preregistration,

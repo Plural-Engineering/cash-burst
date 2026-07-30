@@ -28,7 +28,7 @@
     ["forced_cache_burst", "natural_cache"],
     ["natural_cache", "forced_cache_burst"]
   ],
-  "registered_trajectory_count": 72,
+  "registered_trajectory_count": 96,
   "paired_block": ["suite", "repeat", "condition"],
   "idle_mechanism": {
     "idle_seconds": 16,
@@ -56,8 +56,8 @@
     "paired_bootstrap_samples": 20000,
     "confidence_level": 0.9,
     "success_noninferiority_margin": -0.05,
-    "required_complete_pairs_per_condition_policy": 9,
-    "decision_rule": "A primary policy is SUPPORTED_FOR_REGISTERED_PILOT in one condition only if all 9 preregistered suite-repeat pairs are complete, the 90% paired-bootstrap lower bound for official-success difference is at least -0.05, and the 90% paired-bootstrap upper bound for charged-cost ratio is below 1. Any missing outcome, metric, source proof, relay proof, or cleanup yields INCONCLUSIVE. This bounded pilot never establishes global optimality."
+    "required_complete_pairs_per_condition_policy": 12,
+    "decision_rule": "A primary policy is SUPPORTED_FOR_REGISTERED_PILOT in one condition only if all 12 preregistered suite-repeat pairs are complete, the 90% paired-bootstrap lower bound for official-success difference is at least -0.05, and the 90% paired-bootstrap upper bound for charged-cost ratio is below 1. Any missing outcome, metric, source proof, relay proof, or cleanup yields INCONCLUSIVE. This bounded pilot never establishes global optimality."
   },
   "suites": [
     {
@@ -83,6 +83,14 @@
       "release": "v0.9.0",
       "task_selector": "miniwob.click-test",
       "official_scorer": "BrowserGym MiniWoB++ environment reward"
+    },
+    {
+      "name": "bfcl_v4_multi_turn",
+      "official_repository": "https://github.com/ShishirPatil/gorilla.git",
+      "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+      "release": "bfcl-eval 2026.3.23",
+      "task_selector": "multi_turn_base/multi_turn_base_1",
+      "official_scorer": "bfcl_eval multi_turn_checker"
     }
   ]
 }

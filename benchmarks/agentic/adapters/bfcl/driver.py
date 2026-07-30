@@ -516,6 +516,14 @@ def run_agent(
 ) -> dict[str, Any]:
     endpoint = validate_endpoint(request.get("endpoint"))
     idle_seconds = validate_idle_seconds(request.get("idle_seconds"))
+    checkpoint_settle_seconds = request.get("checkpoint_settle_seconds", 0)
+    if (
+        not isinstance(checkpoint_settle_seconds, (int, float))
+        or isinstance(checkpoint_settle_seconds, bool)
+        or checkpoint_settle_seconds < 0
+        or checkpoint_settle_seconds > 120
+    ):
+        raise ProtocolError("checkpoint_settle_seconds must be between 0 and 120")
     codex_bin = Path(request["codex_bin"]).resolve()
     codex_home = Path(request["codex_home"]).resolve()
     if not codex_bin.is_file() or not codex_home.is_dir():
@@ -555,6 +563,8 @@ def run_agent(
             if turn_index:
                 idle_started = time.monotonic()
                 time.sleep(idle_seconds)
+                if checkpoint_settle_seconds:
+                    time.sleep(float(checkpoint_settle_seconds))
                 observed_idle = time.monotonic() - idle_started
             idle_observations.append(observed_idle)
             prompt = _user_turn_prompt(turn_index, messages)
@@ -658,6 +668,7 @@ def run_agent(
                 "session_fingerprint": fingerprint,
                 "seed": request["seed"],
                 "requested_idle_seconds": idle_seconds,
+                "checkpoint_settle_seconds": checkpoint_settle_seconds,
                 "observed_idle_seconds": [
                     round(value, 6) for value in idle_observations
                 ],

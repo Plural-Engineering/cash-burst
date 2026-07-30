@@ -566,6 +566,9 @@ class AccountingTests(unittest.TestCase):
             value = campaign.provider_metrics(db, self.prereg)
         self.assertTrue(value["complete_for_accounting"])
         self.assertEqual(value["raw_total_input_plus_output_tokens"], 145)
+        self.assertEqual(value["post_initial_raw_total_input_plus_output_tokens"], 35)
+        self.assertEqual(value["post_initial_charged_cost_nano_usd"], 153_125)
+        self.assertEqual(value["post_initial_event_count"], 1)
         self.assertEqual(value["foreground_event_count"], 1)
         self.assertEqual(value["background_event_count"], 1)
 
@@ -575,10 +578,10 @@ class CampaignAnalysisTests(unittest.TestCase):
         self.prereg = json.loads((HERE / "preregistration.json").read_text())
         self.prereg["analysis"]["paired_bootstrap_samples"] = 500
 
-    def test_registered_plan_is_72_paired_latin_square_trajectories(self):
+    def test_registered_plan_is_96_paired_latin_square_trajectories(self):
         plan = campaign.registered_plan(self.prereg)
-        self.assertEqual(len(plan), 72)
-        self.assertEqual(len({item["trajectory_id"] for item in plan}), 72)
+        self.assertEqual(len(plan), 96)
+        self.assertEqual(len({item["trajectory_id"] for item in plan}), 96)
         counts = {
             (condition, policy): sum(
                 item["condition"] == condition and item["policy"] == policy
@@ -587,7 +590,7 @@ class CampaignAnalysisTests(unittest.TestCase):
             for condition in campaign.CONDITIONS
             for policy in campaign.POLICIES
         }
-        self.assertEqual(set(counts.values()), {9})
+        self.assertEqual(set(counts.values()), {12})
 
     def test_paired_policy_decision_uses_success_and_charged_cost(self):
         records = []
@@ -612,7 +615,7 @@ class CampaignAnalysisTests(unittest.TestCase):
             if item["condition"] == "forced_cache_burst"
             and item["policy"] == "adaptive"
         )
-        self.assertEqual(adaptive["complete_pairs"], 9)
+        self.assertEqual(adaptive["complete_pairs"], 12)
         self.assertEqual(adaptive["success_difference"], 0)
         self.assertEqual(adaptive["charged_cost_ratio"], 0.7)
         self.assertEqual(adaptive["support"], "SUPPORTED_FOR_REGISTERED_PILOT")

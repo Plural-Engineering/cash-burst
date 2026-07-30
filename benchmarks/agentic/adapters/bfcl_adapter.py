@@ -430,6 +430,7 @@ def run_official(
     seed: int = 42,
     idle_seconds: float = 18.0,
     max_steps_per_turn: int = 6,
+    checkpoint_settle_seconds: float = 0.0,
 ) -> dict[str, Any]:
     """Run one exact official multi_turn_base_1 task through Cash Burst."""
     return _invoke(
@@ -444,6 +445,7 @@ def run_official(
             "seed": seed,
             "idle_seconds": idle_seconds,
             "max_steps_per_turn": max_steps_per_turn,
+            "checkpoint_settle_seconds": checkpoint_settle_seconds,
             "task_selector": TASK_SELECTOR,
         },
         timeout=1800,

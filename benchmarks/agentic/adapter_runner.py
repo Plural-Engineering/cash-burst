@@ -27,7 +27,7 @@ def main() -> int:
     parser.add_argument(
         "--suite",
         required=True,
-        choices=("terminal_bench_harbor", "browsergym_miniwob"),
+        choices=("terminal_bench_harbor", "browsergym_miniwob", "bfcl_v4_multi_turn"),
     )
     parser.add_argument("--request", required=True, type=Path)
     parser.add_argument("--result", required=True, type=Path)
@@ -44,7 +44,7 @@ def main() -> int:
             model=request["model"],
             codex_binary=request["codex_bin"],
         )
-    else:
+    elif args.suite == "browsergym_miniwob":
         adapter = importlib.import_module("adapters.browsergym.adapter")
         result = adapter.run_official(
             runtime_dir=request["runtime_dir"],
@@ -55,6 +55,20 @@ def main() -> int:
             model=request["model"],
             seed=request["seed"],
             idle_seconds=request["idle_seconds"],
+            checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
+        )
+    else:
+        adapter = importlib.import_module("adapters.bfcl_adapter")
+        result = adapter.run_official(
+            runtime_dir=request["runtime_dir"],
+            artifact_dir=request["artifact_dir"],
+            endpoint=request["endpoint"],
+            codex_home=request["codex_home"],
+            codex_bin=request["codex_bin"],
+            model=request["model"],
+            seed=request["seed"],
+            idle_seconds=request["idle_seconds"],
+            max_steps_per_turn=6,
             checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
         )
     args.result.parent.mkdir(parents=True, exist_ok=True)

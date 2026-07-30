@@ -138,6 +138,7 @@ def process_snapshot() -> list[str]:
         "codex app-server",
         "harbor run",
         "browsergym/driver.py",
+        "adapters/bfcl/driver.py",
     )
     return [
         line.strip()
@@ -518,6 +519,20 @@ def provider_metrics(db: Path, preregistration: dict[str, Any]) -> dict[str, Any
         raw_tokens = sum(
             int(event["input_tokens"]) + int(event["output_tokens"]) for event in events
         )
+        first_foreground = next(
+            (index for index, event in enumerate(events) if event["event_kind"] == "request"),
+            None,
+        )
+        post_initial_events = (
+            events[first_foreground + 1 :] if first_foreground is not None else []
+        )
+        post_initial_raw_tokens = sum(
+            int(event["input_tokens"]) + int(event["output_tokens"])
+            for event in post_initial_events
+        )
+        post_initial_charged_cost = sum(
+            int(event["charged_cost_nano_usd"]) for event in post_initial_events
+        )
         return {
             "available": True,
             "complete_for_accounting": bool(events) and not failures,
@@ -541,6 +556,9 @@ def provider_metrics(db: Path, preregistration: dict[str, Any]) -> dict[str, Any
                 int(event["cache_write_tokens"]) for event in events
             ),
             "charged_cost_nano_usd": total_cost,
+            "post_initial_raw_total_input_plus_output_tokens": post_initial_raw_tokens,
+            "post_initial_charged_cost_nano_usd": post_initial_charged_cost,
+            "post_initial_event_count": len(post_initial_events),
             "foreground_event_count": sum(
                 event["event_kind"] == "request" for event in events
             ),
@@ -605,7 +623,7 @@ def run_adapter(
             }
         )
         return result, execution
-    if suite in {"terminal_bench_harbor", "browsergym_miniwob"}:
+    if suite in {"terminal_bench_harbor", "browsergym_miniwob", "bfcl_v4_multi_turn"}:
         control_dir = runtime_dir.parent / "adapter-control"
         control_dir.mkdir(parents=True, exist_ok=True)
         request_path = control_dir / "request.json"
@@ -701,6 +719,21 @@ def source_proof(
                     ),
                 }
             )
+        elif suite == "bfcl_v4_multi_turn":
+            provenance = json.loads((artifact_dir / "provenance.json").read_text())
+            source = provenance["source"]
+            proof.update(
+                {
+                    "resolved_revision": source["revision"],
+                    "matches": (
+                        source["revision"] == expected
+                        and provenance.get("task_selector")
+                        == "multi_turn_base/multi_turn_base_1"
+                        and provenance.get("provider_turn_count", 0) >= 4
+                        and len(provenance.get("observed_idle_seconds", [])) == 4
+                    ),
+                }
+            )
     except (KeyError, OSError, json.JSONDecodeError, TypeError) as error:
         proof["error"] = str(error)
     return proof
@@ -728,7 +761,7 @@ def artifact_manifest(root: Path) -> dict[str, Any]:
 def expected_provider_sessions(
     suite: str, artifact_dir: Path, result: dict[str, Any]
 ) -> int | None:
-    if suite in {"terminal_bench_harbor", "browsergym_miniwob"}:
+    if suite in {"terminal_bench_harbor", "browsergym_miniwob", "bfcl_v4_multi_turn"}:
         return 1 if isinstance(result.get("official_success"), bool) else None
     if suite == "tau2_mock":
         try:
@@ -918,6 +951,9 @@ def verify_registration(
     tau = sources["tau2_mock"]["commit"]
     if tau != "fc0055dc4e0a316c3f83133267fbd6faaa770992":
         raise ValueError("Tau2 v1.0.1 commit is not the corrected official pin")
+    bfcl = sources["bfcl_v4_multi_turn"]["commit"]
+    if bfcl != "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8":
+        raise ValueError("BFCL V4 Gorilla commit is not the registered official pin")
     if set(preregistration["policies"]) != set(POLICIES):
         raise ValueError("policy registration mismatch")
     if {item["name"] for item in preregistration["conditions"]} != set(CONDITIONS):
@@ -1382,7 +1418,7 @@ def main() -> int:
     parser.add_argument(
         "--suite",
         action="append",
-        choices=("tau2_mock", "terminal_bench_harbor", "browsergym_miniwob"),
+        choices=("tau2_mock", "terminal_bench_harbor", "browsergym_miniwob", "bfcl_v4_multi_turn"),
     )
     parser.add_argument("--condition", action="append", choices=CONDITIONS)
     parser.add_argument("--policy", action="append", choices=POLICIES)

@@ -26,6 +26,17 @@
         }
       ],
       "runtime_pins": {"playwright": "1.61.0", "python": "3.11.13"}
+    },
+    {
+      "suite": "bfcl_v4_multi_turn",
+      "url": "https://github.com/ShishirPatil/gorilla.git",
+      "commit": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+      "release": "bfcl-eval 2026.3.23",
+      "wheel": {
+        "package": "bfcl_eval",
+        "version": "2026.3.23",
+        "sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a"
+      }
     }
   ]
 }
