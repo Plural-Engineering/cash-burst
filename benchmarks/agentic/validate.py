@@ -114,6 +114,23 @@ def validate_adaptive_pairs(
         errors.append("adaptive aggregate provider-charged cost is not lower than none")
 
 
+def validate_explicit_boundary(
+    relay: dict[str, Any], result: dict[str, Any], expected_boundaries: int,
+    errors: list[str], trajectory_id: str,
+) -> None:
+    expected_sequences = list(range(1, expected_boundaries + 1))
+    if relay.get("boundary_signal_count") != expected_boundaries:
+        errors.append(f"{trajectory_id}: boundary signal count drift")
+    if relay.get("boundary_sequences") != expected_sequences:
+        errors.append(f"{trajectory_id}: boundary signals are malformed or replayed")
+    if relay.get("after_idle_boundary_sequences") != expected_sequences:
+        errors.append(f"{trajectory_id}: after-idle resume lacks exact boundary")
+    if relay.get("unsignaled_after_idle_count") != 0:
+        errors.append(f"{trajectory_id}: unsignaled after-idle classification")
+    if result.get("boundary_signal_count") != expected_boundaries:
+        errors.append(f"{trajectory_id}: BFCL driver boundary count drift")
+
+
 def main(run_root: Path) -> int:
     errors: list[str] = []
     preregistration = json.loads((ROOT / "preregistration.json").read_text())
@@ -237,6 +254,13 @@ def main(run_root: Path) -> int:
                     f"{trajectory_id}: provider counters did not verify retained cache"
                 )
             ledger = relay.get("ledger", {})
+            if record["suite"].startswith("bfcl_v4_multi_turn_"):
+                expected_boundaries = preregistration["explicit_boundary_control"][
+                    "expected_signals"
+                ][record["suite"]]
+                validate_explicit_boundary(
+                    relay, result, expected_boundaries, errors, trajectory_id
+                )
             if (
                 ledger.get("retained_request_bodies") is not False
                 or ledger.get("retained_response_bodies") is not False

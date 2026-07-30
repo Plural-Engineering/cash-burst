@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import http.client
 import re
 import sqlite3
 import sys
@@ -144,6 +145,7 @@ class RelayTests(unittest.TestCase):
             json.loads(initial.forwarded_body)["prompt_cache_key"], "stable"
         )
         classifier.complete(initial, now=101)
+        classifier.signal_idle_boundary(1)
 
         checkpoint_request = checkpoint_body("stable")
         checkpoint = classifier.classify(checkpoint_request, now=117)
@@ -181,6 +183,61 @@ class RelayTests(unittest.TestCase):
         )
         self.assertEqual(resumed.classification, "foreground_resume_before_idle")
         self.assertFalse(resumed.rewritten)
+
+    def test_large_client_processing_gap_without_boundary_stays_before_idle(self):
+        classifier = relay.Classifier(idle_seconds=16, policy="always")
+        initial = classifier.classify(request_body("stable"), now=100)
+        classifier.complete(initial, now=101)
+        resumed = classifier.classify(
+            request_body("stable", user_text="after slow client"), now=10_000
+        )
+        self.assertEqual(resumed.classification, "foreground_resume_before_idle")
+        self.assertFalse(resumed.rewritten)
+
+    def test_boundary_replay_and_out_of_order_signal_fail_closed(self):
+        classifier = relay.Classifier(idle_seconds=16, policy="always")
+        initial = classifier.classify(request_body("stable"), now=100)
+        classifier.complete(initial, now=100)
+        classifier.signal_idle_boundary(1)
+        with self.assertRaisesRegex(relay.RelaySafetyError, "already pending"):
+            classifier.signal_idle_boundary(2)
+        resumed = classifier.classify(request_body("stable", user_text="resume"))
+        self.assertEqual(resumed.boundary_sequence, 1)
+        classifier.complete(resumed)
+        with self.assertRaisesRegex(relay.RelaySafetyError, "replayed or out of order"):
+            classifier.signal_idle_boundary(1)
+        classifier.signal_idle_boundary(2)
+
+    def test_loopback_boundary_endpoint_authenticates_and_retains_no_secret(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger.json"
+            ledger = relay.Ledger(path, policy="always", idle_seconds=16, upstream_origin="https://chatgpt.com")
+            classifier = relay.Classifier(idle_seconds=16, policy="always")
+            initial = classifier.classify(request_body("stable"))
+            classifier.complete(initial)
+            runtime = relay.RelayRuntime(
+                classifier=classifier,
+                ledger=ledger,
+                upstream="https://chatgpt.com/backend-api/codex",
+                timeout_seconds=30,
+                control_endpoint="/control/" + "a" * 24,
+                control_secret="b" * 32,
+            )
+            server = relay.RelayServer(("127.0.0.1", 0), runtime)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                connection.request("POST", "/control/" + "a" * 24, b'{"sequence":1}', {"Content-Type": "application/json"})
+                self.assertEqual(connection.getresponse().status, 403)
+                connection.close()
+                retained = path.read_text()
+                self.assertNotIn("b" * 32, retained)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+                server.server_close()
 
     def test_next_request_waits_for_prior_completion_before_measuring_idle(self):
         """Reproduce the handler-finally ordering race from the live BFCL run."""
@@ -237,6 +294,7 @@ class RelayTests(unittest.TestCase):
         classifier = relay.Classifier(idle_seconds=16, policy="always")
         initial = classifier.classify(request_body("stable"), now=100)
         classifier.complete(initial, now=100)
+        classifier.signal_idle_boundary(1)
         near_miss = json.loads(checkpoint_body("stable"))
         near_miss["input"][-1]["content"] = relay.CHECKPOINT_INSTRUCTION
         result = classifier.classify(
@@ -250,6 +308,7 @@ class RelayTests(unittest.TestCase):
         initial_body = request_body("sensitive-session-key")
         initial = classifier.classify(initial_body, now=100)
         classifier.complete(initial, now=100)
+        classifier.signal_idle_boundary(1)
         resumed = classifier.classify(
             request_body("sensitive-session-key", user_text="resume"), now=117
         )
@@ -471,6 +530,7 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(result.classification, "background_keep_warm")
         self.assertFalse(result.rewritten)
         self.assertEqual(control_marker(result.forwarded_body), initial_marker)
+        classifier.signal_idle_boundary(1)
         resumed = classifier.classify(
             request_body("stable", user_text="resume"), now=27
         )
@@ -517,6 +577,7 @@ class RelayTests(unittest.TestCase):
             "retained_request_bodies": False,
             "retained_response_bodies": False,
             "retained_headers": False,
+            "boundary_signals": [{"sequence": 1}],
             "events": [
                 {
                     "sequence": 1,
@@ -524,6 +585,7 @@ class RelayTests(unittest.TestCase):
                     "rewritten": False,
                     "control_marker_applied": True,
                     "session_tag": "opaque",
+                    "boundary_sequence": None,
                     "complete": True,
                     "upstream_status": 200,
                 },
@@ -533,6 +595,7 @@ class RelayTests(unittest.TestCase):
                     "rewritten": True,
                     "control_marker_applied": True,
                     "session_tag": "opaque",
+                    "boundary_sequence": 1,
                     "complete": True,
                     "upstream_status": 200,
                 },
@@ -566,13 +629,14 @@ class RelayTests(unittest.TestCase):
         self.assertTrue(passed["safe_for_outcomes"])
 
     def test_keep_warm_requires_retained_session_cache_on_resume(self):
-        def event(sequence, classification, rewritten):
+        def event(sequence, classification, rewritten, boundary_sequence=None):
             return {
                 "sequence": sequence,
                 "classification": classification,
                 "rewritten": rewritten,
                 "control_marker_applied": True,
                 "session_tag": "opaque",
+                "boundary_sequence": boundary_sequence,
                 "complete": True,
                 "upstream_status": 200,
             }
@@ -585,10 +649,11 @@ class RelayTests(unittest.TestCase):
             "retained_request_bodies": False,
             "retained_response_bodies": False,
             "retained_headers": False,
+            "boundary_signals": [{"sequence": 1}],
             "events": [
                 event(1, "foreground_initial", False),
                 event(2, "background_keep_warm", False),
-                event(3, "foreground_resume_after_idle", False),
+                event(3, "foreground_resume_after_idle", False, 1),
             ],
         }
         metrics = {
@@ -616,6 +681,25 @@ class RelayTests(unittest.TestCase):
         self.assertTrue(passed["safe_for_outcomes"])
         self.assertFalse(failed["provider_cache_retention_verified"])
         self.assertFalse(failed["safe_for_outcomes"])
+
+    def test_validator_rejects_unsignaled_or_replayed_boundary_proof(self):
+        proof = {
+            "boundary_signal_count": 3,
+            "boundary_sequences": [1, 2, 3],
+            "after_idle_boundary_sequences": [1, 2, 3],
+            "unsignaled_after_idle_count": 0,
+        }
+        errors: list[str] = []
+        validator.validate_explicit_boundary(
+            proof, {"boundary_signal_count": 3}, 3, errors, "trajectory"
+        )
+        self.assertEqual(errors, [])
+        proof["after_idle_boundary_sequences"] = [1, None, 3]
+        proof["unsignaled_after_idle_count"] = 1
+        validator.validate_explicit_boundary(
+            proof, {"boundary_signal_count": 3}, 3, errors, "trajectory"
+        )
+        self.assertTrue(any("unsignaled" in error for error in errors))
 
 
 class AccountingTests(unittest.TestCase):
@@ -742,6 +826,11 @@ class CampaignAnalysisTests(unittest.TestCase):
         self.assertEqual(mechanism["idle_seconds"], 61)
         self.assertGreater(mechanism["idle_seconds"], 42)
         self.assertEqual(mechanism["background_settle_seconds"], 60)
+        self.assertEqual(self.prereg["schema_version"], 7)
+        self.assertEqual(
+            self.prereg["explicit_boundary_control"]["expected_signals"],
+            {"bfcl_v4_multi_turn_short": 3, "bfcl_v4_multi_turn_long": 6},
+        )
 
     def test_paired_policy_decision_uses_success_and_charged_cost(self):
         records = []

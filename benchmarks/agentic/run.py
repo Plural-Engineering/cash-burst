@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import secrets
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -262,6 +263,8 @@ class Lifecycle:
     daemon: subprocess.Popen[Any] | None = None
     relay: subprocess.Popen[Any] | None = None
     installed: bool = False
+    control_url: str | None = None
+    control_secret: str | None = None
 
 
 def provision(
@@ -307,6 +310,11 @@ def provision(
     if condition == "forced_cache_burst":
         relay_port = free_port()
         ledger = root / "relay-ledger.json"
+        control_endpoint = "/control/" + secrets.token_urlsafe(24)
+        control_secret = secrets.token_urlsafe(32)
+        control_secret_file = root / "relay-control-secret"
+        control_secret_file.write_text(control_secret)
+        control_secret_file.chmod(0o600)
         lifecycle.relay = subprocess.Popen(
             [
                 sys.executable,
@@ -323,6 +331,10 @@ def provision(
                 policy,
                 "--upstream-timeout-seconds",
                 str(preregistration["idle_mechanism"]["upstream_timeout_seconds"]),
+                "--control-endpoint",
+                control_endpoint,
+                "--control-secret-file",
+                str(control_secret_file),
             ],
             cwd=REPO,
             stdout=subprocess.DEVNULL,
@@ -330,8 +342,15 @@ def provision(
             start_new_session=True,
         )
         if not wait_health(f"http://127.0.0.1:{relay_port}/health", lifecycle.relay):
+            control_secret_file.unlink(missing_ok=True)
             evidence["blocker"] = "forced-burst relay did not become ready"
             return lifecycle, evidence
+        if control_secret_file.exists():
+            control_secret_file.unlink(missing_ok=True)
+            evidence["blocker"] = "relay did not consume its control secret"
+            return lifecycle, evidence
+        lifecycle.control_url = f"http://127.0.0.1:{relay_port}{control_endpoint}"
+        lifecycle.control_secret = control_secret
         evidence["relay"] = {
             "pid": lifecycle.relay.pid,
             "listen": f"127.0.0.1:{relay_port}",
@@ -594,9 +613,21 @@ def run_adapter(
     artifact_dir: Path,
     runtime_dir: Path,
     preregistration: dict[str, Any],
+    control_url: str | None = None,
+    control_secret: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     suite = plan["suite"]
     idle = float(preregistration["idle_mechanism"]["idle_seconds"])
+    adapter_env = os.environ.copy()
+    if plan["condition"] == "forced_cache_burst" and suite.startswith("bfcl_v4_multi_turn_"):
+        if not control_url or not control_secret:
+            raise RuntimeError("forced BFCL trajectory lacks relay boundary control")
+        adapter_env.update(
+            {
+                "CASH_BURST_EVAL_BOUNDARY_URL": control_url,
+                "CASH_BURST_EVAL_BOUNDARY_SECRET": control_secret,
+            }
+        )
     if suite == "tau2_mock":
         execution = command(
             [
@@ -661,17 +692,14 @@ def run_adapter(
                 "codex_home": str(HOST_CODEX_HOME),
                 "codex_bin": str(CODEX_BIN),
                 "idle_seconds": idle,
-                # The forced condition must observe a completed background
-                # compaction before issuing its one resumed request.  Native
-                # compaction is asynchronous relative to the foreground
-                # trajectory, so retain one bounded idle interval only for
-                # this exact forced always proof.
+                # An explicit user-idle boundary is admissible only after the
+                # registered idle and settle interval. The no-compaction arm
+                # waits too, keeping the paired outer-turn timing identical.
                 "checkpoint_settle_seconds": (
                     preregistration["idle_mechanism"][
                         "background_settle_seconds"
                     ]
                     if plan["condition"] == "forced_cache_burst"
-                    and plan["policy"] in {"always", "keep_warm", "adaptive"}
                     else 0
                 ),
                 "model": preregistration["model"],
@@ -691,6 +719,7 @@ def run_adapter(
                 result_path,
             ],
             cwd=REPO,
+            env=adapter_env,
             timeout=2_100,
             process_group=True,
         )
@@ -845,6 +874,14 @@ def relay_proof(
             for event in events
             if event.get("classification") == "foreground_resume_after_idle"
         ]
+        boundary_signals = ledger.get("boundary_signals", [])
+        boundary_sequences = [
+            signal.get("sequence")
+            for signal in boundary_signals
+            if isinstance(signal, dict)
+        ]
+        after_idle_sequences = [event.get("boundary_sequence") for event in resumes]
+        unsignaled_after_idle = sum(sequence is None for sequence in after_idle_sequences)
         provider_events = [
             event
             for event in metrics_value.get("events", [])
@@ -927,6 +964,7 @@ def relay_proof(
             and resumes
             and matches_sessions
             and aligned
+            and unsignaled_after_idle == 0
             and (
                 provider_cache_retention_verified
                 if keep_warm
@@ -938,6 +976,10 @@ def relay_proof(
             "safe_for_outcomes": safe,
             "expected_provider_sessions": expected_sessions,
             "observed_provider_sessions": len(sessions),
+            "boundary_signal_count": len(boundary_signals),
+            "boundary_sequences": boundary_sequences,
+            "after_idle_boundary_sequences": after_idle_sequences,
+            "unsignaled_after_idle_count": unsignaled_after_idle,
             "forced_resume_count": len(resumes),
             "provider_event_alignment": aligned,
             "provider_cache_burst_verified": provider_cache_burst_verified,
@@ -1360,6 +1402,8 @@ def execute_trajectory(
             artifact_dir=artifact_dir,
             runtime_dir=runtime_dir,
             preregistration=preregistration,
+            control_url=lifecycle.control_url,
+            control_secret=lifecycle.control_secret,
         )
         record["adapter_execution"] = adapter_execution
         record["adapter_result"] = result

@@ -14,8 +14,11 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from protocol import (
     ACTION_SCHEMA,
@@ -39,6 +42,45 @@ from protocol import (
 
 class DriverError(RuntimeError):
     """The official BFCL task or Codex bridge failed closed."""
+
+
+def _signal_idle_boundary(sequence: int) -> bool:
+    """Signal the relay only after an official outer user-turn boundary."""
+
+    endpoint = os.environ.get("CASH_BURST_EVAL_BOUNDARY_URL")
+    secret = os.environ.get("CASH_BURST_EVAL_BOUNDARY_SECRET")
+    if endpoint is None and secret is None:
+        return False
+    if not endpoint or not secret:
+        raise DriverError("boundary control environment is incomplete")
+    parsed = urlsplit(endpoint)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or parsed.port is None
+        or not parsed.path.startswith("/control/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise DriverError("boundary control endpoint is not loopback")
+    body = json.dumps({"sequence": sequence}, separators=(",", ":")).encode()
+    request = urllib.request.Request(
+        endpoint,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+            "X-Cash-Burst-Boundary-Secret": secret,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            if response.status != 204 or response.read(1):
+                raise DriverError("relay rejected boundary signal")
+    except (OSError, urllib.error.URLError) as error:
+        raise DriverError("relay boundary signal failed") from error
+    return True
 
 
 def _dump(path: Path, value: Any) -> None:
@@ -112,10 +154,13 @@ class AppServer:
             "-c",
             "model_providers.cash_burst.supports_websockets=false",
         ]
+        app_env = os.environ.copy()
+        app_env.pop("CASH_BURST_EVAL_BOUNDARY_URL", None)
+        app_env.pop("CASH_BURST_EVAL_BOUNDARY_SECRET", None)
         self.proc = subprocess.Popen(
             argv,
             cwd=cwd,
-            env=os.environ.copy(),
+            env=app_env,
             text=True,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -561,6 +606,7 @@ def run_agent(
     native_result_turns: list[list[list[dict[str, str]]]] = []
     idle_observations: list[float] = []
     total_provider_turns = 0
+    boundary_signal_count = 0
     try:
         bridge = AppServer(
             codex_bin=codex_bin,
@@ -580,6 +626,7 @@ def run_agent(
                 if checkpoint_settle_seconds:
                     time.sleep(float(checkpoint_settle_seconds))
                 observed_idle = time.monotonic() - idle_started
+                boundary_signal_count += int(_signal_idle_boundary(turn_index))
             idle_observations.append(observed_idle)
             prompt = _user_turn_prompt(turn_index, messages)
             decoded_steps: list[list[str]] = []
@@ -687,6 +734,7 @@ def run_agent(
                     round(value, 6) for value in idle_observations
                 ],
                 "provider_turn_count": total_provider_turns,
+                "boundary_signal_count": boundary_signal_count,
                 "all_model_traffic_route": "cash_burst",
                 "codex_tools_enabled": False,
             }
@@ -701,6 +749,7 @@ def run_agent(
             "model": request["model"],
             "session_fingerprint": fingerprint,
             "provider_turn_count": total_provider_turns,
+            "boundary_signal_count": boundary_signal_count,
             "requested_idle_seconds": idle_seconds,
             "observed_idle_seconds": [round(value, 6) for value in idle_observations],
             "model_traffic": True,

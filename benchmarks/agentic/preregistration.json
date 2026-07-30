@@ -1,12 +1,13 @@
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "registered_before_outcomes": true,
-  "registration_note": "Schema 6 is registered before any adaptive outcome. It is a focused controlled-fault amortization experiment after schema-5 always-compaction lost on both the short BrowserGym and the four-turn BFCL task. The relay-induced prompt-prefix change remains a controlled cache-burst fault, never a natural provider TTL claim.",
+  "registration_note": "Schema 7 is registered before any schema-7 provider outcome. It replaces invalid schema-6 live attempts: proxy completion preceded Codex outer-turn completion by over 100 seconds, so relay elapsed time could not identify user idle. Schema 7 admits cache-burst boundaries only from the pinned BFCL driver after an official user turn completed and its registered idle/settle wait elapsed. The relay-induced prompt-prefix change remains a controlled cache-burst fault, never a natural provider TTL claim.",
+  "invalidated_prior_attempts": ["20260729T-adaptive-v6-pilot-r0", "20260729T-adaptive-v6-pilot-r0-anchorfix"],
   "primary_question": "Under a provider-verified controlled cache burst after registered user idle, can adaptive compaction preserve the exact official result and lower all provider-charged traffic versus none only when sufficient remaining official horizon amortizes one checkpoint?",
   "model": "gpt-5.6-terra",
   "conditions": [{
     "name": "forced_cache_burst",
-    "description": "A no-log loopback relay after Cash Burst changes its same-size inert provider-visible instructions marker only on the first ordinary user resume after each registered idle boundary. It is a controlled fault, not natural cache expiration."
+    "description": "A no-log loopback relay after Cash Burst changes its same-size inert provider-visible instructions marker only on the first ordinary user resume after an authenticated explicit boundary emitted by the pinned BFCL driver. It is a controlled fault, not natural cache expiration."
   }],
   "policies": ["none", "adaptive"],
   "primary_policies": ["adaptive"],
@@ -22,8 +23,14 @@
     "cash_burst_safety_margin_seconds": 1,
     "background_settle_seconds": 60,
     "upstream_timeout_seconds": 180,
-    "idle_clock_anchor": "completed foreground response, excluding provider latency",
-    "label": "accelerated registered-user-idle scheduler plus controlled prompt-prefix fault; not a claim about provider cache TTL"
+    "idle_clock_anchor": "authenticated pinned-driver outer-turn boundary after registered idle and settle waits; relay elapsed time is not user intent",
+    "label": "accelerated Cash Burst scheduler plus explicit registered-user-idle control fault; not a claim about provider cache TTL"
+  },
+  "explicit_boundary_control": {
+    "transport": "per-trajectory random loopback endpoint plus bounded random secret; neither is retained in evidence",
+    "admission": "only the pinned BFCL driver signals after an official user turn and the registered idle and checkpoint-settle waits",
+    "expected_signals": {"bfcl_v4_multi_turn_short": 3, "bfcl_v4_multi_turn_long": 6},
+    "relay_rule": "ordinary foreground resumes consume exactly one pending valid boundary; background checkpoint and keep-warm traffic cannot consume it; malformed, replayed, or out-of-order signals fail closed"
   },
   "controlled_cache_burst": {
     "location": "loopback relay after Cash Burst and before the authenticated provider endpoint",

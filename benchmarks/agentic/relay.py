@@ -200,6 +200,8 @@ class SessionState:
     foreground_count: int = 0
     pending_generation: int | None = None
     failed_generation: int | None = None
+    pending_boundary_sequence: int | None = None
+    last_boundary_sequence: int = 0
 
 
 @dataclass(frozen=True)
@@ -214,6 +216,7 @@ class Classification:
     foreground_generation: int | None
     foreground_digest: bytes | None = None
     foreground_marker: str | None = None
+    boundary_sequence: int | None = None
 
 
 def _top_level_string_span(text: str, wanted: str) -> tuple[int, int, str]:
@@ -436,6 +439,31 @@ class Classifier:
                 state.pending_generation = None
                 self._completed.notify_all()
 
+    def signal_idle_boundary(self, sequence: int) -> None:
+        """Admit one driver-authenticated user-idle boundary.
+
+        Elapsed relay time is deliberately not used for this decision: only the
+        pinned official driver can assert that an outer BFCL user turn completed
+        and its registered idle/settle interval elapsed.
+        """
+
+        if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 1:
+            raise RelaySafetyError("boundary sequence is invalid")
+        with self._completed:
+            if len(self._states) != 1:
+                raise RelaySafetyError("boundary requires exactly one session")
+            state = next(iter(self._states.values()))
+            self._wait_for_prior_foreground(state)
+            if state.failed_generation is not None:
+                raise RelaySafetyError("boundary session is failed")
+            if state.foreground_count < 1:
+                raise RelaySafetyError("boundary arrived before foreground completion")
+            if state.pending_boundary_sequence is not None:
+                raise RelaySafetyError("boundary is already pending")
+            if sequence != state.last_boundary_sequence + 1:
+                raise RelaySafetyError("boundary is replayed or out of order")
+            state.pending_boundary_sequence = sequence
+
     def _wait_for_prior_foreground(self, state: SessionState) -> None:
         """Wait for the preceding foreground decision or fail closed."""
 
@@ -486,11 +514,6 @@ class Classifier:
                     marker,
                 )
             self._wait_for_prior_foreground(state)
-            # A next request can enter while the previous handler is still in
-            # its finally block.  Measure after that completion is published,
-            # not at request arrival, so upstream latency cannot become idle.
-            if now is None:
-                clock = time.monotonic()
             elapsed = max(0.0, clock - state.last_foreground_at)
             if background_checkpoint or _is_checkpoint(value):
                 return Classification(
@@ -518,11 +541,17 @@ class Classifier:
                     None,
                 )
 
-            after_idle = elapsed is not None and elapsed >= self.idle_seconds
+            after_idle = state.pending_boundary_sequence is not None
             force_burst = after_idle and self.policy != "keep_warm"
             marker = self._new_marker() if force_burst else state.marker
             generation = state.foreground_count + 1
             state.pending_generation = generation
+            if after_idle:
+                boundary_sequence = state.pending_boundary_sequence
+                state.last_boundary_sequence = boundary_sequence
+                state.pending_boundary_sequence = None
+            else:
+                boundary_sequence = None
             return Classification(
                 (
                     "foreground_resume_after_idle"
@@ -538,6 +567,7 @@ class Classifier:
                 generation,
                 digest,
                 marker,
+                boundary_sequence,
             )
 
 
@@ -551,7 +581,7 @@ class Ledger:
         self.started = time.monotonic()
         self._lock = threading.Lock()
         self.value: dict[str, Any] = {
-            "schema_version": 2,
+            "schema_version": 3,
             "safe_for_outcomes": True,
             "relay_position": "cash_burst_upstream",
             "rewrite_field": "instructions_control_marker",
@@ -563,6 +593,7 @@ class Ledger:
             "policy": policy,
             "idle_seconds": idle_seconds,
             "upstream_origin": upstream_origin,
+            "boundary_signals": [],
             "events": [],
         }
         self._flush()
@@ -580,6 +611,7 @@ class Ledger:
                 if result.elapsed_since_foreground is None
                 else round(result.elapsed_since_foreground, 6)
             ),
+            "boundary_sequence": result.boundary_sequence,
             "request_bytes": body_size,
             "forwarded_request_bytes": len(result.forwarded_body),
             "upstream_status": None,
@@ -590,6 +622,11 @@ class Ledger:
             self.value["events"].append(event)
             self._flush()
             return len(self.value["events"]) - 1
+
+    def boundary(self, sequence: int) -> None:
+        with self._lock:
+            self.value["boundary_signals"].append({"sequence": sequence})
+            self._flush()
 
     def finish(
         self,
@@ -665,6 +702,8 @@ class RelayRuntime:
         ledger: Ledger,
         upstream: str,
         timeout_seconds: float,
+        control_endpoint: str,
+        control_secret: str,
         ssl_context: ssl.SSLContext | None = None,
     ):
         parsed = urlsplit(upstream)
@@ -688,6 +727,12 @@ class RelayRuntime:
         self.port = parsed.port or 443
         self.base_path = parsed.path.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        if not re.fullmatch(r"/control/[A-Za-z0-9_-]{24,96}", control_endpoint):
+            raise RelaySafetyError("control endpoint is invalid")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", control_secret):
+            raise RelaySafetyError("control secret is invalid")
+        self.control_endpoint = control_endpoint
+        self.control_secret = control_secret
         self.ssl_context = ssl_context or ssl.create_default_context()
 
 
@@ -722,6 +767,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:
+        if self.path == self.runtime.control_endpoint:
+            self._handle_boundary()
+            return
         if self.path not in {"/responses", "/responses/compact"}:
             self.runtime.ledger.unsafe("unsafe_unexpected_path")
             self.send_error(404)
@@ -842,6 +890,38 @@ class Handler(BaseHTTPRequestHandler):
             if upstream is not None:
                 upstream.close()
 
+    def _handle_boundary(self) -> None:
+        if self.client_address[0] != "127.0.0.1":
+            self.runtime.ledger.unsafe("unsafe_boundary_nonloopback")
+            self.send_error(403)
+            return
+        supplied = self.headers.get("X-Cash-Burst-Boundary-Secret")
+        if supplied is None or not secrets.compare_digest(supplied, self.runtime.control_secret):
+            self.runtime.ledger.unsafe("unsafe_boundary_auth")
+            self.send_error(403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if not 1 <= length <= 64:
+            self.runtime.ledger.unsafe("unsafe_boundary_body")
+            self.send_error(400)
+            return
+        try:
+            value = json.loads(self.rfile.read(length))
+            if set(value) != {"sequence"}:
+                raise ValueError
+            sequence = value["sequence"]
+            self.runtime.classifier.signal_idle_boundary(sequence)
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, RelaySafetyError):
+            self.runtime.ledger.unsafe("unsafe_boundary_signal")
+            self.send_error(422)
+            return
+        self.runtime.ledger.boundary(sequence)
+        self.send_response(204)
+        self.end_headers()
+
 
 class RelayServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -860,10 +940,17 @@ def main() -> int:
     parser.add_argument("--idle-seconds", required=True, type=float)
     parser.add_argument("--policy", required=True)
     parser.add_argument("--upstream-timeout-seconds", required=True, type=float)
+    parser.add_argument("--control-endpoint", required=True)
+    parser.add_argument("--control-secret-file", required=True, type=Path)
     args = parser.parse_args()
     if args.listen_host != "127.0.0.1" or not 1 <= args.listen_port <= 65535:
         raise SystemExit("relay must bind an explicit IPv4 loopback port")
     classifier = Classifier(idle_seconds=args.idle_seconds, policy=args.policy)
+    try:
+        control_secret = args.control_secret_file.read_text().strip()
+        args.control_secret_file.unlink()
+    except OSError as error:
+        raise SystemExit("control secret file is unavailable") from error
     ledger = Ledger(
         args.ledger,
         policy=args.policy,
@@ -875,6 +962,8 @@ def main() -> int:
         ledger=ledger,
         upstream=args.upstream,
         timeout_seconds=args.upstream_timeout_seconds,
+        control_endpoint=args.control_endpoint,
+        control_secret=control_secret,
     )
     server = RelayServer((args.listen_host, args.listen_port), runtime)
 
