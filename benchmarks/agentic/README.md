@@ -20,6 +20,8 @@ before stopping the daemon and runs `uninstall --purge-data` under the same
 temporary environment. It never reads, copies, or emits authentication values.
 
 The accelerated 15-second TTL is a **scheduler/mechanism pilot only**, not a
-claim about provider cache retention or economics. Raw primary cost is
-`input + output`; cached input is already included in provider input and is
-never added a second time.
+claim about provider cache retention. In the controlled cache-burst condition,
+the no-log relay uses a same-length inert instruction marker and provider
+counters must verify either a burst or keep-warm retention. This is a fault
+injection, not natural TTL expiry. Raw primary cost is `input + output`; cached
+input is already included in provider input and is never added a second time.

@@ -89,6 +89,17 @@ def checkpoint_body(prompt: str) -> bytes:
     return json.dumps(value, separators=(",", ":")).encode()
 
 
+def control_marker(body: bytes) -> str:
+    instructions = json.loads(body)["instructions"]
+    match = re.match(
+        re.escape(relay.CONTROL_MARKER_PREFIX) + r"([0-9a-f]{48})",
+        instructions,
+    )
+    if match is None:
+        raise AssertionError("control marker missing")
+    return match.group(1)
+
+
 def complete_record(
     *,
     suite: str,
@@ -125,12 +136,18 @@ class RelayTests(unittest.TestCase):
         initial = classifier.classify(first, now=100)
         self.assertEqual(initial.classification, "foreground_initial")
         self.assertFalse(initial.rewritten)
+        self.assertTrue(initial.control_marker_applied)
+        initial_marker = control_marker(initial.forwarded_body)
+        self.assertEqual(
+            json.loads(initial.forwarded_body)["prompt_cache_key"], "stable"
+        )
+        classifier.complete(initial, now=101)
 
         checkpoint_request = checkpoint_body("stable")
         checkpoint = classifier.classify(checkpoint_request, now=117)
         self.assertEqual(checkpoint.classification, "background_checkpoint")
         self.assertFalse(checkpoint.rewritten)
-        self.assertEqual(checkpoint.forwarded_body, checkpoint_request)
+        self.assertEqual(control_marker(checkpoint.forwarded_body), initial_marker)
 
         resume_body = request_body("stable", user_text="resume")
         resumed = classifier.classify(resume_body, now=118)
@@ -138,10 +155,11 @@ class RelayTests(unittest.TestCase):
         self.assertTrue(resumed.rewritten)
         before = json.loads(resume_body)
         after = json.loads(resumed.forwarded_body)
-        replacement = after.pop("prompt_cache_key")
-        before.pop("prompt_cache_key")
+        replacement = control_marker(resumed.forwarded_body)
+        after.pop("instructions")
         self.assertEqual(after, before)
-        self.assertLessEqual(len(replacement), 64)
+        self.assertNotEqual(replacement, initial_marker)
+        self.assertEqual(len(replacement), len(initial_marker))
         self.assertRegex(replacement, re.compile(r"^[0-9a-f]{48}$"))
 
         immediate = classifier.classify(
@@ -149,6 +167,17 @@ class RelayTests(unittest.TestCase):
         )
         self.assertEqual(immediate.classification, "foreground_resume_before_idle")
         self.assertFalse(immediate.rewritten)
+        self.assertEqual(control_marker(immediate.forwarded_body), replacement)
+
+    def test_provider_latency_is_not_counted_as_user_idle(self):
+        classifier = relay.Classifier(idle_seconds=16, policy="always")
+        initial = classifier.classify(request_body("stable"), now=100)
+        classifier.complete(initial, now=130)
+        resumed = classifier.classify(
+            request_body("stable", user_text="next"), now=131
+        )
+        self.assertEqual(resumed.classification, "foreground_resume_before_idle")
+        self.assertFalse(resumed.rewritten)
 
     def test_checkpoint_marker_requires_exact_generated_structure(self):
         classifier = relay.Classifier(idle_seconds=16, policy="always")
@@ -168,7 +197,7 @@ class RelayTests(unittest.TestCase):
         resumed = classifier.classify(
             request_body("sensitive-session-key", user_text="resume"), now=117
         )
-        replacement = json.loads(resumed.forwarded_body)["prompt_cache_key"]
+        replacement = control_marker(resumed.forwarded_body)
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "ledger.json"
             ledger = relay.Ledger(
@@ -377,30 +406,36 @@ class RelayTests(unittest.TestCase):
     def test_recognizes_keep_warm_exact_canonical_replay(self):
         classifier = relay.Classifier(idle_seconds=16, policy="keep_warm")
         body = request_body("stable")
-        classifier.classify(body, now=10)
+        initial = classifier.classify(body, now=10)
+        initial_marker = control_marker(initial.forwarded_body)
+        classifier.complete(initial, now=10)
         # A reserialization is semantically exact even if byte ordering changes.
         replay = json.dumps(json.loads(body), sort_keys=True).encode()
         result = classifier.classify(replay, now=25)
         self.assertEqual(result.classification, "background_keep_warm")
         self.assertFalse(result.rewritten)
+        self.assertEqual(control_marker(result.forwarded_body), initial_marker)
+        resumed = classifier.classify(
+            request_body("stable", user_text="resume"), now=27
+        )
+        self.assertEqual(resumed.classification, "foreground_resume_after_idle")
+        self.assertFalse(resumed.rewritten)
+        self.assertEqual(control_marker(resumed.forwarded_body), initial_marker)
 
-    def test_top_level_rewrite_preserves_every_other_source_byte(self):
-        body = (
-            b'{ "nested":{"prompt_cache_key":"do-not-touch"}, '
-            b'"prompt_cache_key" : "old", "input" : [1, 2] }\n'
-        )
-        rewritten = relay.replace_prompt_cache_key(body, "new")
-        self.assertEqual(
-            rewritten,
-            (
-                b'{ "nested":{"prompt_cache_key":"do-not-touch"}, '
-                b'"prompt_cache_key" : "new", "input" : [1, 2] }\n'
-            ),
-        )
+    def test_control_marker_changes_only_instructions(self):
+        body = request_body("stable")
+        marker = "a" * 48
+        before = json.loads(body)
+        after = json.loads(relay.apply_control_marker(body, marker))
+        instructions = after.pop("instructions")
+        self.assertEqual(after, before)
+        self.assertTrue(instructions.startswith(relay.CONTROL_MARKER_PREFIX + marker))
         with self.assertRaises(relay.RelaySafetyError):
-            relay.replace_prompt_cache_key(
-                b'{"prompt_cache_key":"one","prompt_cache_key":"two"}', "new"
+            relay.apply_control_marker(
+                relay.apply_control_marker(body, marker), "b" * 48
             )
+        with self.assertRaises(relay.RelaySafetyError):
+            relay.apply_control_marker(body, "not-fixed-size")
 
     def test_forwarding_keeps_auth_and_sse_but_strips_hop_headers(self):
         headers = Message()
@@ -419,8 +454,9 @@ class RelayTests(unittest.TestCase):
 
     def test_provider_counters_must_confirm_the_rewritten_resume_burst(self):
         ledger = {
-            "schema_version": 1,
+            "schema_version": 2,
             "safe_for_outcomes": True,
+            "policy": "always",
             "cash_burst_session_identity_preserved": True,
             "retained_request_bodies": False,
             "retained_response_bodies": False,
@@ -430,6 +466,7 @@ class RelayTests(unittest.TestCase):
                     "sequence": 1,
                     "classification": "foreground_initial",
                     "rewritten": False,
+                    "control_marker_applied": True,
                     "session_tag": "opaque",
                     "complete": True,
                     "upstream_status": 200,
@@ -438,6 +475,7 @@ class RelayTests(unittest.TestCase):
                     "sequence": 2,
                     "classification": "foreground_resume_after_idle",
                     "rewritten": True,
+                    "control_marker_applied": True,
                     "session_tag": "opaque",
                     "complete": True,
                     "upstream_status": 200,
@@ -470,6 +508,58 @@ class RelayTests(unittest.TestCase):
         )
         self.assertTrue(passed["provider_cache_burst_verified"])
         self.assertTrue(passed["safe_for_outcomes"])
+
+    def test_keep_warm_requires_retained_session_cache_on_resume(self):
+        def event(sequence, classification, rewritten):
+            return {
+                "sequence": sequence,
+                "classification": classification,
+                "rewritten": rewritten,
+                "control_marker_applied": True,
+                "session_tag": "opaque",
+                "complete": True,
+                "upstream_status": 200,
+            }
+
+        ledger = {
+            "schema_version": 2,
+            "safe_for_outcomes": True,
+            "policy": "keep_warm",
+            "cash_burst_session_identity_preserved": True,
+            "retained_request_bodies": False,
+            "retained_response_bodies": False,
+            "retained_headers": False,
+            "events": [
+                event(1, "foreground_initial", False),
+                event(2, "background_keep_warm", False),
+                event(3, "foreground_resume_after_idle", False),
+            ],
+        }
+        metrics = {
+            "events": [
+                {"event_kind": "request", "outcome": "success", "cache_read_tokens": 0},
+                {
+                    "event_kind": "keep_warm",
+                    "outcome": "success",
+                    "cache_read_tokens": 1024,
+                },
+                {
+                    "event_kind": "request",
+                    "outcome": "success",
+                    "cache_read_tokens": 1024,
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger.json"
+            path.write_text(json.dumps(ledger))
+            passed = campaign.relay_proof(path, 1, metrics)
+            metrics["events"][2]["cache_read_tokens"] = 0
+            failed = campaign.relay_proof(path, 1, metrics)
+        self.assertTrue(passed["provider_cache_retention_verified"])
+        self.assertTrue(passed["safe_for_outcomes"])
+        self.assertFalse(failed["provider_cache_retention_verified"])
+        self.assertFalse(failed["safe_for_outcomes"])
 
 
 class AccountingTests(unittest.TestCase):

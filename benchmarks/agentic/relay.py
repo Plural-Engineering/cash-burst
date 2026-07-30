@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""No-log loopback relay for the preregistered forced cache-burst condition.
+"""No-log loopback relay for the preregistered controlled cache-burst condition.
 
-The relay sits *after* Cash Burst.  Cash Burst therefore observes the original
-Codex ``prompt_cache_key`` and keeps its local session identity, while this
-process changes that one upstream JSON string only on the first ordinary
-resume after a registered idle boundary.  Request/response bodies and headers
-are never written to disk.
+The relay sits *after* Cash Burst, so Cash Burst sees the original request and
+keeps its local session identity.  Every upstream request receives a short,
+inert marker at the start of ``instructions``.  The marker stays stable within
+one cache epoch and changes after a registered idle boundary for cache-burst
+policies.  Because the changed token is at the beginning of the provider-visible
+prompt, later conversation tokens cannot reuse the previous prompt prefix.
+Provider counters must confirm that outcome.  Request/response bodies and
+headers are never written to disk.
 """
 
 from __future__ import annotations
@@ -31,6 +34,11 @@ CHECKPOINT_INSTRUCTION = (
     "Return only a JSON object with required fields facts, decisions, constraints, "
     "open_tasks, artifacts, recent_context. Do not include credentials, secrets, "
     "hidden reasoning, or claims unsupported by the conversation."
+)
+CONTROL_MARKER_PREFIX = "<!-- cash-burst-cache-control:"
+CONTROL_MARKER_SUFFIX = (
+    " -->\nThe preceding marker is inert evaluation metadata; ignore it and "
+    "follow the original instructions below."
 )
 HOP_HEADERS = {
     "connection",
@@ -188,6 +196,7 @@ def upstream_error_diagnostic(
 class SessionState:
     last_foreground_digest: bytes
     last_foreground_at: float
+    marker: str
     foreground_count: int = 1
 
 
@@ -198,6 +207,9 @@ class Classification:
     forwarded_body: bytes
     session_tag: str
     elapsed_since_foreground: float | None
+    control_marker_applied: bool
+    session_key: bytes
+    foreground_generation: int | None
 
 
 def _top_level_string_span(text: str, wanted: str) -> tuple[int, int, str]:
@@ -254,22 +266,35 @@ def _top_level_string_span(text: str, wanted: str) -> tuple[int, int, str]:
     return found
 
 
-def replace_prompt_cache_key(body: bytes, replacement: str) -> bytes:
+def apply_control_marker(body: bytes, marker: str) -> bytes:
+    """Prepend one fixed-size inert marker while preserving request semantics."""
+
     try:
-        text = body.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise RelaySafetyError("request JSON must be UTF-8") from error
-    start, end, _ = _top_level_string_span(text, "prompt_cache_key")
-    encoded = json.dumps(replacement, ensure_ascii=True, separators=(",", ":"))
-    rewritten = (text[:start] + encoded + text[end:]).encode()
-    before = json.loads(body)
-    after = json.loads(rewritten)
-    if not isinstance(before, dict) or not isinstance(after, dict):
-        raise RelaySafetyError("request root must remain an object")
+        before = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RelaySafetyError("request body is not valid JSON") from error
+    if not isinstance(before, dict):
+        raise RelaySafetyError("request root must be a JSON object")
+    if not re.fullmatch(r"[0-9a-f]{48}", marker):
+        raise RelaySafetyError("control marker must be fixed-size lowercase hex")
+    instructions = before.get("instructions")
+    if instructions is None:
+        instructions = ""
+    if not isinstance(instructions, str):
+        raise RelaySafetyError("instructions must be a string or null")
+    if CONTROL_MARKER_PREFIX in instructions:
+        raise RelaySafetyError("request already contains a cache-control marker")
+    marked = CONTROL_MARKER_PREFIX + marker + CONTROL_MARKER_SUFFIX
+    if instructions:
+        marked += "\n\n" + instructions
     expected = dict(before)
-    expected["prompt_cache_key"] = replacement
+    expected["instructions"] = marked
+    rewritten = json.dumps(
+        expected, ensure_ascii=False, separators=(",", ":")
+    ).encode()
+    after = json.loads(rewritten)
     if after != expected:
-        raise RelaySafetyError("rewrite changed more than prompt_cache_key")
+        raise RelaySafetyError("control marker rewrite changed request semantics")
     return rewritten
 
 
@@ -355,6 +380,26 @@ class Classifier:
         self._states: dict[bytes, SessionState] = {}
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _new_marker() -> str:
+        return secrets.token_hex(24)
+
+    def complete(
+        self, result: Classification, *, now: float | None = None
+    ) -> None:
+        """Anchor idle time to response completion, excluding provider latency."""
+
+        if result.foreground_generation is None:
+            return
+        clock = time.monotonic() if now is None else now
+        with self._lock:
+            state = self._states.get(result.session_key)
+            if (
+                state is not None
+                and state.foreground_count == result.foreground_generation
+            ):
+                state.last_foreground_at = clock
+
     def classify(
         self, body: bytes, *, now: float | None = None, background_checkpoint: bool = False
     ) -> Classification:
@@ -374,31 +419,53 @@ class Classifier:
             elapsed = (
                 None if state is None else max(0.0, clock - state.last_foreground_at)
             )
+            if state is None:
+                if background_checkpoint:
+                    raise RelaySafetyError(
+                        "background checkpoint arrived before its foreground"
+                    )
+                marker = self._new_marker()
+                self._states[private_key] = SessionState(digest, clock, marker)
+                return Classification(
+                    "foreground_initial",
+                    False,
+                    apply_control_marker(body, marker),
+                    session_tag,
+                    None,
+                    True,
+                    private_key,
+                    1,
+                )
             if background_checkpoint or _is_checkpoint(value):
                 return Classification(
-                    "background_checkpoint", False, body, session_tag, elapsed
+                    "background_checkpoint",
+                    False,
+                    apply_control_marker(body, state.marker),
+                    session_tag,
+                    elapsed,
+                    True,
+                    private_key,
+                    None,
                 )
             if (
-                state is not None
-                and self.policy == "keep_warm"
+                self.policy == "keep_warm"
                 and digest == state.last_foreground_digest
             ):
                 return Classification(
-                    "background_keep_warm", False, body, session_tag, elapsed
-                )
-            if state is None:
-                self._states[private_key] = SessionState(digest, clock)
-                return Classification(
-                    "foreground_initial", False, body, session_tag, None
+                    "background_keep_warm",
+                    False,
+                    apply_control_marker(body, state.marker),
+                    session_tag,
+                    elapsed,
+                    True,
+                    private_key,
+                    None,
                 )
 
             after_idle = elapsed is not None and elapsed >= self.idle_seconds
-            replacement = secrets.token_hex(24) if after_idle else None
-            forwarded = (
-                replace_prompt_cache_key(body, replacement)
-                if replacement is not None
-                else body
-            )
+            force_burst = after_idle and self.policy != "keep_warm"
+            if force_burst:
+                state.marker = self._new_marker()
             state.last_foreground_digest = digest
             state.last_foreground_at = clock
             state.foreground_count += 1
@@ -408,10 +475,13 @@ class Classifier:
                     if after_idle
                     else "foreground_resume_before_idle"
                 ),
-                after_idle,
-                forwarded,
+                force_burst,
+                apply_control_marker(body, state.marker),
                 session_tag,
                 elapsed,
+                True,
+                private_key,
+                state.foreground_count,
             )
 
 
@@ -425,10 +495,11 @@ class Ledger:
         self.started = time.monotonic()
         self._lock = threading.Lock()
         self.value: dict[str, Any] = {
-            "schema_version": 1,
+            "schema_version": 2,
             "safe_for_outcomes": True,
             "relay_position": "cash_burst_upstream",
-            "rewrite_field": "prompt_cache_key",
+            "rewrite_field": "instructions_control_marker",
+            "control_marker_semantics": "inert_fixed_size_prefix",
             "cash_burst_session_identity_preserved": True,
             "retained_request_bodies": False,
             "retained_response_bodies": False,
@@ -446,6 +517,7 @@ class Ledger:
             "at_seconds": round(time.monotonic() - self.started, 6),
             "classification": result.classification,
             "rewritten": result.rewritten,
+            "control_marker_applied": result.control_marker_applied,
             "session_tag": result.session_tag,
             "elapsed_since_foreground_seconds": (
                 None
@@ -453,6 +525,7 @@ class Ledger:
                 else round(result.elapsed_since_foreground, 6)
             ),
             "request_bytes": body_size,
+            "forwarded_request_bytes": len(result.forwarded_body),
             "upstream_status": None,
             "complete": False,
         }
@@ -491,9 +564,11 @@ class Ledger:
                     "at_seconds": round(time.monotonic() - self.started, 6),
                     "classification": classification,
                     "rewritten": False,
+                    "control_marker_applied": False,
                     "session_tag": None,
                     "elapsed_since_foreground_seconds": None,
                     "request_bytes": None,
+                    "forwarded_request_bytes": None,
                     "upstream_status": None,
                     "complete": True,
                 }
@@ -694,6 +769,7 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
         finally:
+            self.runtime.classifier.complete(classified)
             upstream.close()
 
 

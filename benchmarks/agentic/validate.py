@@ -179,11 +179,22 @@ def main(run_root: Path) -> int:
         )
         if record["condition"] == "forced_cache_burst":
             relay = record.get("relay_proof", {})
+            keep_warm = record["policy"] == "keep_warm"
             if relay.get("safe_for_outcomes") is not True:
                 errors.append(f"{trajectory_id}: forced-burst relay proof incomplete")
-            if relay.get("provider_cache_burst_verified") is not True:
+            if (
+                not keep_warm
+                and relay.get("provider_cache_burst_verified") is not True
+            ):
                 errors.append(
                     f"{trajectory_id}: provider counters did not verify a cache burst"
+                )
+            if (
+                keep_warm
+                and relay.get("provider_cache_retention_verified") is not True
+            ):
+                errors.append(
+                    f"{trajectory_id}: provider counters did not verify retained cache"
                 )
             ledger = relay.get("ledger", {})
             if (
@@ -194,6 +205,10 @@ def main(run_root: Path) -> int:
                 errors.append(f"{trajectory_id}: relay privacy invariant missing")
             for event in ledger.get("events", []):
                 classification = event.get("classification")
+                if event.get("control_marker_applied") is not True:
+                    errors.append(
+                        f"{trajectory_id}: relay omitted the controlled prompt marker"
+                    )
                 if (
                     classification
                     in {
@@ -207,19 +222,29 @@ def main(run_root: Path) -> int:
                     )
                 if (
                     classification == "foreground_resume_after_idle"
-                    and event.get("rewritten") is not True
+                    and event.get("rewritten") is not (not keep_warm)
                 ):
                     errors.append(
                         f"{trajectory_id}: relay failed to force the idle resume"
                     )
-            observations = relay.get("forced_cache_observations", [])
-            if not observations or any(
-                observation.get("retained_session_cache_growth_tokens") != 0
-                for observation in observations
-            ):
-                errors.append(
-                    f"{trajectory_id}: rewritten resumes retained session cache growth"
-                )
+            if keep_warm:
+                observations = relay.get("retained_cache_observations", [])
+                if not observations or any(
+                    observation.get("retained_session_cache_growth_tokens", 0) <= 0
+                    for observation in observations
+                ):
+                    errors.append(
+                        f"{trajectory_id}: keep-warm resumes did not retain session cache"
+                    )
+            else:
+                observations = relay.get("forced_cache_observations", [])
+                if not observations or any(
+                    observation.get("retained_session_cache_growth_tokens") != 0
+                    for observation in observations
+                ):
+                    errors.append(
+                        f"{trajectory_id}: controlled resumes retained session cache growth"
+                    )
         validate_artifact_tree(record, run_root, errors)
 
     full_campaign = bool(

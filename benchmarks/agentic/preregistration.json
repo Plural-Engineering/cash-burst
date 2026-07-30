@@ -1,7 +1,8 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "registered_before_outcomes": true,
-  "primary_question": "On the same pinned official agentic tasks and provider model, when the upstream prompt cache is either left natural or forced to miss after an idle boundary, do Cash Burst policies preserve official task success and reduce all provider-charged traffic versus policy none?",
+  "registration_note": "Schema 4 was fixed before any control-marker provider outcome. It replaces two failed controls: prompt_cache_key rotation did not reliably burst the cache, and this authenticated Codex endpoint rejected prompt_cache_options.",
+  "primary_question": "On the same pinned official agentic tasks and provider model, when the upstream prompt cache is either left natural or subjected to a provider-verified controlled prefix burst after an idle boundary, do Cash Burst policies preserve official task success and reduce all provider-charged traffic versus policy none?",
   "model": "gpt-5.6-terra",
   "conditions": [
     {
@@ -10,7 +11,7 @@
     },
     {
       "name": "forced_cache_burst",
-      "description": "A no-log loopback relay after Cash Burst changes only the upstream prompt_cache_key on the first ordinary resume after each registered idle boundary. Checkpoint and keep-warm background requests are not rotated. A rewritten resume may retain a shared static-prefix hit, but must report no cache-read growth above that session's first request or the forced-burst condition fails closed."
+      "description": "A no-log loopback relay after Cash Burst prepends the same short inert fixed-size marker to provider-visible instructions on every request. For none, always, and adaptive, only the marker value changes on the first ordinary resume after each registered idle boundary; provider counters must show no cache-read growth above that session's initial platform-prefix floor. Keep-warm retains the same marker and must show positive session-cache growth on each user resume. Official scorers detect any task-semantic impact. This controlled fault is not represented as natural TTL expiry."
     }
   ],
   "policies": ["none", "keep_warm", "always", "adaptive"],
@@ -34,12 +35,22 @@
     "idle_seconds": 16,
     "cash_burst_ttl_seconds": 15,
     "cash_burst_safety_margin_seconds": 1,
-    "label": "accelerated scheduler and cache-burst mechanism condition only; not a claim about provider cache TTL"
+    "idle_clock_anchor": "completed foreground response, excluding provider latency",
+    "label": "accelerated scheduler plus controlled prompt-prefix fault; not a claim about provider cache TTL"
+  },
+  "controlled_cache_burst": {
+    "location": "loopback relay after Cash Burst and before the authenticated provider endpoint",
+    "marker": "fixed-size inert HTML comment plus an ignore directive at the beginning of instructions",
+    "all_policy_overhead": "every relayed request in the controlled condition carries one same-length marker and all provider-reported marker traffic remains charged",
+    "burst_policies": ["none", "always", "adaptive"],
+    "retention_policy": "keep_warm",
+    "fail_closed_provider_gate": "burst-policy resumes may not grow cache reads above their initial platform-prefix floor; keep-warm resumes must grow cache reads above that floor"
   },
   "primary_cost": {
     "raw_tokens": "sum(provider_event.input_tokens + provider_event.output_tokens) across foreground and background; OpenAI input already includes cached subsets and cache_read is never added again",
     "charged_cost": "exact integer nano-USD from provider-reported input, output, cache-read, and cache-write subsets using the registered model price table; all successful foreground and background provider events are included",
-    "failure_rule": "missing provider metrics, unknown prices, negative subsets, non-success background outcomes, cleanup failure, or cache-read growth above the session's first-request floor on a forced-burst resume makes the trajectory incomplete and it still counts against campaign completeness"
+    "control_overhead_rule": "provider-reported marker tokens and costs are retained without subtraction, including on background requests",
+    "failure_rule": "missing provider metrics, unknown prices, negative subsets, non-success background outcomes, cleanup failure, a burst-policy cache-read growth above the session's initial floor, or absent keep-warm cache growth makes the trajectory incomplete and it still counts against campaign completeness"
   },
   "prices_nano_usd_per_token": {
     "openai:gpt-5.6-terra": {

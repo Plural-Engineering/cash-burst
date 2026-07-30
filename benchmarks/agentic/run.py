@@ -781,10 +781,13 @@ def relay_proof(
     try:
         ledger = json.loads(path.read_text())
         events = ledger["events"]
+        policy = ledger.get("policy")
+        keep_warm = policy == "keep_warm"
         unsafe = [
             event
             for event in events
             if not event.get("complete")
+            or event.get("control_marker_applied") is not True
             or (
                 event.get("upstream_status") is not None
                 and not 200 <= int(event["upstream_status"]) < 300
@@ -795,7 +798,7 @@ def relay_proof(
             )
             or (
                 event.get("classification") == "foreground_resume_after_idle"
-                and event.get("rewritten") is not True
+                and event.get("rewritten") is not (not keep_warm)
             )
         ]
         sessions = {
@@ -829,6 +832,7 @@ def relay_proof(
         )
         initial_cache_reads: dict[str, int] = {}
         forced_cache_observations = []
+        retained_cache_observations = []
         if aligned:
             for relay_event, provider_event in zip(
                 events, provider_events, strict=True
@@ -840,23 +844,41 @@ def relay_proof(
                     initial_cache_reads[session_tag] = cache_reads
                 elif classification == "foreground_resume_after_idle" and session_tag:
                     floor = initial_cache_reads.get(session_tag)
-                    retained_growth = (
+                    cache_growth = (
                         None if floor is None else max(0, cache_reads - floor)
                     )
-                    forced_cache_observations.append(
-                        {
-                            "relay_sequence": relay_event["sequence"],
-                            "initial_cache_read_floor_tokens": floor,
-                            "provider_cache_read_tokens": cache_reads,
-                            "retained_session_cache_growth_tokens": retained_growth,
-                            "observed_cache_burst": retained_growth == 0,
-                        }
-                    )
+                    observation = {
+                        "relay_sequence": relay_event["sequence"],
+                        "initial_cache_read_floor_tokens": floor,
+                        "provider_cache_read_tokens": cache_reads,
+                        "retained_session_cache_growth_tokens": cache_growth,
+                    }
+                    if keep_warm:
+                        observation["observed_cache_retention"] = (
+                            cache_growth is not None and cache_growth > 0
+                        )
+                        retained_cache_observations.append(observation)
+                    else:
+                        observation["observed_cache_burst"] = cache_growth == 0
+                        forced_cache_observations.append(observation)
         provider_cache_burst_verified = bool(
-            forced_cache_observations
+            not keep_warm
+            and forced_cache_observations
             and all(
                 observation["observed_cache_burst"]
                 for observation in forced_cache_observations
+            )
+        )
+        provider_cache_retention_verified = bool(
+            keep_warm
+            and retained_cache_observations
+            and all(
+                observation["observed_cache_retention"]
+                for observation in retained_cache_observations
+            )
+            and any(
+                event.get("classification") == "background_keep_warm"
+                for event in events
             )
         )
         matches_sessions = (
@@ -872,7 +894,11 @@ def relay_proof(
             and resumes
             and matches_sessions
             and aligned
-            and provider_cache_burst_verified
+            and (
+                provider_cache_retention_verified
+                if keep_warm
+                else provider_cache_burst_verified
+            )
         )
         return {
             "available": True,
@@ -882,7 +908,9 @@ def relay_proof(
             "forced_resume_count": len(resumes),
             "provider_event_alignment": aligned,
             "provider_cache_burst_verified": provider_cache_burst_verified,
+            "provider_cache_retention_verified": provider_cache_retention_verified,
             "forced_cache_observations": forced_cache_observations,
+            "retained_cache_observations": retained_cache_observations,
             "classification_counts": dict(
                 Counter(event.get("classification") for event in events)
             ),
