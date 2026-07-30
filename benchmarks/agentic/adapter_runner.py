@@ -55,6 +55,7 @@ def main() -> int:
             model=request["model"],
             seed=request["seed"],
             idle_seconds=request["idle_seconds"],
+            checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
         )
     args.result.parent.mkdir(parents=True, exist_ok=True)
     args.result.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

@@ -185,6 +185,7 @@ def run_official(
     model: str = "gpt-5.6-terra",
     seed: int = 42,
     idle_seconds: float = 18.0,
+    checkpoint_settle_seconds: float = 0,
     max_steps: int = 5,
     resume_session_id: str | None = None,
 ) -> dict[str, Any]:
@@ -201,6 +202,7 @@ def run_official(
             "task": TASK_NAME,
             "seed": seed,
             "idle_seconds": idle_seconds,
+            "checkpoint_settle_seconds": checkpoint_settle_seconds,
             "max_steps": max_steps,
             "resume_session_id": resume_session_id,
         },
