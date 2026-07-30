@@ -26,6 +26,7 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[1]
+RUNTIME_CACHE = ROOT / ".runtime-cache"
 BIN = REPO / "target" / "debug" / "cash-burst"
 HOST_CODEX_HOME = Path("/Users/tusharchopra/.codex")
 CODEX_BIN = Path("/opt/homebrew/bin/codex")
@@ -645,7 +646,11 @@ def run_adapter(
                 "trajectory_id": plan["trajectory_id"],
                 "endpoint": endpoint,
                 "artifact_dir": str(artifact_dir),
-                "runtime_dir": str(runtime_dir),
+                "runtime_dir": str(
+                    RUNTIME_CACHE / "browsergym_miniwob"
+                    if suite == "browsergym_miniwob"
+                    else runtime_dir
+                ),
                 "codex_home": str(HOST_CODEX_HOME),
                 "codex_bin": str(CODEX_BIN),
                 "idle_seconds": idle,

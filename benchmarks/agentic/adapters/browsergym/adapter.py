@@ -52,7 +52,8 @@ def prepare_runtime(runtime_dir: str | Path) -> dict[str, Any]:
                     "--filter=blob:none",
                     BROWSERGYM_URL,
                     str(root / "BrowserGym"),
-                ]
+                ],
+                timeout=900,
             )
         )
         commands.append(
@@ -75,7 +76,8 @@ def prepare_runtime(runtime_dir: str | Path) -> dict[str, Any]:
                     "--filter=blob:none",
                     MINIWOB_URL,
                     str(root / "miniwob-plusplus"),
-                ]
+                ],
+                timeout=900,
             )
         )
         commands.append(
