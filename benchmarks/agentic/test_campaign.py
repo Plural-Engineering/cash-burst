@@ -726,6 +726,7 @@ class CampaignAnalysisTests(unittest.TestCase):
         aggregate = campaign.analyze([record], self.prereg, full_campaign=False)
         self.assertEqual(aggregate["incomplete_trajectories"], 1)
         self.assertTrue(aggregate["decision"].startswith("INCONCLUSIVE"))
+        self.assertIn("96-trajectory", aggregate["decision"])
 
 
 class LifecycleTests(unittest.TestCase):

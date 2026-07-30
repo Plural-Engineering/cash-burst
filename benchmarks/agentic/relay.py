@@ -608,6 +608,7 @@ class RelayRuntime:
         classifier: Classifier,
         ledger: Ledger,
         upstream: str,
+        timeout_seconds: float,
         ssl_context: ssl.SSLContext | None = None,
     ):
         parsed = urlsplit(upstream)
@@ -623,11 +624,14 @@ class RelayRuntime:
             raise RelaySafetyError(
                 "relay upstream must be https://chatgpt.com/backend-api/codex"
             )
+        if not 1 <= timeout_seconds <= 600:
+            raise RelaySafetyError("upstream timeout must be between 1 and 600 seconds")
         self.classifier = classifier
         self.ledger = ledger
         self.host = parsed.hostname
         self.port = parsed.port or 443
         self.base_path = parsed.path.rstrip("/")
+        self.timeout_seconds = timeout_seconds
         self.ssl_context = ssl_context or ssl.create_default_context()
 
 
@@ -691,7 +695,7 @@ class Handler(BaseHTTPRequestHandler):
         upstream = http.client.HTTPSConnection(
             self.runtime.host,
             self.runtime.port,
-            timeout=60,
+            timeout=self.runtime.timeout_seconds,
             context=self.runtime.ssl_context,
         )
         try:
@@ -789,6 +793,7 @@ def main() -> int:
     parser.add_argument("--ledger", required=True, type=Path)
     parser.add_argument("--idle-seconds", required=True, type=float)
     parser.add_argument("--policy", required=True)
+    parser.add_argument("--upstream-timeout-seconds", required=True, type=float)
     args = parser.parse_args()
     if args.listen_host != "127.0.0.1" or not 1 <= args.listen_port <= 65535:
         raise SystemExit("relay must bind an explicit IPv4 loopback port")
@@ -799,7 +804,12 @@ def main() -> int:
         idle_seconds=args.idle_seconds,
         upstream_origin="https://chatgpt.com",
     )
-    runtime = RelayRuntime(classifier=classifier, ledger=ledger, upstream=args.upstream)
+    runtime = RelayRuntime(
+        classifier=classifier,
+        ledger=ledger,
+        upstream=args.upstream,
+        timeout_seconds=args.upstream_timeout_seconds,
+    )
     server = RelayServer((args.listen_host, args.listen_port), runtime)
 
     def terminate(_signum: int, _frame: Any) -> None:

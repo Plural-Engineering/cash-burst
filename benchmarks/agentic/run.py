@@ -232,6 +232,15 @@ def daemon_environment(
             "CASH_BURST_SAFETY_MARGIN_OPENAI_SECS": str(
                 mechanism["cash_burst_safety_margin_seconds"]
             ),
+            "CASH_BURST_UPSTREAM_REQUEST_TIMEOUT_SECS": str(
+                mechanism["upstream_timeout_seconds"]
+            ),
+            "CASH_BURST_UPSTREAM_CONNECT_TIMEOUT_SECS": str(
+                mechanism["upstream_timeout_seconds"]
+            ),
+            "CASH_BURST_UPSTREAM_STREAM_IDLE_TIMEOUT_SECS": str(
+                mechanism["upstream_timeout_seconds"]
+            ),
         }
     )
     if relay_port is not None:
@@ -311,6 +320,8 @@ def provision(
                 str(preregistration["idle_mechanism"]["idle_seconds"]),
                 "--policy",
                 policy,
+                "--upstream-timeout-seconds",
+                str(preregistration["idle_mechanism"]["upstream_timeout_seconds"]),
             ],
             cwd=REPO,
             stdout=subprocess.DEVNULL,
@@ -1230,7 +1241,8 @@ def analyze(
     ]
     if not full_campaign or incomplete:
         decision = (
-            "INCONCLUSIVE: the complete preregistered 72-trajectory campaign and "
+            "INCONCLUSIVE: the complete preregistered "
+            f"{preregistration['registered_trajectory_count']}-trajectory campaign and "
             "all fail-closed proof gates were not satisfied."
         )
     elif supported:
@@ -1272,7 +1284,7 @@ def analyze(
                 ),
             }
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "trajectory_count": len(records),
         "completed_official_trajectories": len(complete),
         "incomplete_trajectories": len(incomplete),
@@ -1284,8 +1296,8 @@ def analyze(
         "decision": decision,
         "claim_boundary": (
             "Official task scores are unchanged upstream rewards/verifiers. "
-            "The forced condition proves only the registered relay mechanism, not "
-            "a provider TTL or general workload performance."
+            "The forced condition proves only the registered controlled-marker "
+            "fault, not natural provider TTL expiry or general workload performance."
         ),
     }
 

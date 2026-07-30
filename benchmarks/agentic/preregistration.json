@@ -1,7 +1,7 @@
 {
   "schema_version": 4,
   "registered_before_outcomes": true,
-  "registration_note": "Schema 4 was fixed before any control-marker provider outcome. It replaces two failed controls: prompt_cache_key rotation did not reliably burst the cache, and this authenticated Codex endpoint rejected prompt_cache_options.",
+  "registration_note": "Schema 4 replaced two failed controls: prompt_cache_key rotation did not reliably burst the cache, and this authenticated Codex endpoint rejected prompt_cache_options. Before any accepted paired compaction outcome, the transport bound was amended from 30 to 180 seconds after one compaction attempt was invalidated by a duplicate retry at the old bound.",
   "primary_question": "On the same pinned official agentic tasks and provider model, when the upstream prompt cache is either left natural or subjected to a provider-verified controlled prefix burst after an idle boundary, do Cash Burst policies preserve official task success and reduce all provider-charged traffic versus policy none?",
   "model": "gpt-5.6-terra",
   "conditions": [
@@ -35,6 +35,7 @@
     "idle_seconds": 16,
     "cash_burst_ttl_seconds": 15,
     "cash_burst_safety_margin_seconds": 1,
+    "upstream_timeout_seconds": 180,
     "idle_clock_anchor": "completed foreground response, excluding provider latency",
     "label": "accelerated scheduler plus controlled prompt-prefix fault; not a claim about provider cache TTL"
   },
