@@ -15,6 +15,7 @@ sys.path.insert(0, str(HERE))
 
 import relay
 import run as campaign
+import validate as validator
 
 
 def request_body(prompt: str, *, user_text: str = "first") -> bytes:
@@ -668,19 +669,19 @@ class CampaignAnalysisTests(unittest.TestCase):
         self.prereg = json.loads((HERE / "preregistration.json").read_text())
         self.prereg["analysis"]["paired_bootstrap_samples"] = 500
 
-    def test_registered_plan_is_96_paired_latin_square_trajectories(self):
+    def test_registered_plan_is_12_paired_adaptive_amortization_trajectories(self):
         plan = campaign.registered_plan(self.prereg)
-        self.assertEqual(len(plan), 96)
-        self.assertEqual(len({item["trajectory_id"] for item in plan}), 96)
+        self.assertEqual(len(plan), 12)
+        self.assertEqual(len({item["trajectory_id"] for item in plan}), 12)
         counts = {
             (condition, policy): sum(
                 item["condition"] == condition and item["policy"] == policy
                 for item in plan
             )
-            for condition in campaign.CONDITIONS
-            for policy in campaign.POLICIES
+            for condition in (item["name"] for item in self.prereg["conditions"])
+            for policy in self.prereg["policies"]
         }
-        self.assertEqual(set(counts.values()), {12})
+        self.assertEqual(set(counts.values()), {6})
         mechanism = self.prereg["idle_mechanism"]
         self.assertEqual(mechanism["cash_burst_ttl_seconds"], 60)
         self.assertEqual(mechanism["idle_seconds"], 61)
@@ -689,10 +690,10 @@ class CampaignAnalysisTests(unittest.TestCase):
 
     def test_paired_policy_decision_uses_success_and_charged_cost(self):
         records = []
-        for condition in campaign.CONDITIONS:
+        for condition in (item["name"] for item in self.prereg["conditions"]):
             for suite in [item["name"] for item in self.prereg["suites"]]:
                 for repeat in range(3):
-                    for policy in campaign.POLICIES:
+                    for policy in self.prereg["policies"]:
                         records.append(
                             complete_record(
                                 suite=suite,
@@ -710,7 +711,7 @@ class CampaignAnalysisTests(unittest.TestCase):
             if item["condition"] == "forced_cache_burst"
             and item["policy"] == "adaptive"
         )
-        self.assertEqual(adaptive["complete_pairs"], 12)
+        self.assertEqual(adaptive["complete_pairs"], 6)
         self.assertEqual(adaptive["success_difference"], 0)
         self.assertEqual(adaptive["charged_cost_ratio"], 0.7)
         self.assertEqual(adaptive["support"], "SUPPORTED_FOR_REGISTERED_PILOT")
@@ -731,7 +732,46 @@ class CampaignAnalysisTests(unittest.TestCase):
         aggregate = campaign.analyze([record], self.prereg, full_campaign=False)
         self.assertEqual(aggregate["incomplete_trajectories"], 1)
         self.assertTrue(aggregate["decision"].startswith("INCONCLUSIVE"))
-        self.assertIn("96-trajectory", aggregate["decision"])
+        self.assertIn("12-trajectory", aggregate["decision"])
+
+
+class AdaptiveGateTests(unittest.TestCase):
+    def test_paired_validator_requires_same_result_and_lower_total_cost(self):
+        records = []
+        for suite in ("bfcl_v4_multi_turn_short", "bfcl_v4_multi_turn_long"):
+            for repeat in range(3):
+                for policy, cost in (("none", 1000), ("adaptive", 900)):
+                    records.append(
+                        {
+                            **complete_record(
+                                suite=suite,
+                                repeat=repeat,
+                                condition="forced_cache_burst",
+                                policy=policy,
+                                tokens=100,
+                                cost=cost,
+                            ),
+                            "official_score": 1.0,
+                        }
+                    )
+        errors: list[str] = []
+        validator.validate_adaptive_pairs(records, errors)
+        self.assertEqual(errors, [])
+        records[-1]["official_score"] = 0.0
+        validator.validate_adaptive_pairs(records, errors)
+        self.assertTrue(any("official score differs" in error for error in errors))
+
+    def test_successful_checkpoint_counts_only_charged_successes(self):
+        record = {
+            "provider_metrics": {
+                "events": [
+                    {"event_kind": "checkpoint", "outcome": "success"},
+                    {"event_kind": "checkpoint", "outcome": "schema_error"},
+                    {"event_kind": "request", "outcome": "success"},
+                ]
+            }
+        }
+        self.assertEqual(validator.successful_checkpoints(record), 1)
 
 
 class LifecycleTests(unittest.TestCase):

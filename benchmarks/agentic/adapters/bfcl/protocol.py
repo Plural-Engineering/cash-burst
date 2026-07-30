@@ -38,10 +38,6 @@ SOURCE_FILES = {
         "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_base.json",
         "1fee67823b317571649177dd89d63969feaae4e810cc7448ee55ba797fb7c8fc",
     ),
-    "function_docs": (
-        "bfcl_eval/data/multi_turn_func_doc/gorilla_file_system.json",
-        "c4c1b741c71e2a17c97a5dc9c4a91d89978c4eaece56494d14272d5df6c650e9",
-    ),
     "scorer": (
         "bfcl_eval/eval_checker/multi_turn_eval/multi_turn_checker.py",
         "b3b787515eda3bf0e365e39634a8fc7f831763f010f716d35d86f96fd5aab1b5",
@@ -51,12 +47,29 @@ SOURCE_FILES = {
         "9fdbd779ec715959c310445b54b431e91abaa8b45a302abb6fd8db8d61b62ba2",
     ),
 }
-TASK_CANONICAL_SHA256 = (
-    "adbf36cd8ecb38eab1413c434b841f741af6a951903a191b7a940a90cf7ce346"
-)
-GROUND_TRUTH_CANONICAL_SHA256 = (
-    "0f8d143d8ae2cb533292be8746bbc7e2d1b80966f4e7d0cd91491a507f802905"
-)
+TASK_SPECS = {
+    "multi_turn_base/multi_turn_base_1": {
+        "task_id": "multi_turn_base_1",
+        "turn_count": 4,
+        "classes": ("GorillaFileSystem",),
+        "task_sha256": "adbf36cd8ecb38eab1413c434b841f741af6a951903a191b7a940a90cf7ce346",
+        "ground_truth_sha256": "0f8d143d8ae2cb533292be8746bbc7e2d1b80966f4e7d0cd91491a507f802905",
+        "function_docs": {
+            "gorilla_file_system.json": "c4c1b741c71e2a17c97a5dc9c4a91d89978c4eaece56494d14272d5df6c650e9"
+        },
+    },
+    "multi_turn_base/multi_turn_base_131": {
+        "task_id": "multi_turn_base_131",
+        "turn_count": 7,
+        "classes": ("MessageAPI", "TradingBot"),
+        "task_sha256": "2ea49766caea244141271da82b335db701f5b9a7474235bec651da4406a5f169",
+        "ground_truth_sha256": "86bc8dfa29c85ce915fe77f46854c21737410ccb69d14a81acae3889137fbff8",
+        "function_docs": {
+            "message_api.json": "4d58ea933a5d2b280d7a52366617fb47fecd333d7b0e08e724db6fa12fb5f847",
+            "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d",
+        },
+    },
+}
 
 ACTION_SCHEMA = {
     "type": "object",
@@ -89,6 +102,13 @@ def canonical_json_sha256(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def task_spec(task_selector: str) -> dict[str, Any]:
+    spec = TASK_SPECS.get(task_selector)
+    if spec is None:
+        raise ProtocolError(f"unregistered BFCL task selector: {task_selector!r}")
+    return spec
+
+
 def load_jsonl_entry(path: Path, entry_id: str) -> dict[str, Any]:
     matches: list[dict[str, Any]] = []
     try:
@@ -117,26 +137,27 @@ def load_jsonl_entry(path: Path, entry_id: str) -> dict[str, Any]:
     return matches[0]
 
 
-def load_function_docs(path: Path) -> list[dict[str, Any]]:
+def load_function_docs(paths: list[Path]) -> list[dict[str, Any]]:
     docs: list[dict[str, Any]] = []
-    for line_number, line in enumerate(path.read_text().splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ProtocolError(
-                f"official function docs are malformed at line {line_number}"
-            ) from exc
-        if (
-            not isinstance(value, dict)
-            or not isinstance(value.get("name"), str)
-            or not isinstance(value.get("parameters"), dict)
-        ):
-            raise ProtocolError(
-                f"official function doc is malformed at line {line_number}"
-            )
-        docs.append(value)
+    for path in paths:
+        for line_number, line in enumerate(path.read_text().splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ProtocolError(
+                    f"official function docs are malformed at {path.name}:{line_number}"
+                ) from exc
+            if (
+                not isinstance(value, dict)
+                or not isinstance(value.get("name"), str)
+                or not isinstance(value.get("parameters"), dict)
+            ):
+                raise ProtocolError(
+                    f"official function doc is malformed at {path.name}:{line_number}"
+                )
+            docs.append(value)
     names = [doc["name"] for doc in docs]
     if not docs or len(names) != len(set(names)):
         raise ProtocolError("official function docs are empty or contain duplicates")
@@ -144,8 +165,9 @@ def load_function_docs(path: Path) -> list[dict[str, Any]]:
 
 
 def verify_official_payloads(
-    package_root: Path,
-) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    package_root: Path, task_selector: str = TASK_SELECTOR
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    spec = task_spec(task_selector)
     observed: dict[str, str] = {}
     for name, (relative, expected) in SOURCE_FILES.items():
         path = package_root / relative
@@ -156,27 +178,34 @@ def verify_official_payloads(
             raise ProtocolError(
                 f"pinned official {name} hash mismatch: {observed[name]}"
             )
-    task = load_jsonl_entry(package_root / SOURCE_FILES["dataset"][0], TASK_ID)
-    ground_truth = load_jsonl_entry(
-        package_root / SOURCE_FILES["ground_truth"][0], TASK_ID
+    task = load_jsonl_entry(
+        package_root / SOURCE_FILES["dataset"][0], spec["task_id"]
     )
-    docs = load_function_docs(package_root / SOURCE_FILES["function_docs"][0])
-    if canonical_json_sha256(task) != TASK_CANONICAL_SHA256:
+    ground_truth = load_jsonl_entry(
+        package_root / SOURCE_FILES["ground_truth"][0], spec["task_id"]
+    )
+    doc_root = package_root / "bfcl_eval/data/multi_turn_func_doc"
+    doc_paths = [doc_root / name for name in sorted(spec["function_docs"])]
+    for path in doc_paths:
+        if not path.is_file() or sha256_file(path) != spec["function_docs"][path.name]:
+            raise ProtocolError(f"registered BFCL function docs changed: {path.name}")
+    docs = load_function_docs(doc_paths)
+    if canonical_json_sha256(task) != spec["task_sha256"]:
         raise ProtocolError("registered BFCL task payload hash mismatch")
-    if canonical_json_sha256(ground_truth) != GROUND_TRUTH_CANONICAL_SHA256:
+    if canonical_json_sha256(ground_truth) != spec["ground_truth_sha256"]:
         raise ProtocolError("registered BFCL ground truth hash mismatch")
-    if task.get("involved_classes") != ["GorillaFileSystem"]:
+    if tuple(task.get("involved_classes", ())) != spec["classes"]:
         raise ProtocolError("registered BFCL task changed involved classes")
     questions = task.get("question")
     truth_turns = ground_truth.get("ground_truth")
     if (
         not isinstance(questions, list)
-        or len(questions) != 4
+        or len(questions) != spec["turn_count"]
         or not isinstance(truth_turns, list)
         or len(truth_turns) != len(questions)
     ):
         raise ProtocolError("registered BFCL task turn structure changed")
-    return task, ground_truth, docs
+    return task, ground_truth, docs, spec
 
 
 def validate_endpoint(endpoint: str) -> str:

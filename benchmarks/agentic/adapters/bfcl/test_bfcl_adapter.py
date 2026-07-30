@@ -11,6 +11,7 @@ from adapters.bfcl.protocol import (
     SOURCE_REVISION,
     TASK_ID,
     TASK_SELECTOR,
+    task_spec,
     ProtocolError,
     action_to_official_call,
     canonical_json_sha256,
@@ -55,6 +56,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertRegex(BFCL_WHEEL_SHA256, r"^[0-9a-f]{64}$")
         self.assertEqual(TASK_ID, "multi_turn_base_1")
         self.assertEqual(TASK_SELECTOR, "multi_turn_base/multi_turn_base_1")
+        long = task_spec("multi_turn_base/multi_turn_base_131")
+        self.assertEqual(long["task_id"], "multi_turn_base_131")
+        self.assertEqual(long["turn_count"], 7)
+        self.assertEqual(long["classes"], ("MessageAPI", "TradingBot"))
+        with self.assertRaises(ProtocolError):
+            task_spec("multi_turn_base/not-registered")
 
     def test_loopback_endpoint_is_required(self) -> None:
         self.assertEqual(

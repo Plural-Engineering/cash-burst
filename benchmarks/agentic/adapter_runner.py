@@ -27,7 +27,12 @@ def main() -> int:
     parser.add_argument(
         "--suite",
         required=True,
-        choices=("terminal_bench_harbor", "browsergym_miniwob", "bfcl_v4_multi_turn"),
+        choices=(
+            "terminal_bench_harbor",
+            "browsergym_miniwob",
+            "bfcl_v4_multi_turn_short",
+            "bfcl_v4_multi_turn_long",
+        ),
     )
     parser.add_argument("--request", required=True, type=Path)
     parser.add_argument("--result", required=True, type=Path)
@@ -70,6 +75,7 @@ def main() -> int:
             idle_seconds=request["idle_seconds"],
             max_steps_per_turn=6,
             checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
+            task_selector=request["task_selector"],
         )
     args.result.parent.mkdir(parents=True, exist_ok=True)
     args.result.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

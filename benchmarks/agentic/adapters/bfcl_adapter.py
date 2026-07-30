@@ -19,15 +19,13 @@ from .bfcl.protocol import (
     BFCL_WHEEL,
     BFCL_WHEEL_SHA256,
     BFCL_WHEEL_URL,
-    GROUND_TRUTH_CANONICAL_SHA256,
     OFFICIAL_SCORER,
     SOURCE_FILES,
     SOURCE_REVISION,
     SOURCE_SUBDIR,
     SOURCE_URL,
-    TASK_CANONICAL_SHA256,
-    TASK_ID,
     TASK_SELECTOR,
+    TASK_SPECS,
     ProtocolError,
     scrub,
     sha256_file,
@@ -40,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "bfcl" / "driver.py"
 MARKER_NAME = "cash-burst-bfcl-runtime.json"
 PYTHON_VERSION = "3.11.13"
+LEGACY_DEFAULT_DOC = "bfcl_eval/data/multi_turn_func_doc/gorilla_file_system.json"
 
 
 class AdapterError(RuntimeError):
@@ -171,6 +170,10 @@ def _installed_provenance(python: Path) -> dict[str, Any]:
         name: sha256_file(distribution_root / relative)
         for name, (relative, _expected) in SOURCE_FILES.items()
     }
+    # Retain the v1 marker shape so the existing verified runtime remains usable.
+    value["file_hashes"]["function_docs"] = sha256_file(
+        distribution_root / LEGACY_DEFAULT_DOC
+    )
     return value
 
 
@@ -240,10 +243,7 @@ def prepare_runtime(runtime_dir: str | Path) -> dict[str, Any]:
             "source_subdir": SOURCE_SUBDIR,
             "bfcl_release": BFCL_RELEASE,
             "wheel_sha256": BFCL_WHEEL_SHA256,
-            "task_selector": TASK_SELECTOR,
-            "task_id": TASK_ID,
-            "task_canonical_sha256": TASK_CANONICAL_SHA256,
-            "ground_truth_canonical_sha256": GROUND_TRUTH_CANONICAL_SHA256,
+            "supported_task_selectors": sorted(TASK_SPECS),
             "official_scorer": OFFICIAL_SCORER,
             "python": str(python),
             "installed": installed,
@@ -278,10 +278,6 @@ def _verify_runtime(root: Path, value: dict[str, Any]) -> None:
         "source_subdir": SOURCE_SUBDIR,
         "bfcl_release": BFCL_RELEASE,
         "wheel_sha256": BFCL_WHEEL_SHA256,
-        "task_selector": TASK_SELECTOR,
-        "task_id": TASK_ID,
-        "task_canonical_sha256": TASK_CANONICAL_SHA256,
-        "ground_truth_canonical_sha256": GROUND_TRUTH_CANONICAL_SHA256,
         "official_scorer": OFFICIAL_SCORER,
     }
     for key, expected_value in expected.items():
@@ -431,8 +427,9 @@ def run_official(
     idle_seconds: float = 18.0,
     max_steps_per_turn: int = 6,
     checkpoint_settle_seconds: float = 0.0,
+    task_selector: str = TASK_SELECTOR,
 ) -> dict[str, Any]:
-    """Run one exact official multi_turn_base_1 task through Cash Burst."""
+    """Run one registered official BFCL V4 task through Cash Burst."""
     return _invoke(
         mode="run",
         runtime_dir=runtime_dir,
@@ -446,7 +443,7 @@ def run_official(
             "idle_seconds": idle_seconds,
             "max_steps_per_turn": max_steps_per_turn,
             "checkpoint_settle_seconds": checkpoint_settle_seconds,
-            "task_selector": TASK_SELECTOR,
+            "task_selector": task_selector,
         },
         timeout=1800,
     )
@@ -457,13 +454,14 @@ def smoke_official(
     runtime_dir: str | Path,
     artifact_dir: str | Path,
     seed: int = 42,
+    task_selector: str = TASK_SELECTOR,
 ) -> dict[str, Any]:
     """Reach the exact pinned dataset and unchanged official scorer without a model."""
     return _invoke(
         mode="smoke",
         runtime_dir=runtime_dir,
         artifact_dir=artifact_dir,
-        config={"seed": seed, "task_selector": TASK_SELECTOR},
+        config={"seed": seed, "task_selector": task_selector},
         timeout=300,
     )
 

@@ -635,7 +635,12 @@ def run_adapter(
             }
         )
         return result, execution
-    if suite in {"terminal_bench_harbor", "browsergym_miniwob", "bfcl_v4_multi_turn"}:
+    if suite in {
+        "terminal_bench_harbor",
+        "browsergym_miniwob",
+        "bfcl_v4_multi_turn_short",
+        "bfcl_v4_multi_turn_long",
+    }:
         control_dir = runtime_dir.parent / "adapter-control"
         control_dir.mkdir(parents=True, exist_ok=True)
         request_path = control_dir / "request.json"
@@ -648,7 +653,9 @@ def run_adapter(
                 "artifact_dir": str(artifact_dir),
                 "runtime_dir": str(
                     RUNTIME_CACHE / suite
-                    if suite in {"browsergym_miniwob", "bfcl_v4_multi_turn"}
+                    if suite == "browsergym_miniwob"
+                    else RUNTIME_CACHE / "bfcl_v4_multi_turn"
+                    if suite.startswith("bfcl_v4_multi_turn_")
                     else runtime_dir
                 ),
                 "codex_home": str(HOST_CODEX_HOME),
@@ -664,11 +671,12 @@ def run_adapter(
                         "background_settle_seconds"
                     ]
                     if plan["condition"] == "forced_cache_burst"
-                    and plan["policy"] in {"always", "keep_warm"}
+                    and plan["policy"] in {"always", "keep_warm", "adaptive"}
                     else 0
                 ),
                 "model": preregistration["model"],
                 "seed": plan["seed"],
+                "task_selector": plan["task_selector"],
             },
         )
         execution = command(
@@ -737,7 +745,7 @@ def source_proof(
                     ),
                 }
             )
-        elif suite == "bfcl_v4_multi_turn":
+        elif suite.startswith("bfcl_v4_multi_turn_"):
             provenance = json.loads((artifact_dir / "provenance.json").read_text())
             source = provenance["source"]
             proof.update(
@@ -746,9 +754,11 @@ def source_proof(
                     "matches": (
                         source["revision"] == expected
                         and provenance.get("task_selector")
-                        == "multi_turn_base/multi_turn_base_1"
-                        and provenance.get("provider_turn_count", 0) >= 4
-                        and len(provenance.get("observed_idle_seconds", [])) == 4
+                        == plan["task_selector"]
+                        and provenance.get("provider_turn_count", 0)
+                        >= plan["expected_turn_count"]
+                        and len(provenance.get("observed_idle_seconds", []))
+                        == plan["expected_turn_count"]
                     ),
                 }
             )
@@ -779,7 +789,12 @@ def artifact_manifest(root: Path) -> dict[str, Any]:
 def expected_provider_sessions(
     suite: str, artifact_dir: Path, result: dict[str, Any]
 ) -> int | None:
-    if suite in {"terminal_bench_harbor", "browsergym_miniwob", "bfcl_v4_multi_turn"}:
+    if suite in {
+        "terminal_bench_harbor",
+        "browsergym_miniwob",
+        "bfcl_v4_multi_turn_short",
+        "bfcl_v4_multi_turn_long",
+    }:
         return 1 if isinstance(result.get("official_success"), bool) else None
     if suite == "tau2_mock":
         try:
@@ -969,6 +984,7 @@ def registered_plan(preregistration: dict[str, Any]) -> list[dict[str, Any]]:
                             "release": suite["release"],
                             "task_selector": suite["task_selector"],
                             "official_scorer": suite["official_scorer"],
+                            "expected_turn_count": suite.get("expected_turn_count"),
                         }
                     )
     if len(plan) != preregistration["registered_trajectory_count"]:
@@ -983,7 +999,7 @@ def verify_registration(
         raise ValueError("campaign was not registered before outcomes")
     sources = {source["suite"]: source for source in source_lock["sources"]}
     for suite in preregistration["suites"]:
-        source = sources.get(suite["name"])
+        source = sources.get(suite.get("source_suite", suite["name"]))
         if source is None or (
             source.get("url"),
             source.get("commit"),
@@ -994,16 +1010,13 @@ def verify_registration(
             suite["release"],
         ):
             raise ValueError(f"source lock mismatch for {suite['name']}")
-    tau = sources["tau2_mock"]["commit"]
-    if tau != "fc0055dc4e0a316c3f83133267fbd6faaa770992":
-        raise ValueError("Tau2 v1.0.1 commit is not the corrected official pin")
     bfcl = sources["bfcl_v4_multi_turn"]["commit"]
     if bfcl != "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8":
         raise ValueError("BFCL V4 Gorilla commit is not the registered official pin")
-    if set(preregistration["policies"]) != set(POLICIES):
-        raise ValueError("policy registration mismatch")
-    if {item["name"] for item in preregistration["conditions"]} != set(CONDITIONS):
-        raise ValueError("condition registration mismatch")
+    if not set(preregistration["policies"]).issubset(POLICIES) or "none" not in preregistration["policies"]:
+        raise ValueError("policy registration is not a supported paired subset")
+    if not {item["name"] for item in preregistration["conditions"]}.issubset(CONDITIONS):
+        raise ValueError("condition registration is not a supported subset")
 
 
 def _percentile(values: list[float], probability: float) -> float:
@@ -1156,9 +1169,11 @@ def analyze(
     }
     comparisons = []
     analysis = preregistration["analysis"]
-    for condition_index, condition in enumerate(CONDITIONS):
+    conditions = tuple(item["name"] for item in preregistration["conditions"])
+    policies = tuple(preregistration["policies"])
+    for condition_index, condition in enumerate(conditions):
         for policy_index, policy in enumerate(
-            [value for value in POLICIES if value != "none"]
+            [value for value in policies if value != "none"]
         ):
             pairs = []
             for suite in (item["name"] for item in preregistration["suites"]):
@@ -1267,7 +1282,7 @@ def analyze(
     totals: dict[str, Any] = {}
     for condition in CONDITIONS:
         totals[condition] = {}
-        for policy in POLICIES:
+        for policy in preregistration["policies"]:
             subset = [
                 record
                 for record in records
@@ -1443,6 +1458,15 @@ def execute_trajectory(
 def selected_plan(
     plan: list[dict[str, Any]], args: argparse.Namespace
 ) -> list[dict[str, Any]]:
+    if args.adaptive_pilot:
+        selected = [
+            item
+            for item in plan
+            if item["condition"] == "forced_cache_burst"
+            and item["policy"] in {"none", "adaptive"}
+            and item["repeat"] in args.repeat_index
+        ]
+        return selected
     selected = [
         item
         for item in plan
@@ -1465,13 +1489,24 @@ def main() -> int:
     parser.add_argument(
         "--suite",
         action="append",
-        choices=("tau2_mock", "terminal_bench_harbor", "browsergym_miniwob", "bfcl_v4_multi_turn"),
+        choices=(
+            "tau2_mock",
+            "terminal_bench_harbor",
+            "browsergym_miniwob",
+            "bfcl_v4_multi_turn_short",
+            "bfcl_v4_multi_turn_long",
+        ),
     )
     parser.add_argument("--condition", action="append", choices=CONDITIONS)
     parser.add_argument("--policy", action="append", choices=POLICIES)
     parser.add_argument("--repeat-index", action="append", type=int, choices=(0, 1, 2))
     parser.add_argument("--repeat-limit", type=int, default=3, choices=(1, 2, 3))
     parser.add_argument("--trajectory-limit", type=int)
+    parser.add_argument(
+        "--adaptive-pilot",
+        action="store_true",
+        help="run the preregistered none/adaptive pair for both BFCL horizons at --repeat-index",
+    )
     parser.add_argument(
         "--smoke",
         action="store_true",
@@ -1482,6 +1517,10 @@ def main() -> int:
         raise SystemExit("run id must be a bounded filename-safe identifier")
     if args.trajectory_limit is not None and args.trajectory_limit < 1:
         raise SystemExit("trajectory limit must be positive")
+    if args.adaptive_pilot and not args.repeat_index:
+        raise SystemExit("--adaptive-pilot requires one --repeat-index")
+    if args.adaptive_pilot and len(args.repeat_index) != 1:
+        raise SystemExit("--adaptive-pilot accepts exactly one --repeat-index")
     preregistration = json.loads((ROOT / "preregistration.json").read_text())
     source_lock = json.loads((ROOT / "official_sources.lock.json").read_text())
     verify_registration(preregistration, source_lock)

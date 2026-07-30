@@ -75,6 +75,45 @@ def validate_artifact_tree(
         errors.append(f"{record['trajectory_id']}: raw artifact hash mismatch")
 
 
+def successful_checkpoints(record: dict[str, Any]) -> int:
+    return sum(
+        event.get("event_kind") == "checkpoint" and event.get("outcome") == "success"
+        for event in record.get("provider_metrics", {}).get("events", [])
+    )
+
+
+def validate_adaptive_pairs(
+    records: list[dict[str, Any]], errors: list[str]
+) -> None:
+    """Apply schema-6 hard gates only when a complete paired block is present."""
+    pairs: dict[tuple[str, int, str], dict[str, dict[str, Any]]] = {}
+    for record in records:
+        key = (record.get("suite"), record.get("repeat"), record.get("condition"))
+        pairs.setdefault(key, {})[record.get("policy")] = record
+    total_none = 0
+    total_adaptive = 0
+    complete_pair_count = 0
+    for key, values in pairs.items():
+        baseline, adaptive = values.get("none"), values.get("adaptive")
+        if baseline is None or adaptive is None:
+            continue
+        complete_pair_count += 1
+        if baseline.get("official_success") != adaptive.get("official_success"):
+            errors.append(f"{key}: adaptive official success differs from none")
+        if baseline.get("official_score") != adaptive.get("official_score"):
+            errors.append(f"{key}: adaptive official score differs from none")
+        total_none += int(
+            baseline.get("provider_metrics", {}).get("charged_cost_nano_usd", 0)
+        )
+        total_adaptive += int(
+            adaptive.get("provider_metrics", {}).get("charged_cost_nano_usd", 0)
+        )
+    # A partial pilot is still intentionally non-decisive. Cost becomes a hard
+    # gate only once every registered pair has been observed.
+    if complete_pair_count == 6 and total_adaptive >= total_none:
+        errors.append("adaptive aggregate provider-charged cost is not lower than none")
+
+
 def main(run_root: Path) -> int:
     errors: list[str] = []
     preregistration = json.loads((ROOT / "preregistration.json").read_text())
@@ -163,14 +202,15 @@ def main(run_root: Path) -> int:
             and record.get("harbor_container_cleanup", {}).get("complete") is not True
         ):
             errors.append(f"{trajectory_id}: Harbor containers remained after cleanup")
-        if record["suite"] == "bfcl_v4_multi_turn":
+        if record["suite"].startswith("bfcl_v4_multi_turn_"):
             result = record.get("adapter_result", {})
             if (
-                result.get("task_selector") != "multi_turn_base/multi_turn_base_1"
-                or result.get("provider_turn_count", 0) < 4
-                or len(result.get("observed_idle_seconds", [])) != 4
+                result.get("task_selector") != expected["task_selector"]
+                or result.get("provider_turn_count", 0) < expected["expected_turn_count"]
+                or len(result.get("observed_idle_seconds", []))
+                != expected["expected_turn_count"]
             ):
-                errors.append(f"{trajectory_id}: BFCL four-turn single-thread invariant missing")
+                errors.append(f"{trajectory_id}: registered BFCL single-thread invariant missing")
         validate_metrics(
             record.get("provider_metrics", {}),
             preregistration,
@@ -246,6 +286,15 @@ def main(run_root: Path) -> int:
                         f"{trajectory_id}: controlled resumes retained session cache growth"
                     )
         validate_artifact_tree(record, run_root, errors)
+        if record["policy"] == "adaptive":
+            bounds = preregistration["adaptive_checkpoint_bounds"][record["suite"]]
+            observed = successful_checkpoints(record)
+            exact = bounds.get("successful_checkpoints")
+            maximum = bounds.get("successful_checkpoints_at_most")
+            if exact is not None and observed != exact:
+                errors.append(f"{trajectory_id}: adaptive checkpoint count is not {exact}")
+            if maximum is not None and observed > maximum:
+                errors.append(f"{trajectory_id}: adaptive checkpoint count exceeds {maximum}")
 
     full_campaign = bool(
         execute
@@ -288,6 +337,7 @@ def main(run_root: Path) -> int:
                     f"{comparison.get('condition')}:{comparison.get('policy')}: "
                     "paired interval missing"
                 )
+        validate_adaptive_pairs(records, errors)
     if errors:
         print(
             json.dumps(

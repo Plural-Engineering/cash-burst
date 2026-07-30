@@ -1,35 +1,20 @@
 {
-  "schema_version": 5,
+  "schema_version": 6,
   "registered_before_outcomes": true,
-  "registration_note": "Schema 5 replaces three invalidated pilots: prompt_cache_key rotation did not reliably burst the cache, this authenticated Codex endpoint rejected prompt_cache_options, and a 15-second accelerated TTL misclassified 25-to-42-second BFCL agent-loop processing gaps as user idle. Before any schema-5 outcome, the controlled boundary was moved above those observed gaps. The transport bound remains the preregistered 180 seconds after one earlier compaction attempt was invalidated by a duplicate retry at the old 30-second bound.",
-  "primary_question": "On the same pinned official agentic tasks and provider model, when the upstream prompt cache is either left natural or subjected to a provider-verified controlled prefix burst after an idle boundary, do Cash Burst policies preserve official task success and reduce all provider-charged traffic versus policy none?",
+  "registration_note": "Schema 6 is registered before any adaptive outcome. It is a focused controlled-fault amortization experiment after schema-5 always-compaction lost on both the short BrowserGym and the four-turn BFCL task. The relay-induced prompt-prefix change remains a controlled cache-burst fault, never a natural provider TTL claim.",
+  "primary_question": "Under a provider-verified controlled cache burst after registered user idle, can adaptive compaction preserve the exact official result and lower all provider-charged traffic versus none only when sufficient remaining official horizon amortizes one checkpoint?",
   "model": "gpt-5.6-terra",
-  "conditions": [
-    {
-      "name": "natural_cache",
-      "description": "Cash Burst forwards the provider-native prompt_cache_key unchanged; upstream cache retention and routing remain natural."
-    },
-    {
-      "name": "forced_cache_burst",
-      "description": "A no-log loopback relay after Cash Burst prepends the same short inert fixed-size marker to provider-visible instructions on every request. For none, always, and adaptive, only the marker value changes on the first ordinary resume after each registered idle boundary; provider counters must show no cache-read growth above that session's initial platform-prefix floor. Keep-warm retains the same marker and must show positive session-cache growth on each user resume. Official scorers detect any task-semantic impact. This controlled fault is not represented as natural TTL expiry."
-    }
-  ],
-  "policies": ["none", "keep_warm", "always", "adaptive"],
-  "primary_policies": ["always", "adaptive"],
+  "conditions": [{
+    "name": "forced_cache_burst",
+    "description": "A no-log loopback relay after Cash Burst changes its same-size inert provider-visible instructions marker only on the first ordinary user resume after each registered idle boundary. It is a controlled fault, not natural cache expiration."
+  }],
+  "policies": ["none", "adaptive"],
+  "primary_policies": ["adaptive"],
   "repetitions": 3,
   "seeds": [17, 42, 73],
-  "policy_latin_square": [
-    ["none", "keep_warm", "always", "adaptive"],
-    ["keep_warm", "always", "adaptive", "none"],
-    ["always", "adaptive", "none", "keep_warm"],
-    ["adaptive", "none", "keep_warm", "always"]
-  ],
-  "condition_order_by_repeat": [
-    ["natural_cache", "forced_cache_burst"],
-    ["forced_cache_burst", "natural_cache"],
-    ["natural_cache", "forced_cache_burst"]
-  ],
-  "registered_trajectory_count": 96,
+  "policy_latin_square": [["none", "adaptive"], ["adaptive", "none"]],
+  "condition_order_by_repeat": [["forced_cache_burst"], ["forced_cache_burst"], ["forced_cache_burst"]],
+  "registered_trajectory_count": 12,
   "paired_block": ["suite", "repeat", "condition"],
   "idle_mechanism": {
     "idle_seconds": 61,
@@ -38,72 +23,54 @@
     "background_settle_seconds": 60,
     "upstream_timeout_seconds": 180,
     "idle_clock_anchor": "completed foreground response, excluding provider latency",
-    "pilot_scaling_rationale": "the controlled boundary exceeds the maximum 42-second non-user BFCL agent-loop gap observed in invalidated schema-4 runs",
     "label": "accelerated registered-user-idle scheduler plus controlled prompt-prefix fault; not a claim about provider cache TTL"
   },
   "controlled_cache_burst": {
     "location": "loopback relay after Cash Burst and before the authenticated provider endpoint",
     "marker": "fixed-size inert HTML comment plus an ignore directive at the beginning of instructions",
-    "all_policy_overhead": "every relayed request in the controlled condition carries one same-length marker and all provider-reported marker traffic remains charged",
-    "burst_policies": ["none", "always", "adaptive"],
-    "retention_policy": "keep_warm",
-    "fail_closed_provider_gate": "burst-policy resumes may not grow cache reads above their initial platform-prefix floor; keep-warm resumes must grow cache reads above that floor"
+    "all_policy_overhead": "every relayed request carries one same-length marker and all provider-reported marker traffic remains charged",
+    "burst_policies": ["none", "adaptive"],
+    "fail_closed_provider_gate": "every burst-policy ordinary resume may not grow cache reads above its session initial platform-prefix floor"
   },
   "primary_cost": {
-    "raw_tokens": "sum(provider_event.input_tokens + provider_event.output_tokens) across foreground and background; OpenAI input already includes cached subsets and cache_read is never added again",
-    "charged_cost": "exact integer nano-USD from provider-reported input, output, cache-read, and cache-write subsets using the registered model price table; all successful foreground and background provider events are included",
-    "control_overhead_rule": "provider-reported marker tokens and costs are retained without subtraction, including on background requests",
-    "failure_rule": "missing provider metrics, unknown prices, negative subsets, non-success background outcomes, cleanup failure, a burst-policy cache-read growth above the session's initial floor, or absent keep-warm cache growth makes the trajectory incomplete and it still counts against campaign completeness"
+    "raw_tokens": "sum(provider_event.input_tokens + provider_event.output_tokens) across every successful foreground and background event",
+    "charged_cost": "exact integer nano-USD from provider-reported input, output, cache-read, and cache-write subsets; no marker or checkpoint traffic is subtracted",
+    "failure_rule": "missing metrics, unknown prices, any failed provider event other than an economic_reject, failed cleanup, or a burst-policy cache-read growth above its session floor makes a trajectory incomplete"
   },
   "prices_nano_usd_per_token": {
-    "openai:gpt-5.6-terra": {
-      "input": 2500,
-      "output": 15000,
-      "cache_read": 250,
-      "cache_write": 3125,
-      "input_includes_cache_subsets": true,
-      "source_version": "openai-gpt-5.6-2026-07-29"
-    }
+    "openai:gpt-5.6-terra": {"input": 2500, "output": 15000, "cache_read": 250, "cache_write": 3125, "input_includes_cache_subsets": true, "source_version": "openai-gpt-5.6-2026-07-29"}
+  },
+  "adaptive_checkpoint_bounds": {
+    "bfcl_v4_multi_turn_short": {"successful_checkpoints": 0, "rationale": "the four-turn schema-5 control lost after one checkpoint; adaptive must reject it"},
+    "bfcl_v4_multi_turn_long": {"successful_checkpoints_at_most": 1, "rationale": "one checkpoint is the maximum permitted amortization investment across the confirmed seven-turn official task"}
   },
   "analysis": {
     "paired_bootstrap_seed": 20260729,
     "paired_bootstrap_samples": 20000,
     "confidence_level": 0.9,
-    "success_noninferiority_margin": -0.05,
-    "required_complete_pairs_per_condition_policy": 12,
-    "decision_rule": "A primary policy is SUPPORTED_FOR_REGISTERED_PILOT in one condition only if all 12 preregistered suite-repeat pairs are complete, the 90% paired-bootstrap lower bound for official-success difference is at least -0.05, and the 90% paired-bootstrap upper bound for charged-cost ratio is below 1. Any missing outcome, metric, source proof, relay proof, or cleanup yields INCONCLUSIVE. This bounded pilot never establishes global optimality."
+    "success_noninferiority_margin": 0,
+    "required_complete_pairs_per_condition_policy": 6,
+    "decision_rule": "Adaptive is supported only if all six paired blocks complete, each pair has the same official boolean success and official score, all relay/accounting/cleanup gates pass, the short task has zero successful checkpoints, the long task has at most one successful checkpoint, and aggregate adaptive provider-charged cost is strictly lower than paired none. This narrow controlled-fault result does not prove natural TTL behavior or global optimality."
   },
   "suites": [
     {
-      "name": "tau2_mock",
-      "official_repository": "https://github.com/sierra-research/tau2-bench.git",
-      "revision": "fc0055dc4e0a316c3f83133267fbd6faaa770992",
-      "release": "v1.0.1",
-      "task_selector": "mock/create_task_1/base",
-      "official_scorer": "tau2 evaluate-trajs --fresh-tasks"
-    },
-    {
-      "name": "terminal_bench_harbor",
-      "official_repository": "https://github.com/laude-institute/harbor.git",
-      "revision": "1b1dbc43729edff705071a797bb0f98a90cf62f5",
-      "release": "v0.9.0",
-      "task_selector": "examples/tasks/hello-world",
-      "official_scorer": "Harbor Terminal-Bench verifier"
-    },
-    {
-      "name": "browsergym_miniwob",
-      "official_repository": "https://github.com/ServiceNow/BrowserGym.git",
-      "revision": "eac373ce1434a317d640e730fe4222eb2082e13c",
-      "release": "v0.9.0",
-      "task_selector": "miniwob.click-test",
-      "official_scorer": "BrowserGym MiniWoB++ environment reward"
-    },
-    {
-      "name": "bfcl_v4_multi_turn",
+      "name": "bfcl_v4_multi_turn_short",
+      "source_suite": "bfcl_v4_multi_turn",
       "official_repository": "https://github.com/ShishirPatil/gorilla.git",
       "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
       "release": "bfcl-eval 2026.3.23",
       "task_selector": "multi_turn_base/multi_turn_base_1",
+      "expected_turn_count": 4,
+      "official_scorer": "bfcl_eval multi_turn_checker"
+    },
+    {
+      "name": "bfcl_v4_multi_turn_long",
+      "source_suite": "bfcl_v4_multi_turn",
+      "official_repository": "https://github.com/ShishirPatil/gorilla.git",
+      "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+      "release": "bfcl-eval 2026.3.23",
+      "task_selector": "multi_turn_base/multi_turn_base_131",
+      "expected_turn_count": 7,
       "official_scorer": "bfcl_eval multi_turn_checker"
     }
   ]

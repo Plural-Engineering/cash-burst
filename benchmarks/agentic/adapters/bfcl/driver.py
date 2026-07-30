@@ -21,14 +21,10 @@ from protocol import (
     ACTION_SCHEMA,
     BFCL_RELEASE,
     BFCL_WHEEL_SHA256,
-    GROUND_TRUTH_CANONICAL_SHA256,
     OFFICIAL_SCORER,
     SOURCE_FILES,
     SOURCE_REVISION,
     SOURCE_URL,
-    TASK_CANONICAL_SHA256,
-    TASK_ID,
-    TASK_SELECTOR,
     TEST_CATEGORY,
     ProtocolError,
     action_to_official_call,
@@ -88,6 +84,7 @@ class AppServer:
         cwd: Path,
         log_path: Path,
         tool_docs: list[dict[str, Any]],
+        task_id: str,
     ) -> None:
         self.endpoint = validate_endpoint(endpoint)
         self.model = model
@@ -141,7 +138,7 @@ class AppServer:
             timeout=30,
         )
         self._send({"method": "initialized", "params": {}})
-        self.thread_id = self._start_thread(tool_docs)
+        self.thread_id = self._start_thread(tool_docs, task_id)
 
     def _read_stdout(self) -> None:
         assert self.proc.stdout is not None
@@ -214,11 +211,11 @@ class AppServer:
             )
             raise DriverError(f"unexpected Codex server request {message['method']}")
 
-    def _start_thread(self, tool_docs: list[dict[str, Any]]) -> str:
+    def _start_thread(self, tool_docs: list[dict[str, Any]], task_id: str) -> str:
         tools_json = json.dumps(
             tool_docs, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         )
-        instructions = f"""You are the agent for the pinned official Berkeley Function Calling Leaderboard V4 task {TASK_ID}.
+        instructions = f"""You are the agent for the pinned official Berkeley Function Calling Leaderboard V4 task {task_id}.
 At each benchmark user turn, repeatedly choose one listed BFCL function until that turn's request is fully satisfied, then choose done.
 Do not call shell, filesystem, web, MCP, collaboration, or any other Codex tool. The harness alone executes BFCL functions and returns their outputs.
 A tool action sets an exact official tool_name and a JSON object encoded in arguments_json.
@@ -341,7 +338,7 @@ Never invent a tool or parameter. Use only this unchanged official BFCL function
 
 
 def _load_official(
-    source: Path,
+    source: Path, task_selector: str
 ) -> tuple[
     Path,
     dict[str, Any],
@@ -353,9 +350,18 @@ def _load_official(
 
     installed_package = Path(next(iter(bfcl_eval.__path__))).resolve()
     installed = installed_package.parent
-    source_task, source_truth, source_docs = verify_official_payloads(source)
-    task, truth, docs = verify_official_payloads(installed)
-    if (task, truth, docs) != (source_task, source_truth, source_docs):
+    source_task, source_truth, source_docs, spec = verify_official_payloads(
+        source, task_selector
+    )
+    task, truth, docs, installed_spec = verify_official_payloads(
+        installed, task_selector
+    )
+    if (task, truth, docs, installed_spec) != (
+        source_task,
+        source_truth,
+        source_docs,
+        spec,
+    ):
         raise DriverError("installed BFCL payloads differ from pinned Gorilla source")
     provenance = {
         "schema_version": 1,
@@ -378,9 +384,9 @@ def _load_official(
                 for name, (relative, _expected) in SOURCE_FILES.items()
             },
         },
-        "task_selector": TASK_SELECTOR,
-        "task_canonical_sha256": TASK_CANONICAL_SHA256,
-        "ground_truth_canonical_sha256": GROUND_TRUTH_CANONICAL_SHA256,
+        "task_selector": task_selector,
+        "task_canonical_sha256": spec["task_sha256"],
+        "ground_truth_canonical_sha256": spec["ground_truth_sha256"],
         "official_scorer": OFFICIAL_SCORER,
         "adapter": {
             "driver_sha256": sha256_file(Path(__file__).resolve()),
@@ -393,7 +399,7 @@ def _load_official(
     }
     if provenance["installed"]["release"] != BFCL_RELEASE:
         raise DriverError("installed BFCL release changed")
-    return installed, task, truth, docs, provenance
+    return installed, task, truth, docs, provenance, spec
 
 
 def _score(
@@ -425,13 +431,14 @@ def _write_official_inputs(
     task: dict[str, Any],
     truth: dict[str, Any],
     docs: list[dict[str, Any]],
+    task_selector: str,
 ) -> None:
     _dump(
         artifacts / "official_input.json",
         {
             "task": task,
             "function_docs": docs,
-            "task_selector": TASK_SELECTOR,
+            "task_selector": task_selector,
         },
     )
     _dump(artifacts / "official_ground_truth.json", truth)
@@ -442,8 +449,11 @@ def run_smoke(
     source: Path,
     request: dict[str, Any],
 ) -> dict[str, Any]:
-    _installed, task, truth, docs, provenance = _load_official(source)
-    _write_official_inputs(artifacts, task=task, truth=truth, docs=docs)
+    task_selector = request["task_selector"]
+    _installed, task, truth, docs, provenance, _spec = _load_official(source, task_selector)
+    _write_official_inputs(
+        artifacts, task=task, truth=truth, docs=docs, task_selector=task_selector
+    )
     decoded_turns = [[list(turn)] for turn in truth["ground_truth"]]
     score = _score(
         decoded_turns=decoded_turns,
@@ -482,7 +492,7 @@ def run_smoke(
         "official_success": score["valid"],
         "official_reward": float(score["valid"]),
         "score_source": OFFICIAL_SCORER,
-        "task_selector": TASK_SELECTOR,
+        "task_selector": task_selector,
         "smoke_only": True,
         "model_traffic": False,
         "source": provenance["source"],
@@ -536,8 +546,11 @@ def run_agent(
     ):
         raise ProtocolError("max_steps_per_turn must be an integer from 1 to 20")
 
-    _installed, task, truth, docs, provenance = _load_official(source)
-    _write_official_inputs(artifacts, task=task, truth=truth, docs=docs)
+    task_selector = request["task_selector"]
+    _installed, task, truth, docs, provenance, spec = _load_official(source, task_selector)
+    _write_official_inputs(
+        artifacts, task=task, truth=truth, docs=docs, task_selector=task_selector
+    )
     tool_docs = {doc["name"]: doc for doc in docs}
     raw_output = artifacts / "raw_model_output.jsonl"
     trajectory = artifacts / "trajectory.jsonl"
@@ -556,6 +569,7 @@ def run_agent(
             cwd=source,
             log_path=artifacts / "codex_app_server.stderr.log",
             tool_docs=docs,
+            task_id=spec["task_id"],
         )
         fingerprint = bridge.session_fingerprint()
         for turn_index, messages in enumerate(task["question"]):
@@ -607,7 +621,7 @@ def run_agent(
                     task["initial_config"],
                     task["involved_classes"],
                     "cash_burst_codex",
-                    TASK_ID,
+                    spec["task_id"],
                     long_context=False,
                     is_evaL_run=False,
                 )
@@ -655,7 +669,7 @@ def run_agent(
                 "unchanged_scorer_result": _json_safe(score),
                 "decoded_calls": decoded_turns,
                 "native_model_result": {
-                    "id": TASK_ID,
+                    "id": spec["task_id"],
                     "result": native_result_turns,
                 },
             },
@@ -683,7 +697,7 @@ def run_agent(
             "official_success": score["valid"],
             "official_reward": float(score["valid"]),
             "score_source": OFFICIAL_SCORER,
-            "task_selector": TASK_SELECTOR,
+            "task_selector": task_selector,
             "model": request["model"],
             "session_fingerprint": fingerprint,
             "provider_turn_count": total_provider_turns,
@@ -709,8 +723,11 @@ def main(argv: list[str]) -> int:
     source = Path(args.source).resolve()
     request = json.loads(Path(args.request).read_text())
     try:
-        if request.get("task_selector") != TASK_SELECTOR:
-            raise ProtocolError("request changed the registered BFCL task selector")
+        task_selector = request.get("task_selector")
+        if not isinstance(task_selector, str):
+            raise ProtocolError("request lacks BFCL task selector")
+        from protocol import task_spec
+        task_spec(task_selector)
         result = (
             run_smoke(artifacts, source, request)
             if args.mode == "smoke"
@@ -724,7 +741,7 @@ def main(argv: list[str]) -> int:
             "official_success": None,
             "official_reward": None,
             "score_source": None,
-            "task_selector": TASK_SELECTOR,
+            "task_selector": request.get("task_selector"),
             "blocker": scrub(f"{type(exc).__name__}: {exc}"),
         }
         _dump(artifacts / "adapter_result.json", failure)
