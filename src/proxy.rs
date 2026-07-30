@@ -570,6 +570,11 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         !matches!(facts.provider, crate::model::ProviderKind::OpenAiResponses) && facts.stream,
         state.config.checkpoint_response_limit,
         false,
+        if matches!(facts.provider, crate::model::ProviderKind::OpenAiResponses) {
+            BackgroundResponseExpectation::NativeOpenAiCheckpoint
+        } else {
+            BackgroundResponseExpectation::Ordinary
+        },
     )
     .await
     {
@@ -747,6 +752,7 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
         facts.stream,
         state.config.response_limit,
         true,
+        BackgroundResponseExpectation::Ordinary,
     )
     .await
     {
@@ -829,6 +835,16 @@ struct BackgroundResponse {
     streamed: bool,
 }
 
+#[derive(Clone, Copy)]
+enum BackgroundResponseExpectation {
+    Ordinary,
+    /// `/responses/compact` returns a provider-native compaction envelope,
+    /// not an ordinary Responses completion.  Its semantic validation belongs
+    /// to `checkpoint_from_json`; this gate admits only a compact envelope and
+    /// never relaxes provider-error handling.
+    NativeOpenAiCheckpoint,
+}
+
 async fn consume_background_response(
     response: reqwest::Response,
     kind: crate::model::ProviderKind,
@@ -837,6 +853,7 @@ async fn consume_background_response(
     expect_sse: bool,
     limit: usize,
     require_usage: bool,
+    expectation: BackgroundResponseExpectation,
 ) -> Result<BackgroundResponse, BackgroundReadError> {
     let sse = expect_sse
         || response
@@ -858,7 +875,7 @@ async fn consume_background_response(
         .map_err(|_| BackgroundReadError::Transport)?;
         let value = serde_json::from_slice(&bytes).map_err(|_| BackgroundReadError::SchemaJson)?;
         let usage = provider.usage_from_json(&value);
-        if !provider.successful_response(&value) {
+        if !background_response_success(kind, provider, &value, expectation) {
             return Err(if is_provider_error(&value) {
                 BackgroundReadError::Provider(usage)
             } else {
@@ -919,6 +936,33 @@ async fn consume_background_response(
             streamed: true,
         }),
     }
+}
+
+fn background_response_success(
+    kind: crate::model::ProviderKind,
+    provider: &dyn crate::provider::ProviderAdapter,
+    value: &serde_json::Value,
+    expectation: BackgroundResponseExpectation,
+) -> bool {
+    if is_provider_error(value) {
+        return false;
+    }
+    match expectation {
+        BackgroundResponseExpectation::Ordinary => provider.successful_response(value),
+        BackgroundResponseExpectation::NativeOpenAiCheckpoint => {
+            matches!(kind, crate::model::ProviderKind::OpenAiResponses)
+                && native_openai_compaction_envelope(value)
+        }
+    }
+}
+
+fn native_openai_compaction_envelope(value: &serde_json::Value) -> bool {
+    value
+        .get("output")
+        .or_else(|| value.pointer("/response/output"))
+        .and_then(serde_json::Value::as_array)
+        .filter(|output| !output.is_empty())
+        .is_some()
 }
 
 fn is_provider_error(value: &serde_json::Value) -> bool {
@@ -1351,13 +1395,14 @@ impl Stream for Tee {
 #[cfg(test)]
 mod tests {
     use super::{
-        OpenAiRoute, SseParser, estimates, forward_headers, openai_route, upstream_client,
-        upstream_target,
+        BackgroundResponseExpectation, OpenAiRoute, SseParser, background_response_success,
+        estimates, forward_headers, native_openai_compaction_envelope, openai_route,
+        upstream_client, upstream_target,
     };
     use crate::{
         config::Config,
         model::{ProviderKind, RequestFacts},
-        provider::model_profile,
+        provider::{ProviderAdapter, adapter, model_profile},
     };
     use axum::{Router, http::header::HOST, routing::post};
     use std::sync::{Arc, Mutex};
@@ -1435,6 +1480,56 @@ mod tests {
         }
         assert!(giant.push(b"\n").is_err());
         assert!(giant.buffer.len() <= 11);
+    }
+
+    #[test]
+    fn native_compact_envelope_bypasses_ordinary_success_only_after_fail_closed_discrimination() {
+        let provider = adapter(ProviderKind::OpenAiResponses, false);
+        let envelope = serde_json::json!({
+            "output": [{"type": "compaction", "encrypted_content": "opaque"}],
+            "usage": {"input_tokens": 11, "output_tokens": 2}
+        });
+        assert!(native_openai_compaction_envelope(&envelope));
+        assert!(background_response_success(
+            ProviderKind::OpenAiResponses,
+            provider.as_ref(),
+            &envelope,
+            BackgroundResponseExpectation::NativeOpenAiCheckpoint,
+        ));
+        assert!(provider.checkpoint_from_json(&envelope).is_ok());
+
+        let invalid = serde_json::json!({"output": [{"type": "message"}]});
+        assert!(native_openai_compaction_envelope(&invalid));
+        assert!(background_response_success(
+            ProviderKind::OpenAiResponses,
+            provider.as_ref(),
+            &invalid,
+            BackgroundResponseExpectation::NativeOpenAiCheckpoint,
+        ));
+        assert!(provider.checkpoint_from_json(&invalid).is_err());
+
+        let provider_error = serde_json::json!({
+            "output": [{"type": "compaction", "encrypted_content": "opaque"}],
+            "error": {"message": "denied"}
+        });
+        assert!(!background_response_success(
+            ProviderKind::OpenAiResponses,
+            provider.as_ref(),
+            &provider_error,
+            BackgroundResponseExpectation::NativeOpenAiCheckpoint,
+        ));
+
+        let missing_encrypted_content = serde_json::json!({
+            "output": [{"type": "compaction"}]
+        });
+        assert!(native_openai_compaction_envelope(
+            &missing_encrypted_content
+        ));
+        assert!(
+            provider
+                .checkpoint_from_json(&missing_encrypted_content)
+                .is_err()
+        );
     }
 
     #[test]

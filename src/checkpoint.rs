@@ -235,7 +235,12 @@ pub fn validate(bytes: &[u8], max_bytes: usize, max_item: usize) -> Result<Check
             return Err("checkpoint artifact field exceeds size limit".into());
         }
     }
-    if !secret_free(&c) {
+    // Provider-native checkpoints contain an opaque, provider-encrypted
+    // compaction item. Its encrypted bytes are validated by the provider
+    // adapter before reaching this generic checkpoint validator; scanning
+    // ciphertext for plaintext credential markers both cannot establish
+    // secrecy and can spuriously reject a safe native checkpoint.
+    if c.provider_native_output.is_empty() && !secret_free(&c) {
         return Err("checkpoint contains sensitive value".into());
     }
     Ok(c)
@@ -299,6 +304,24 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn provider_native_encrypted_checkpoint_does_not_apply_plaintext_secret_scanning() {
+        let checkpoint = Checkpoint {
+            facts: vec![],
+            decisions: vec![],
+            constraints: vec![],
+            open_tasks: vec![],
+            artifacts: vec![],
+            recent_context: String::new(),
+            provider_native_output: vec![serde_json::json!({
+                "type": "compaction",
+                "encrypted_content": "sk-opaque-provider-ciphertext"
+            })],
+        };
+        let bytes = serde_json::to_vec(&checkpoint).unwrap();
+        assert!(validate(&bytes, 1024, 32).is_ok());
     }
 
     #[test]
