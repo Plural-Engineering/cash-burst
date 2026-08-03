@@ -113,6 +113,10 @@ def complete_record(
     cost: int,
     success: bool = True,
 ) -> dict:
+    desktop_app_server = [ProcessIsolationTests.DESKTOP_APP_SERVER]
+    process_isolation = campaign.reconcile_process_snapshots(
+        desktop_app_server, desktop_app_server
+    )
     return {
         "trajectory_id": f"{suite}.r{repeat}.{condition}.{policy}",
         "campaign_schema_version": 8,
@@ -133,6 +137,10 @@ def complete_record(
             "charged_cost_nano_usd": cost,
         },
         "cleanup": {"complete": True},
+        "process_snapshot_before": desktop_app_server,
+        "process_snapshot_after": desktop_app_server,
+        "process_isolation": process_isolation,
+        "residual_processes": [],
         "relay_proof": {"safe_for_outcomes": True},
     }
 
@@ -984,7 +992,120 @@ class AdaptiveGateTests(unittest.TestCase):
         self.assertEqual(validator.successful_checkpoints(record), 1)
 
 
+class ProcessIsolationTests(unittest.TestCase):
+    DESKTOP_APP_SERVER = (
+        "48175 /Applications/ChatGPT.app/Contents/Resources/codex "
+        "app-server --listen stdio://"
+    )
+
+    def test_stable_preexisting_desktop_app_server_passes(self):
+        result = campaign.reconcile_process_snapshots(
+            [self.DESKTOP_APP_SERVER], [self.DESKTOP_APP_SERVER]
+        )
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["residual_processes"], [])
+        self.assertEqual(result["ambiguous_processes"], [])
+
+    def test_new_campaign_app_server_fails_closed(self):
+        introduced = (
+            "51234 /Users/test/.codex/bin/codex app-server --listen stdio://"
+        )
+        result = campaign.reconcile_process_snapshots(
+            [self.DESKTOP_APP_SERVER], [self.DESKTOP_APP_SERVER, introduced]
+        )
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["new_processes"], [introduced])
+        self.assertEqual(result["residual_processes"], [introduced])
+
+    def test_changed_or_restarted_app_server_is_ambiguous(self):
+        changed = (
+            "48175 /Applications/ChatGPT.app/Contents/Resources/codex "
+            "app-server --listen tcp://127.0.0.1:1234"
+        )
+        result = campaign.reconcile_process_snapshots(
+            [self.DESKTOP_APP_SERVER], [changed]
+        )
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["ambiguous_processes"])
+
+        restarted = campaign.reconcile_process_snapshots(
+            [self.DESKTOP_APP_SERVER], [
+                "51234 /Applications/ChatGPT.app/Contents/Resources/codex "
+                "app-server --listen stdio://"
+            ]
+        )
+        self.assertFalse(restarted["complete"])
+        self.assertTrue(restarted["ambiguous_processes"])
+
+    def test_unavailable_snapshot_fails_closed(self):
+        result = campaign.reconcile_process_snapshots(
+            [campaign.PROCESS_SNAPSHOT_UNAVAILABLE], []
+        )
+        self.assertFalse(result["complete"])
+        self.assertEqual(
+            result["ambiguous_processes"],
+            [{"reason": campaign.PROCESS_SNAPSHOT_UNAVAILABLE}],
+        )
+        self.assertEqual(
+            campaign.exact_campaign_processes([campaign.PROCESS_SNAPSHOT_UNAVAILABLE]),
+            [campaign.PROCESS_SNAPSHOT_UNAVAILABLE],
+        )
+
+    def test_daemon_preflight_remains_blocking(self):
+        preregistration = json.loads((HERE / "preregistration.json").read_text())
+        daemon = f"12345 {campaign.BIN} daemon"
+        with tempfile.TemporaryDirectory() as temporary:
+            calls = []
+
+            def fake_runner(argv, **kwargs):
+                calls.append(argv)
+                return {"returncode": 0, "stdout": "", "stderr": ""}
+
+            lifecycle, evidence = campaign.provision(
+                Path(temporary),
+                policy="none",
+                condition="forced_cache_burst",
+                preregistration=preregistration,
+                process_baseline=[daemon],
+                runner=fake_runner,
+            )
+        self.assertIsNone(lifecycle.daemon)
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            evidence["blocker"], "matching Cash Burst campaign process already exists"
+        )
+
+
 class LifecycleTests(unittest.TestCase):
+    def test_cleanup_accepts_stable_preexisting_app_server_baseline(self):
+        baseline = [ProcessIsolationTests.DESKTOP_APP_SERVER]
+        with tempfile.TemporaryDirectory() as temporary:
+            lifecycle = campaign.Lifecycle(
+                root=Path(temporary),
+                env={"HOME": str(Path(temporary) / "home")},
+                installed=False,
+            )
+
+            def fake_runner(argv, **kwargs):
+                return {"returncode": 0, "stdout": "", "stderr": ""}
+
+            with (
+                patch.object(
+                    campaign,
+                    "launchd_status",
+                    return_value={"returncode": 113, "stdout": "", "stderr": ""},
+                ),
+                patch.object(campaign, "process_snapshot", return_value=baseline),
+            ):
+                result = campaign.cleanup(
+                    lifecycle,
+                    process_baseline=baseline,
+                    runner=fake_runner,
+                )
+        self.assertTrue(result["complete"])
+        self.assertTrue(result["process_isolation"]["complete"])
+        self.assertEqual(result["processes_after"], [])
+
     def test_cleanup_uses_supported_exact_receipt_and_requires_absence(self):
         with tempfile.TemporaryDirectory() as temporary:
             lifecycle = campaign.Lifecycle(

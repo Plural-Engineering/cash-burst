@@ -37,6 +37,7 @@ CURRENT_SCHEMA_VERSION = 8
 POLICIES = ("none", "adaptive")
 CONDITIONS = ("forced_cache_burst",)
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+PROCESS_SNAPSHOT_UNAVAILABLE = "process snapshot unavailable"
 
 
 def dump(path: Path, value: object) -> None:
@@ -130,9 +131,9 @@ def process_snapshot() -> list[str]:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return ["process snapshot unavailable"]
+        return [PROCESS_SNAPSHOT_UNAVAILABLE]
     if completed.returncode != 0:
-        return ["process snapshot unavailable"]
+        return [PROCESS_SNAPSHOT_UNAVAILABLE]
     needles = (
         f"{BIN} daemon",
         str(ROOT / "relay.py"),
@@ -150,10 +151,149 @@ def process_snapshot() -> list[str]:
     ]
 
 
-def exact_campaign_processes() -> list[str]:
+def process_snapshot_available(snapshot: object) -> bool:
+    """Return whether a broad process snapshot is usable for reconciliation."""
+
+    return isinstance(snapshot, list) and PROCESS_SNAPSHOT_UNAVAILABLE not in snapshot
+
+
+def _parse_process_snapshot(
+    snapshot: list[str],
+) -> tuple[dict[int, str], list[dict[str, Any]]]:
+    entries: dict[int, str] = {}
+    issues: list[dict[str, Any]] = []
+    for line in snapshot:
+        if not isinstance(line, str):
+            issues.append({"line": line, "reason": "malformed process snapshot entry"})
+            continue
+        match = re.fullmatch(r"\s*(\d+)\s+(.+?)\s*", line)
+        if match is None:
+            issues.append({"line": line, "reason": "malformed process snapshot entry"})
+            continue
+        pid = int(match.group(1))
+        if pid in entries:
+            issues.append({"line": line, "reason": f"duplicate process pid {pid}"})
+            continue
+        entries[pid] = line.strip()
+    return entries, issues
+
+
+def reconcile_process_snapshots(
+    before: list[str] | None,
+    after: list[str] | None,
+) -> dict[str, Any]:
+    """Reconcile a trajectory's broad process snapshots without killing anything.
+
+    The process list intentionally includes the desktop Codex app-server.  A
+    process is therefore safe only when the exact PID and command line present
+    before the trajectory are present unchanged after cleanup.  Any new process,
+    changed PID identity, disappeared preexisting PID, malformed entry, or
+    unavailable snapshot fails closed.
+    """
+
+    before_value = (
+        before if isinstance(before, list) else [PROCESS_SNAPSHOT_UNAVAILABLE]
+    )
+    after_value = after if isinstance(after, list) else [PROCESS_SNAPSHOT_UNAVAILABLE]
+    evidence: dict[str, Any] = {
+        "baseline": before_value,
+        "after": after_value,
+        "new_processes": [],
+        "changed_processes": [],
+        "missing_processes": [],
+        "ambiguous_processes": [],
+        "residual_processes": [],
+        "complete": False,
+    }
+    if not process_snapshot_available(before_value) or not process_snapshot_available(
+        after_value
+    ):
+        evidence["blocker"] = PROCESS_SNAPSHOT_UNAVAILABLE
+        evidence["residual_processes"] = list(after_value)
+        evidence["ambiguous_processes"] = [
+            {"reason": PROCESS_SNAPSHOT_UNAVAILABLE}
+        ]
+        return evidence
+
+    before_entries, before_issues = _parse_process_snapshot(before_value)
+    after_entries, after_issues = _parse_process_snapshot(after_value)
+    if before_issues or after_issues:
+        evidence["blocker"] = "malformed or ambiguous process snapshot"
+        evidence["ambiguous_processes"] = [*before_issues, *after_issues]
+        evidence["residual_processes"] = list(after_value)
+        return evidence
+
+    before_pids = set(before_entries)
+    after_pids = set(after_entries)
+    new_pids = sorted(after_pids - before_pids)
+    missing_pids = sorted(before_pids - after_pids)
+    changed_pids = sorted(
+        pid
+        for pid in before_pids & after_pids
+        if before_entries[pid] != after_entries[pid]
+    )
+    evidence["new_processes"] = [after_entries[pid] for pid in new_pids]
+    evidence["changed_processes"] = [
+        {
+            "pid": pid,
+            "before": before_entries[pid],
+            "after": after_entries[pid],
+        }
+        for pid in changed_pids
+    ]
+    evidence["missing_processes"] = [
+        {"pid": pid, "before": before_entries[pid]} for pid in missing_pids
+    ]
+
+    # A missing preexisting process paired with a new process using the same
+    # command is indistinguishable from PID reuse/restart.  Keep this explicit
+    # in the audit evidence rather than treating the replacement as benign.
+    restarted: list[dict[str, Any]] = []
+    for missing_pid in missing_pids:
+        old_line = before_entries[missing_pid]
+        old_command = old_line.split(None, 1)[1]
+        for new_pid in new_pids:
+            new_line = after_entries[new_pid]
+            new_command = new_line.split(None, 1)[1]
+            if old_command == new_command:
+                restarted.append(
+                    {
+                        "before_pid": missing_pid,
+                        "after_pid": new_pid,
+                        "before": old_line,
+                        "after": new_line,
+                        "reason": (
+                            "preexisting process may have restarted or reused its pid"
+                        ),
+                    }
+                )
+    evidence["ambiguous_processes"] = [
+        *evidence["changed_processes"],
+        *evidence["missing_processes"],
+        *restarted,
+    ]
+    evidence["residual_processes"] = [
+        *evidence["new_processes"],
+        *[item["after"] for item in evidence["changed_processes"]],
+    ]
+    evidence["complete"] = not (
+        evidence["new_processes"]
+        or evidence["changed_processes"]
+        or evidence["missing_processes"]
+        or evidence["ambiguous_processes"]
+    )
+    if not evidence["complete"]:
+        evidence["blocker"] = "process snapshot drifted during trajectory"
+    return evidence
+
+
+def exact_campaign_processes(snapshot: list[str] | None = None) -> list[str]:
+    snapshot = process_snapshot() if snapshot is None else snapshot
+    if not process_snapshot_available(snapshot):
+        return [PROCESS_SNAPSHOT_UNAVAILABLE]
     return [
         line
-        for line in process_snapshot()
+        for line in snapshot
         if f"{BIN} daemon" in line or str(ROOT / "relay.py") in line
     ]
 
@@ -274,14 +414,22 @@ def provision(
     policy: str,
     condition: str,
     preregistration: dict[str, Any],
+    process_baseline: list[str] | None = None,
     runner: Callable[..., dict[str, Any]] = command,
 ) -> tuple[Lifecycle, dict[str, Any]]:
     env = install_environment(root)
     lifecycle = Lifecycle(root=root, env=env)
+    snapshot_before = (
+        process_snapshot() if process_baseline is None else process_baseline
+    )
     evidence: dict[str, Any] = {
-        "processes_before": exact_campaign_processes(),
+        "process_snapshot_before": snapshot_before,
+        "processes_before": exact_campaign_processes(snapshot_before),
         "preexisting_launchd": launchd_status(),
     }
+    if not process_snapshot_available(snapshot_before):
+        evidence["blocker"] = PROCESS_SNAPSHOT_UNAVAILABLE
+        return lifecycle, evidence
     if evidence["processes_before"]:
         evidence["blocker"] = "matching Cash Burst campaign process already exists"
         return lifecycle, evidence
@@ -388,6 +536,7 @@ def provision(
 def cleanup(
     lifecycle: Lifecycle,
     *,
+    process_baseline: list[str] | None = None,
     runner: Callable[..., dict[str, Any]] = command,
 ) -> dict[str, Any]:
     evidence = {
@@ -407,13 +556,23 @@ def cleanup(
             "skipped": "installer did not succeed",
         }
     evidence["launchd_after"] = launchd_status()
-    evidence["processes_after"] = exact_campaign_processes()
+    snapshot_after = process_snapshot()
+    evidence["process_snapshot_after"] = snapshot_after
+    evidence["processes_after"] = exact_campaign_processes(snapshot_after)
+    process_isolation = None
+    if process_baseline is not None:
+        process_isolation = reconcile_process_snapshots(
+            process_baseline, snapshot_after
+        )
+        evidence["process_isolation"] = process_isolation
     evidence["complete"] = bool(
         evidence["daemon"]["stopped"]
         and evidence["relay"]["stopped"]
         and (not lifecycle.installed or evidence["uninstall"].get("returncode") == 0)
         and evidence["launchd_after"]["returncode"] != 0
         and not evidence["processes_after"]
+        and process_snapshot_available(snapshot_after)
+        and (process_isolation is None or process_isolation["complete"])
     )
     return evidence
 
@@ -1248,6 +1407,8 @@ def record_complete(record: dict[str, Any]) -> bool:
         and record.get("source_proof", {}).get("matches") is True
         and record.get("provider_metrics", {}).get("complete_for_accounting") is True
         and record.get("cleanup", {}).get("complete") is True
+        and record.get("process_isolation", {}).get("complete") is True
+        and not record.get("residual_processes")
         and (not record.get("proof_gates") or all(record["proof_gates"].values()))
         and (
             record.get("condition") != "forced_cache_burst"
@@ -1520,11 +1681,14 @@ def execute_trajectory(
         "idle_mechanism": preregistration["idle_mechanism"],
     }
     started = time.monotonic()
+    process_baseline = process_snapshot()
+    record["process_snapshot_before"] = process_baseline
     lifecycle, evidence = provision(
         root,
         policy=plan["policy"],
         condition=plan["condition"],
         preregistration=preregistration,
+        process_baseline=process_baseline,
     )
     record["lifecycle"] = evidence
     try:
@@ -1583,8 +1747,20 @@ def execute_trajectory(
                 shutil.copy2(
                     root / "relay-ledger.json", artifact_dir / "relay-ledger.json"
                 )
-        record["cleanup"] = cleanup(lifecycle)
-        record["residual_processes"] = process_snapshot()
+        record["cleanup"] = cleanup(
+            lifecycle,
+            process_baseline=process_baseline,
+        )
+        record["process_snapshot_after"] = record["cleanup"].get(
+            "process_snapshot_after"
+        )
+        record["process_isolation"] = record["cleanup"].get(
+            "process_isolation",
+            reconcile_process_snapshots(process_baseline, None),
+        )
+        record["residual_processes"] = record["process_isolation"].get(
+            "residual_processes", [PROCESS_SNAPSHOT_UNAVAILABLE]
+        )
         if plan["suite"] == "terminal_bench_harbor":
             containers = command(
                 [
@@ -1613,6 +1789,8 @@ def execute_trajectory(
             "metrics": record.get("provider_metrics", {}).get("complete_for_accounting")
             is True,
             "cleanup": record.get("cleanup", {}).get("complete") is True,
+            "process_isolation": record.get("process_isolation", {}).get("complete")
+            is True,
             "no_residual_processes": not record.get("residual_processes"),
             "harbor_containers": (
                 plan["suite"] != "terminal_bench_harbor"

@@ -136,6 +136,38 @@ def successful_checkpoints(record: dict[str, Any]) -> int:
     )
 
 
+def validate_process_isolation(
+    record: dict[str, Any], errors: list[str], trajectory_id: str
+) -> None:
+    """Recompute the broad process proof and reject unverifiable cleanup."""
+
+    isolation = record.get("process_isolation")
+    if not isinstance(isolation, dict):
+        errors.append(f"{trajectory_id}: process isolation proof is missing")
+        return
+    baseline = isolation.get("baseline")
+    after = isolation.get("after")
+    expected = campaign.reconcile_process_snapshots(baseline, after)
+    for field in (
+        "complete",
+        "new_processes",
+        "changed_processes",
+        "missing_processes",
+        "ambiguous_processes",
+        "residual_processes",
+    ):
+        if isolation.get(field) != expected.get(field):
+            errors.append(f"{trajectory_id}: process isolation {field} drift")
+    if expected.get("complete") is not True:
+        errors.append(f"{trajectory_id}: process isolation proof is incomplete")
+    if record.get("process_snapshot_before") != baseline:
+        errors.append(f"{trajectory_id}: process baseline evidence drift")
+    if record.get("process_snapshot_after") != after:
+        errors.append(f"{trajectory_id}: post-cleanup process evidence drift")
+    if record.get("residual_processes") != expected.get("residual_processes"):
+        errors.append(f"{trajectory_id}: residual process evidence drift")
+
+
 def validate_adaptive_pairs(
     records: list[dict[str, Any]], errors: list[str]
 ) -> None:
@@ -316,6 +348,7 @@ def main(run_root: Path) -> int:
             errors.append(f"{trajectory_id}: pinned source proof missing")
         if record.get("cleanup", {}).get("complete") is not True:
             errors.append(f"{trajectory_id}: supported cleanup incomplete")
+        validate_process_isolation(record, errors, trajectory_id)
         if record.get("residual_processes"):
             errors.append(
                 f"{trajectory_id}: benchmark processes remained after cleanup"
