@@ -595,16 +595,19 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     };
     let response_json = match consume_background_response(
         response,
-        facts.provider,
-        provider.as_ref(),
-        &state.config,
-        !matches!(facts.provider, crate::model::ProviderKind::OpenAiResponses) && facts.stream,
-        state.config.checkpoint_response_limit,
-        false,
-        if matches!(facts.provider, crate::model::ProviderKind::OpenAiResponses) {
-            BackgroundResponseExpectation::NativeOpenAiCheckpoint
-        } else {
-            BackgroundResponseExpectation::Ordinary
+        BackgroundResponseOptions {
+            kind: facts.provider,
+            provider: provider.as_ref(),
+            config: &state.config,
+            expect_sse: !matches!(facts.provider, crate::model::ProviderKind::OpenAiResponses)
+                && facts.stream,
+            limit: state.config.checkpoint_response_limit,
+            require_usage: false,
+            expectation: if matches!(facts.provider, crate::model::ProviderKind::OpenAiResponses) {
+                BackgroundResponseExpectation::NativeOpenAiCheckpoint
+            } else {
+                BackgroundResponseExpectation::Ordinary
+            },
         },
     )
     .await
@@ -786,13 +789,15 @@ async fn keep_warm_once(state: &ProxyState, facts: &RequestFacts, headers: Heade
     let provider = adapter(facts.provider, state.codex_identity);
     let value = match consume_background_response(
         response,
-        facts.provider,
-        provider.as_ref(),
-        &state.config,
-        facts.stream,
-        state.config.response_limit,
-        true,
-        BackgroundResponseExpectation::Ordinary,
+        BackgroundResponseOptions {
+            kind: facts.provider,
+            provider: provider.as_ref(),
+            config: &state.config,
+            expect_sse: facts.stream,
+            limit: state.config.response_limit,
+            require_usage: true,
+            expectation: BackgroundResponseExpectation::Ordinary,
+        },
     )
     .await
     {
@@ -885,16 +890,29 @@ enum BackgroundResponseExpectation {
     NativeOpenAiCheckpoint,
 }
 
-async fn consume_background_response(
-    response: reqwest::Response,
+struct BackgroundResponseOptions<'a> {
     kind: crate::model::ProviderKind,
-    provider: &dyn crate::provider::ProviderAdapter,
-    config: &Config,
+    provider: &'a dyn crate::provider::ProviderAdapter,
+    config: &'a Config,
     expect_sse: bool,
     limit: usize,
     require_usage: bool,
     expectation: BackgroundResponseExpectation,
+}
+
+async fn consume_background_response(
+    response: reqwest::Response,
+    options: BackgroundResponseOptions<'_>,
 ) -> Result<BackgroundResponse, BackgroundReadError> {
+    let BackgroundResponseOptions {
+        kind,
+        provider,
+        config,
+        expect_sse,
+        limit,
+        require_usage,
+        expectation,
+    } = options;
     let sse = expect_sse
         || response
             .headers()
@@ -1447,7 +1465,7 @@ mod tests {
     use crate::{
         config::Config,
         model::{ProviderKind, RequestFacts},
-        provider::{ProviderAdapter, adapter, model_profile},
+        provider::{adapter, model_profile},
     };
     use axum::{Router, http::header::HOST, routing::post};
     use std::sync::{Arc, Mutex};

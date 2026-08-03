@@ -318,8 +318,15 @@ impl ProviderAdapter for OpenAi {
                 .as_object()
                 .ok_or_else(|| "request must be object".to_string())?;
             const ALLOWED: &[&str] = &[
-                "model", "input", "instructions", "tools", "parallel_tool_calls",
-                "reasoning", "service_tier", "prompt_cache_key", "text",
+                "model",
+                "input",
+                "instructions",
+                "tools",
+                "parallel_tool_calls",
+                "reasoning",
+                "service_tier",
+                "prompt_cache_key",
+                "text",
             ];
             let mut compact = serde_json::Map::new();
             for key in ALLOWED {
@@ -418,10 +425,11 @@ impl ProviderAdapter for OpenAi {
                         .filter(|output| !output.is_empty())
                 })
                 .ok_or("checkpoint response missing provider-native output")?;
-            if !output.iter().all(Value::is_object)
-                || !output.iter().any(is_native_compaction_item)
+            if !output.iter().all(Value::is_object) || !output.iter().any(is_native_compaction_item)
             {
-                return Err("checkpoint response contains unsupported provider-native output".into());
+                return Err(
+                    "checkpoint response contains unsupported provider-native output".into(),
+                );
             }
             return Ok(Checkpoint {
                 facts: Vec::new(),
@@ -562,14 +570,23 @@ mod tests {
         assert_eq!(checkpoint["input"], request["input"]);
         assert_eq!(checkpoint["text"]["verbosity"], "low");
         assert!(checkpoint["text"].get("format").is_none());
-        for forbidden in ["stream", "store", "include", "tool_choice", "client_metadata"] {
+        for forbidden in [
+            "stream",
+            "store",
+            "include",
+            "tool_choice",
+            "client_metadata",
+        ] {
             assert!(checkpoint.get(forbidden).is_none());
         }
     }
 
     #[test]
     fn responses_rejects_server_side_conversation_ancestors() {
-        let adapter = OpenAi { chat: false, allow_prompt_cache_key: false };
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
         for request in [
             json!({
                 "model":"gpt-5.6-terra",
@@ -588,19 +605,29 @@ mod tests {
 
     #[test]
     fn responses_compaction_output_is_replayed_verbatim() {
-        let adapter = OpenAi { chat: false, allow_prompt_cache_key: false };
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
         let request = json!({"model":"gpt-5.6-terra","input":[
             {"role":"user","content":"old"}, {"role":"assistant","content":"old answer"},
             {"role":"user","content":"tail"}
         ]});
         let mut facts = adapter.inspect_request(&request, &headers()).unwrap();
         facts.recent_turns = 1;
-        let checkpoint = adapter.checkpoint_from_json(&json!({"output":[{"type":"compaction","encrypted_content":"opaque"}]})).unwrap();
+        let checkpoint = adapter
+            .checkpoint_from_json(
+                &json!({"output":[{"type":"compaction","encrypted_content":"opaque"}]}),
+            )
+            .unwrap();
         let rewritten = adapter.rewrite_request(&facts, &checkpoint, 2).unwrap();
-        assert_eq!(rewritten["input"], json!([
-            {"type":"compaction","encrypted_content":"opaque"},
-            {"role":"user","content":"tail"}
-        ]));
+        assert_eq!(
+            rewritten["input"],
+            json!([
+                {"type":"compaction","encrypted_content":"opaque"},
+                {"role":"user","content":"tail"}
+            ])
+        );
         let canonical = adapter
             .checkpoint_from_json(&json!({"output":[
                 {"type":"message","id":"item_1","content":"canonical context"},
@@ -608,32 +635,46 @@ mod tests {
             ]}))
             .unwrap();
         let canonical_rewrite = adapter.rewrite_request(&facts, &canonical, 2).unwrap();
-        assert_eq!(canonical_rewrite["input"], json!([
-            {"type":"message","id":"item_1","content":"canonical context"},
-            {"type":"compaction","encrypted_content":"opaque"},
-            {"role":"user","content":"tail"}
-        ]));
+        assert_eq!(
+            canonical_rewrite["input"],
+            json!([
+                {"type":"message","id":"item_1","content":"canonical context"},
+                {"type":"compaction","encrypted_content":"opaque"},
+                {"role":"user","content":"tail"}
+            ])
+        );
         assert!(adapter.rewrite_request(&facts, &canonical, 3).is_err());
-        assert!(adapter
-            .checkpoint_from_json(&json!({
-                "output": [],
-                "response": {"output": canonical.provider_native_output}
-            }))
-            .is_ok());
-        assert!(adapter
-            .checkpoint_from_json(&json!({"output":[{"type":"message","content":"raw history"}]}))
-            .is_err());
+        assert!(
+            adapter
+                .checkpoint_from_json(&json!({
+                    "output": [],
+                    "response": {"output": canonical.provider_native_output}
+                }))
+                .is_ok()
+        );
+        assert!(
+            adapter
+                .checkpoint_from_json(
+                    &json!({"output":[{"type":"message","content":"raw history"}]})
+                )
+                .is_err()
+        );
     }
 
     #[test]
     fn responses_accepts_official_native_compaction_variants_with_encryption() {
-        let adapter = OpenAi { chat: false, allow_prompt_cache_key: false };
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
         for kind in ["compaction", "compaction_summary", "context_compaction"] {
             let output = json!([
                 {"type":"message","id":"item_1","content":"canonical context"},
                 {"type":kind,"encrypted_content":"opaque"}
             ]);
-            let checkpoint = adapter.checkpoint_from_json(&json!({"output": output})).unwrap();
+            let checkpoint = adapter
+                .checkpoint_from_json(&json!({"output": output}))
+                .unwrap();
             assert_eq!(Value::Array(checkpoint.provider_native_output), output);
         }
         for output in [
@@ -641,7 +682,11 @@ mod tests {
             json!([{"type":"context_compaction"}]),
             json!([{"type":"compaction_summary","encrypted_content":""}]),
         ] {
-            assert!(adapter.checkpoint_from_json(&json!({"output": output})).is_err());
+            assert!(
+                adapter
+                    .checkpoint_from_json(&json!({"output": output}))
+                    .is_err()
+            );
         }
     }
 

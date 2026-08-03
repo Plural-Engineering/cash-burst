@@ -43,7 +43,11 @@ async fn upstream_handler(
     State(upstream): State<Upstream>,
     request: Request<Body>,
 ) -> Response<Body> {
-    upstream.paths.lock().await.push(request.uri().path().to_owned());
+    upstream
+        .paths
+        .lock()
+        .await
+        .push(request.uri().path().to_owned());
     upstream
         .headers
         .lock()
@@ -831,8 +835,13 @@ async fn buffered_provider_error_envelopes_are_never_successful_activity() {
 #[tokio::test]
 async fn short_ttl_pipeline_durably_activates_once() {
     let store = Store::memory_with_key([91; 32]);
+    let mut config = short_ttl_config();
+    // This test exercises durable activation itself. Adaptive policy now
+    // fail-closes until a provider-accounted post-idle resume is observed;
+    // that admission behavior is covered by the dedicated adaptive test.
+    config.compaction_policy = CompactionPolicy::Always;
     let (proxy, upstream, sessions) = pipeline_with(
-        short_ttl_config(),
+        config,
         store.clone(),
         vec![
             Fixture {
@@ -1158,10 +1167,7 @@ data: {"response":{"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_de
             Fixture {
                 status: StatusCode::OK,
                 headers: vec![("content-type", "text/event-stream")],
-                chunks: vec![format!(
-                    "event: response.completed\ndata: {{\"response\":{{\"output_text\":{},\"usage\":{{\"input_tokens\":7,\"output_tokens\":1}}}}}}\n\n",
-                    serde_json::to_string(r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"always"}"#).unwrap(),
-                ).into_bytes()],
+                chunks: vec![b"event: response.completed\ndata: {\"response\":{\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"always\"}],\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n".to_vec()],
                 delay: Duration::ZERO,
             },
         ],
@@ -1498,8 +1504,10 @@ async fn shutdown_drain_is_bounded_while_upstream_work_is_active() {
 async fn request_at_checkpoint_deadline_cancels_stale_activation() {
     let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"late"}"#;
     let store = Store::memory_with_key([92; 32]);
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::Always;
     let (proxy, upstream, _sessions) = pipeline_with(
-        short_ttl_config(),
+        config,
         store.clone(),
         vec![
             Fixture {
@@ -1571,13 +1579,14 @@ async fn request_at_checkpoint_deadline_cancels_stale_activation() {
 async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
     use cash_burst::store::CheckpointRecoveryRequest;
 
-    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"durable"}"#;
     let state = tempfile::tempdir().unwrap();
     let database = state.path().join("cash-burst.sqlite3");
     let key = [93; 32];
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::Always;
     let first_store = Store::open_with_key(&database, key).unwrap();
     let first = restartable_pipeline(
-        short_ttl_config(),
+        config.clone(),
         first_store.clone(),
         vec![
             Fixture {
@@ -1592,11 +1601,7 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
                 status: StatusCode::OK,
                 headers: vec![],
                 chunks: vec![
-                    format!(
-                        r#"{{"output_text":{}}}"#,
-                        serde_json::to_string(checkpoint).unwrap()
-                    )
-                    .into_bytes(),
+                    br#"{"output":[{"type":"compaction","encrypted_content":"durable"}]}"#.to_vec(),
                 ],
                 delay: Duration::ZERO,
             },
@@ -1655,7 +1660,7 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
         "local checkpoint retention must outlive the two-second provider cache TTL"
     );
     let stale = restartable_pipeline(
-        short_ttl_config(),
+        config.clone(),
         stale_store.clone(),
         vec![Fixture {
             status: StatusCode::OK,
@@ -1692,7 +1697,7 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
 
     let resumed_store = Store::open_with_key(&database, key).unwrap();
     let resumed = restartable_pipeline(
-        short_ttl_config(),
+        config.clone(),
         resumed_store.clone(),
         vec![Fixture {
             status: StatusCode::OK,
@@ -1714,12 +1719,10 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
         StatusCode::OK
     );
     eventually_seen(&resumed.upstream, 1).await;
-    let rewritten = resumed.upstream.seen.lock().await[0].clone();
-    assert!(
-        String::from_utf8(rewritten)
-            .unwrap()
-            .contains("Cash Burst validated checkpoint")
-    );
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&resumed.upstream.seen.lock().await[0]).unwrap();
+    assert_eq!(rewritten["input"][0]["type"], "compaction");
+    assert_eq!(rewritten["input"][0]["encrypted_content"], "durable");
     assert_eq!(resumed.sessions.current("restart").await, Some(2));
     assert_eq!(
         resumed_store
@@ -1761,7 +1764,7 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
 
     let race_store = Store::open_with_key(&database, key).unwrap();
     let race = restartable_pipeline(
-        short_ttl_config(),
+        config,
         race_store.clone(),
         vec![
             Fixture {
@@ -1776,11 +1779,7 @@ async fn file_backed_restart_recovers_only_valid_current_checkpoint() {
                 status: StatusCode::OK,
                 headers: vec![],
                 chunks: vec![
-                    format!(
-                        r#"{{"output_text":{}}}"#,
-                        serde_json::to_string(checkpoint).unwrap()
-                    )
-                    .into_bytes(),
+                    br#"{"output":[{"type":"compaction","encrypted_content":"race"}]}"#.to_vec(),
                 ],
                 delay: Duration::from_millis(500),
             },
@@ -2194,10 +2193,11 @@ async fn release_benchmark_reports_honest_compacted_replay_baseline() {
 #[tokio::test]
 #[cfg(feature = "test-hooks")]
 async fn writer_failure_requires_a_writer_probe_before_a_later_checkpoint_can_activate() {
-    let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"recovered"}"#;
     let store = Store::memory_with_key([94; 32]);
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::Always;
     let pipeline = restartable_pipeline(
-        short_ttl_config(),
+        config,
         store.clone(),
         vec![
             Fixture {
@@ -2212,11 +2212,7 @@ async fn writer_failure_requires_a_writer_probe_before_a_later_checkpoint_can_ac
                 status: StatusCode::OK,
                 headers: vec![],
                 chunks: vec![
-                    format!(
-                        r#"{{"output_text":{}}}"#,
-                        serde_json::to_string(checkpoint).unwrap()
-                    )
-                    .into_bytes(),
+                    br#"{"output":[{"type":"compaction","encrypted_content":"first"}]}"#.to_vec(),
                 ],
                 delay: Duration::ZERO,
             },
@@ -2232,11 +2228,7 @@ async fn writer_failure_requires_a_writer_probe_before_a_later_checkpoint_can_ac
                 status: StatusCode::OK,
                 headers: vec![],
                 chunks: vec![
-                    format!(
-                        r#"{{"output_text":{}}}"#,
-                        serde_json::to_string(checkpoint).unwrap()
-                    )
-                    .into_bytes(),
+                    br#"{"output":[{"type":"compaction","encrypted_content":"second"}]}"#.to_vec(),
                 ],
                 delay: Duration::ZERO,
             },

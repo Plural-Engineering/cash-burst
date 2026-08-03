@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn adaptive_prices_full_anthropic_requests_on_the_same_basis() {
-        use crate::provider::{anthropic::Anthropic, ProviderAdapter};
+        use crate::provider::{ProviderAdapter, anthropic::Anthropic};
         let mut facts = Anthropic
             .inspect_request(
                 &serde_json::json!({
