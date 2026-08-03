@@ -893,68 +893,315 @@ async fn short_ttl_pipeline_durably_activates_once() {
 }
 
 #[tokio::test]
-async fn adaptive_requires_observed_idle_reuse_then_never_recompacts_active_lineage() {
+async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground_request() {
     let store = Store::memory_with_key([118; 32]);
-    let (proxy, upstream, sessions) = pipeline_with(
+    let (proxy, upstream, _sessions) = pipeline_with(
         short_ttl_config(),
         store.clone(),
         vec![
-            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
-            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
-            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
-            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[{"type":"compaction","encrypted_content":"observed-reuse"}],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
-            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
-            Fixture { status: StatusCode::OK, headers: vec![], chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec()], delay: Duration::ZERO },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1,"input_tokens_details":{"cached_tokens":4352}}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2100,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[{"type":"message","content":"unchanged"}],"usage":{"input_tokens":2200,"output_tokens":2}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
         ],
     )
     .await;
 
-    // Every early boundary is a short-horizon reject: no checkpoint request
-    // is sent until prior, provider-accounted post-idle resumes repay it.
-    for _ in 0..3 {
-        assert_eq!(
-            post(
-                &proxy,
-                "/v1/responses",
-                "observed-reuse",
-                long_responses_request()
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    eventually_events(&store, 6).await;
-    assert_eq!(
-        upstream.seen.lock().await.len(),
-        4,
-        "three observed foreground resumes then one amortizing checkpoint"
-    );
+    let first = long_responses_request();
+    let second = extended_long_responses_request("cache burst");
+    let mut third_value: serde_json::Value = serde_json::from_slice(&second).unwrap();
+    third_value["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role":"user","content":"native compaction"}));
+    let third = serde_json::to_vec(&third_value).unwrap();
 
     assert_eq!(
-        post(
-            &proxy,
-            "/v1/responses",
-            "observed-reuse",
-            extended_long_responses_request("after checkpoint"),
-        )
-        .await
-        .status(),
+        post(&proxy, "/v1/responses", "adaptive-wire", first)
+            .await
+            .status(),
         StatusCode::OK
     );
-    eventually_checkpoint(&sessions, "observed-reuse").await;
-    eventually_seen(&upstream, 5).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
-        upstream.seen.lock().await.len(),
-        5,
-        "an active checkpoint may serve the lineage but adaptive must not make another one"
+        post(&proxy, "/v1/responses", "adaptive-wire", second)
+            .await
+            .status(),
+        StatusCode::OK
     );
+    let response = post(&proxy, "/v1/responses", "adaptive-wire", third).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let client_bytes = response.bytes().await.unwrap();
+    assert_eq!(
+        client_bytes.as_ref(),
+        br#"{"output":[{"type":"message","content":"unchanged"}],"usage":{"input_tokens":2200,"output_tokens":2}}"#,
+        "native compaction must not rewrite the provider response"
+    );
+
+    eventually_seen(&upstream, 3).await;
+    eventually_events(&store, 3).await;
+    let seen = upstream.seen.lock().await.clone();
+    assert_eq!(
+        seen.len(),
+        3,
+        "adaptive must use only the three foreground requests"
+    );
+    assert_eq!(seen[0], long_responses_request());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&seen[1]).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&extended_long_responses_request(
+            "cache burst"
+        ))
+        .unwrap()
+    );
+    let injected: serde_json::Value = serde_json::from_slice(&seen[2]).unwrap();
+    let context_management = injected["context_management"]
+        .as_array()
+        .expect("native compaction context_management array");
+    assert_eq!(context_management.len(), 1);
+    assert_eq!(context_management[0]["type"], "compaction");
+    assert!(context_management[0]["compact_threshold"].as_u64().unwrap() > 0);
+    assert_eq!(
+        injected["input"], third_value["input"],
+        "native compaction must preserve the genuine client transcript"
+    );
+    let paths = upstream.paths.lock().await.clone();
+    assert_eq!(paths, vec!["/v1/responses".to_owned(); 3]);
+
     let report = store.stats(StatsFilter::default()).unwrap();
-    assert!(report.background_outcomes.iter().any(|outcome| {
-        outcome.event_kind == "checkpoint" && outcome.outcome == "active_checkpoint_skip"
-    }));
+    assert_eq!(report.event_count, 3);
+    assert_eq!(report.provider_reported_cache_read_tokens, 4352);
+    assert!(report.background_outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn adaptive_missing_cache_counter_does_not_inject_native_compaction() {
+    let store = Store::memory_with_key([119; 32]);
+    let (proxy, upstream, _sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1,"input_tokens_details":{"cached_tokens":7}}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2100,"output_tokens":1}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2200,"output_tokens":1}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    let first = long_responses_request();
+    let second = extended_long_responses_request("missing cache counter");
+    let mut third_value: serde_json::Value = serde_json::from_slice(&second).unwrap();
+    third_value["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role":"user","content":"next"}));
+    let third = serde_json::to_vec(&third_value).unwrap();
+
+    for body in [first, second, third] {
+        assert_eq!(
+            post(&proxy, "/v1/responses", "missing-cache-counter", body)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    eventually_seen(&upstream, 3).await;
+    eventually_events(&store, 3).await;
+    let seen = upstream.seen.lock().await.clone();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&seen[2])
+            .unwrap()
+            .get("context_management")
+            .is_none(),
+        "a missing provider cache counter must not arm native compaction"
+    );
+    assert!(
+        upstream
+            .paths
+            .lock()
+            .await
+            .iter()
+            .all(|path| path == "/v1/responses")
+    );
+    assert!(
+        store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .background_outcomes
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn adaptive_zero_cache_without_prior_hit_does_not_inject_native_compaction() {
+    let store = Store::memory_with_key([120; 32]);
+    let (proxy, upstream, _sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        (0..3)
+            .map(|index| Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    format!(
+                        r#"{{"output":[],"usage":{{"input_tokens":{},"output_tokens":1,"input_tokens_details":{{"cached_tokens":0}}}}}}"#,
+                        2000 + index * 100
+                    )
+                    .into_bytes(),
+                ],
+                delay: Duration::ZERO,
+            })
+            .collect(),
+    )
+    .await;
+    let first = long_responses_request();
+    let second = extended_long_responses_request("zero without hit");
+    let mut third_value: serde_json::Value = serde_json::from_slice(&second).unwrap();
+    third_value["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role":"user","content":"next"}));
+    let third = serde_json::to_vec(&third_value).unwrap();
+
+    for body in [first, second, third] {
+        assert_eq!(
+            post(&proxy, "/v1/responses", "zero-without-hit", body)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    eventually_seen(&upstream, 3).await;
+    eventually_events(&store, 3).await;
+    let seen = upstream.seen.lock().await.clone();
+    assert!(
+        seen.iter().all(|body| {
+            serde_json::from_slice::<serde_json::Value>(body)
+                .unwrap()
+                .get("context_management")
+                .is_none()
+        }),
+        "an explicit zero cache read without a prior hit must not inject"
+    );
+    assert!(
+        store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .background_outcomes
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn adaptive_native_compaction_preserves_caller_context_management() {
+    let store = Store::memory_with_key([121; 32]);
+    let (proxy, upstream, _sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1,"input_tokens_details":{"cached_tokens":7}}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2100,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2200,"output_tokens":1}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    let first = long_responses_request();
+    let second = extended_long_responses_request("caller-owned arm");
+    let mut third_value: serde_json::Value = serde_json::from_slice(&second).unwrap();
+    third_value["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role":"user","content":"caller-owned"}));
+    third_value["context_management"] = serde_json::json!({
+        "mode": "caller-owned",
+        "compact_threshold": 99
+    });
+    let third = serde_json::to_vec(&third_value).unwrap();
+
+    assert_eq!(
+        post(&proxy, "/v1/responses", "caller-context", first)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&proxy, "/v1/responses", "caller-context", second)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&proxy, "/v1/responses", "caller-context", third.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&upstream, 3).await;
+    eventually_events(&store, 3).await;
+    let seen = upstream.seen.lock().await.clone();
+    assert_eq!(
+        seen[2], third,
+        "caller-owned context management must be forwarded unchanged"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&seen[2]).unwrap()["context_management"],
+        serde_json::json!({"mode":"caller-owned","compact_threshold":99})
+    );
+    assert!(
+        store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .background_outcomes
+            .is_empty()
+    );
 }
 
 #[tokio::test]
