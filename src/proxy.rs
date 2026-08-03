@@ -1256,33 +1256,31 @@ impl SseParser {
             if data == b"[DONE]" {
                 // Responses completion is proved only by response.completed.
                 self.terminal = matches!(self.provider, crate::model::ProviderKind::OpenAiChat);
-            } else {
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) {
-                    self.error |= is_provider_error(&value)
-                        || matches!(event_name, Some("error" | "response.failed"));
-                    let terminal = event_name == Some("response.completed")
-                        || match self.provider {
-                            crate::model::ProviderKind::AnthropicMessages => {
-                                value.get("type").and_then(serde_json::Value::as_str)
-                                    == Some("message_stop")
-                            }
-                            _ => {
-                                value.get("type").and_then(serde_json::Value::as_str)
-                                    == Some("response.completed")
-                            }
-                        };
-                    if terminal {
-                        self.terminal = true;
-                        if self.retain_terminal_body {
-                            // Background checkpoint extraction needs the
-                            // bounded terminal envelope. Foreground streams
-                            // retain only normalized usage counters.
-                            self.terminal_body = Some(value.clone());
+            } else if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) {
+                self.error |= is_provider_error(&value)
+                    || matches!(event_name, Some("error" | "response.failed"));
+                let terminal = event_name == Some("response.completed")
+                    || match self.provider {
+                        crate::model::ProviderKind::AnthropicMessages => {
+                            value.get("type").and_then(serde_json::Value::as_str)
+                                == Some("message_stop")
                         }
+                        _ => {
+                            value.get("type").and_then(serde_json::Value::as_str)
+                                == Some("response.completed")
+                        }
+                    };
+                if terminal {
+                    self.terminal = true;
+                    if self.retain_terminal_body {
+                        // Background checkpoint extraction needs the
+                        // bounded terminal envelope. Foreground streams
+                        // retain only normalized usage counters.
+                        self.terminal_body = Some(value.clone());
                     }
-                    if let Some(usage) = adapter(self.provider, false).usage_from_json(&value) {
-                        self.usage = Some(usage);
-                    }
+                }
+                if let Some(usage) = adapter(self.provider, false).usage_from_json(&value) {
+                    self.usage = Some(usage);
                 }
             }
             self.buffer.clear();
