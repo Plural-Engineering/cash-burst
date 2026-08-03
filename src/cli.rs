@@ -667,7 +667,12 @@ fn status(json: bool) -> i32 {
             && codex::validate_receipt(&r.codex).is_ok()
             && service::inspect_current(&r.service.binary).is_valid()
     });
-    let loopback = Config::load(None).ok().is_some_and(|c| loopback_health(&c));
+    let config = Config::load(None);
+    let loopback = config.as_ref().is_ok_and(loopback_health);
+    let compaction_policy = config
+        .as_ref()
+        .map(|c| c.compaction_policy.as_str())
+        .unwrap_or("invalid");
     output(
         json,
         if installed {
@@ -675,7 +680,7 @@ fn status(json: bool) -> i32 {
         } else {
             "Cash Burst is not installed."
         },
-        serde_json::json!({"schema_version":1,"installed":installed,"loopback_healthy":loopback}),
+        serde_json::json!({"schema_version":1,"installed":installed,"loopback_healthy":loopback,"compaction_policy":compaction_policy}),
         if installed && loopback {
             0
         } else {

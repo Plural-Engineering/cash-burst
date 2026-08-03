@@ -6,11 +6,13 @@ use std::{
     path::PathBuf,
 };
 
-/// Explicitly selects the compaction behaviour.  `KeepWarm` exists only for
-/// controlled comparisons: production defaults to `Adaptive` and must never
-/// synthesize traffic merely to preserve a provider cache.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Explicitly selects the compaction behaviour.  The default `None` policy is
+/// metrics-only: foreground requests are still proxied and accounted for, but
+/// the daemon does not synthesize paid provider traffic.  The other policies
+/// remain available for controlled, explicit experiments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CompactionPolicy {
+    #[default]
     None,
     KeepWarm,
     Always,
@@ -18,6 +20,15 @@ pub enum CompactionPolicy {
 }
 
 impl CompactionPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::KeepWarm => "keep_warm",
+            Self::Always => "always",
+            Self::Adaptive => "adaptive",
+        }
+    }
+
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "none" => Ok(Self::None),
@@ -196,7 +207,7 @@ impl Default for Config {
             upstream_request_timeout_secs: 120,
             upstream_connect_timeout_secs: 120,
             upstream_stream_idle_timeout_secs: 120,
-            compaction_policy: CompactionPolicy::Adaptive,
+            compaction_policy: CompactionPolicy::None,
             model_economics: BTreeMap::new(),
             openai_ttl_explicit: false,
             anthropic_ttl_explicit: false,
@@ -392,6 +403,13 @@ safety_margin_micro_usd = 1
             CompactionPolicy::Adaptive
         );
         assert!(CompactionPolicy::parse("warm").is_err());
+    }
+
+    #[test]
+    fn default_compaction_policy_is_metrics_only() {
+        let config = Config::default();
+        assert_eq!(config.compaction_policy, CompactionPolicy::None);
+        assert_eq!(config.compaction_policy.as_str(), "none");
     }
 }
 

@@ -239,6 +239,7 @@ fn isolated_cli_lifecycle_owns_and_restores_codex_config() {
     let status = fixture.output(&["--json", "status"]);
     assert_eq!(status.status.code(), Some(4));
     assert_eq!(json(&status)["loopback_healthy"], false);
+    assert_eq!(json(&status)["compaction_policy"], "none");
     let doctor = fixture.output(&["--json", "doctor"]);
     assert_eq!(doctor.status.code(), Some(4));
     assert_eq!(json(&doctor)["healthy"], false);

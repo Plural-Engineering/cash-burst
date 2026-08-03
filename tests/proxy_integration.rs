@@ -255,7 +255,11 @@ safety_margin_micro_usd=0
 "#,
     )
     .unwrap();
-    Config::load(Some(&path)).unwrap()
+    let mut config = Config::load(Some(&path)).unwrap();
+    // This fixture exercises adaptive scheduling explicitly.  Production
+    // defaults are metrics-only and must not be inferred by the test helper.
+    config.compaction_policy = CompactionPolicy::Adaptive;
+    config
 }
 
 fn rejected_hurdle_config() -> Config {
@@ -1171,6 +1175,42 @@ data: {"response":{"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_de
     eventually_seen(&upstream, 2).await;
     eventually_checkpoint(&sessions, "always").await;
     eventually_events(&always_store, 2).await;
+}
+
+#[tokio::test]
+async fn default_policy_records_foreground_metrics_without_background_traffic() {
+    let store = Store::memory_with_key([117; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        Config::default(),
+        store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![
+                br#"{"output":[],"usage":{"input_tokens":17,"output_tokens":2}}"#.to_vec(),
+            ],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+
+    assert_eq!(
+        post(
+            &proxy,
+            "/v1/responses",
+            "default-policy",
+            long_responses_request(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_events(&store, 1).await;
+    assert_eq!(upstream.seen.lock().await.len(), 1);
+    assert!(sessions.checkpoint("default-policy").await.is_none());
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.provider_reported_input_tokens, 17);
+    assert!(report.background_outcomes.is_empty());
 }
 
 #[tokio::test]
