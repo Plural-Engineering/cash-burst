@@ -1,84 +1,150 @@
 {
-  "schema_version": 7,
+  "schema_version": 8,
   "registered_before_outcomes": true,
-  "registration_note": "Schema 7 is registered before any schema-7 provider outcome. It replaces invalid schema-6 live attempts: proxy completion preceded Codex outer-turn completion by over 100 seconds, so relay elapsed time could not identify user idle. Schema 7 admits cache-burst boundaries only from the pinned BFCL driver after an official user turn completed and its registered idle/settle wait elapsed. The relay-induced prompt-prefix change remains a controlled cache-burst fault, never a natural provider TTL claim.",
-  "invalidated_prior_attempts": ["20260729T-adaptive-v6-pilot-r0", "20260729T-adaptive-v6-pilot-r0-anchorfix"],
-  "primary_question": "Under a provider-verified controlled cache burst after registered user idle, can adaptive compaction preserve the exact official result and lower all provider-charged traffic versus none only when sufficient remaining official horizon amortizes one checkpoint?",
+  "registration_note": "Schema 8 is preregistered before any schema-8 provider outcome. It narrows the proof to the pinned BFCL V4 multi_turn_long_context task 109 and replaces prior schema-6/7 evidence: schema 6 measured an invalid relay clock, while schema 7 was a partial two-horizon pilot and is not evidence for this task. The controlled marker remains a cache-burst fault injection, never a natural provider TTL claim.",
+  "invalidated_prior_attempts": [
+    "20260729T-adaptive-v6-pilot-r0",
+    "20260729T-adaptive-v6-pilot-r0-anchorfix",
+    "20260729T-adaptive-v7-pilot-r0",
+    "20260729T-native-semantic-lineage-activation",
+    "20260729T-native-semantic-lineage-activation-final",
+    "20260729T-native-semantic-lineage-activation-retry"
+  ],
+  "invalidated_prior_evidence": [
+    {
+      "schema_version": 6,
+      "status": "invalid",
+      "reason": "proxy completion preceded the Codex outer-turn boundary; elapsed time did not establish user idle"
+    },
+    {
+      "schema_version": 7,
+      "status": "partial",
+      "reason": "different short/base tasks and incomplete paired blocks; excluded from schema-8 counts and decisions"
+    }
+  ],
+  "primary_question": "Under a provider-verified controlled cache burst after six registered user-idle boundaries, can adaptive compaction preserve the exact official BFCL long-context score and lower total provider-charged traffic than none when one checkpoint is amortized over the remaining horizon?",
   "model": "gpt-5.6-terra",
-  "conditions": [{
-    "name": "forced_cache_burst",
-    "description": "A no-log loopback relay after Cash Burst changes its same-size inert provider-visible instructions marker only on the first ordinary user resume after an authenticated explicit boundary emitted by the pinned BFCL driver. It is a controlled fault, not natural cache expiration."
-  }],
+  "conditions": [
+    {
+      "name": "forced_cache_burst",
+      "description": "A no-log loopback relay after Cash Burst changes its same-size inert provider-visible instructions marker only on the first ordinary user resume after an authenticated explicit boundary emitted by the pinned BFCL driver. It is a controlled fault, not natural cache expiration."
+    }
+  ],
   "policies": ["none", "adaptive"],
   "primary_policies": ["adaptive"],
   "repetitions": 3,
   "seeds": [17, 42, 73],
   "policy_latin_square": [["none", "adaptive"], ["adaptive", "none"]],
   "condition_order_by_repeat": [["forced_cache_burst"], ["forced_cache_burst"], ["forced_cache_burst"]],
-  "registered_trajectory_count": 12,
+  "registered_trajectory_count": 6,
   "paired_block": ["suite", "repeat", "condition"],
+  "pilot_selection": {
+    "flag": "--adaptive-pilot",
+    "suite": "bfcl_v4_multi_turn_long_context",
+    "task_selector": "multi_turn_long_context/multi_turn_long_context_109",
+    "policies": ["none", "adaptive"],
+    "requires_exactly_one_repeat_index": true,
+    "selected_trajectories": 2,
+    "first_live_spend_is_decisive": "only this one none/adaptive long-context pair is selected; no base/short task is included"
+  },
   "idle_mechanism": {
     "idle_seconds": 61,
     "cash_burst_ttl_seconds": 60,
     "cash_burst_safety_margin_seconds": 1,
     "background_settle_seconds": 60,
     "upstream_timeout_seconds": 180,
-    "idle_clock_anchor": "authenticated pinned-driver outer-turn boundary after registered idle and settle waits; relay elapsed time is not user intent",
+    "idle_clock_anchor": "authenticated pinned-driver outer-turn boundary after the registered idle and checkpoint-settle waits; relay elapsed time is not user intent",
     "label": "accelerated Cash Burst scheduler plus explicit registered-user-idle control fault; not a claim about provider cache TTL"
   },
   "explicit_boundary_control": {
     "transport": "per-trajectory random loopback endpoint plus bounded random secret; neither is retained in evidence",
-    "admission": "only the pinned BFCL driver signals after an official user turn and the registered idle and checkpoint-settle waits",
-    "expected_signals": {"bfcl_v4_multi_turn_short": 3, "bfcl_v4_multi_turn_long": 6},
-    "relay_rule": "ordinary foreground resumes consume exactly one pending valid boundary; background checkpoint and keep-warm traffic cannot consume it; malformed, replayed, or out-of-order signals fail closed"
+    "admission": "only the pinned BFCL driver signals after each completed official user turn and the registered idle and checkpoint-settle waits",
+    "expected_signals": {"bfcl_v4_multi_turn_long_context": 6},
+    "expected_boundary_sequences": [1, 2, 3, 4, 5, 6],
+    "relay_rule": "ordinary foreground resumes consume exactly one pending valid boundary; background checkpoint traffic cannot consume it; malformed, replayed, or out-of-order signals fail closed"
   },
   "controlled_cache_burst": {
     "location": "loopback relay after Cash Burst and before the authenticated provider endpoint",
     "marker": "fixed-size inert HTML comment plus an ignore directive at the beginning of instructions",
-    "all_policy_overhead": "every relayed request carries one same-length marker and all provider-reported marker traffic remains charged",
+    "all_policy_overhead": "every relayed request carries one same-length marker and all provider-reported marker and checkpoint traffic remains charged",
     "burst_policies": ["none", "adaptive"],
-    "fail_closed_provider_gate": "every burst-policy ordinary resume may not grow cache reads above its session initial platform-prefix floor"
+    "fail_closed_provider_gate": "every burst-policy ordinary resume may not grow cache reads above its session initial platform-prefix floor",
+    "scope_statement": "controlled marker proves cache-burst behavior only; it does not establish natural provider TTL expiry"
   },
   "primary_cost": {
     "raw_tokens": "sum(provider_event.input_tokens + provider_event.output_tokens) across every successful foreground and background event",
-    "charged_cost": "exact integer nano-USD from provider-reported input, output, cache-read, and cache-write subsets; no marker or checkpoint traffic is subtracted",
-    "failure_rule": "missing metrics, unknown prices, any failed provider event other than an economic_reject, failed cleanup, or a burst-policy cache-read growth above its session floor makes a trajectory incomplete"
+    "charged_cost": "exact integer nano-USD from provider-reported input, output, cache-read, and cache-write subsets across foreground requests and checkpoints; no marker or checkpoint traffic is subtracted",
+    "includes_checkpoint": true,
+    "failure_rule": "missing metrics or provider counters, unknown prices, any failed provider event other than an economic_reject, failed cleanup, or a burst-policy cache-read growth above its session floor makes a trajectory incomplete"
   },
   "prices_nano_usd_per_token": {
-    "openai:gpt-5.6-terra": {"input": 2500, "output": 15000, "cache_read": 250, "cache_write": 3125, "input_includes_cache_subsets": true, "source_version": "openai-gpt-5.6-2026-07-29"}
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true,
+      "source_version": "openai-gpt-5.6-2026-07-29"
+    }
   },
   "adaptive_checkpoint_bounds": {
-    "bfcl_v4_multi_turn_short": {"successful_checkpoints": 0, "rationale": "the four-turn schema-5 control lost after one checkpoint; adaptive must reject it"},
-    "bfcl_v4_multi_turn_long": {"successful_checkpoints_at_most": 1, "rationale": "one checkpoint is the maximum permitted amortization investment across the confirmed seven-turn official task"}
+    "bfcl_v4_multi_turn_long_context": {
+      "successful_checkpoints_at_most": 1,
+      "successful_checkpoint_event_kind": "checkpoint",
+      "rationale": "one provider checkpoint is the preregistered amortization investment for the seven-turn task"
+    }
   },
   "analysis": {
-    "paired_bootstrap_seed": 20260729,
+    "paired_bootstrap_seed": 20260803,
     "paired_bootstrap_samples": 20000,
     "confidence_level": 0.9,
     "success_noninferiority_margin": 0,
-    "required_complete_pairs_per_condition_policy": 6,
-    "decision_rule": "Adaptive is supported only if all six paired blocks complete, each pair has the same official boolean success and official score, all relay/accounting/cleanup gates pass, the short task has zero successful checkpoints, the long task has at most one successful checkpoint, and aggregate adaptive provider-charged cost is strictly lower than paired none. This narrow controlled-fault result does not prove natural TTL behavior or global optimality."
+    "required_complete_pairs_per_condition_policy": 3,
+    "required_successful_checkpoint_repeats": 2,
+    "required_matching_score_pairs": 2,
+    "decision_rule": "Adaptive is supported only if all three registered long-context none/adaptive pairs complete with every fail-closed proof gate, every pair has exact official boolean success and exact official score parity, adaptive has at most one successful checkpoint per trajectory and successful checkpoints in at least two of three repeats, aggregate adaptive provider-charged cost including checkpoints is strictly lower than paired none, and at least two individual pairs satisfy score parity and lower adaptive cost. Otherwise the result is rejected or inconclusive, never generalized beyond this controlled fault."
   },
   "suites": [
     {
-      "name": "bfcl_v4_multi_turn_short",
+      "name": "bfcl_v4_multi_turn_long_context",
       "source_suite": "bfcl_v4_multi_turn",
       "official_repository": "https://github.com/ShishirPatil/gorilla.git",
       "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
       "release": "bfcl-eval 2026.3.23",
-      "task_selector": "multi_turn_base/multi_turn_base_1",
-      "expected_turn_count": 4,
-      "official_scorer": "bfcl_eval multi_turn_checker"
-    },
-    {
-      "name": "bfcl_v4_multi_turn_long",
-      "source_suite": "bfcl_v4_multi_turn",
-      "official_repository": "https://github.com/ShishirPatil/gorilla.git",
-      "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
-      "release": "bfcl-eval 2026.3.23",
-      "task_selector": "multi_turn_base/multi_turn_base_131",
+      "task_category": "multi_turn_long_context",
+      "task_selector": "multi_turn_long_context/multi_turn_long_context_109",
       "expected_turn_count": 7,
-      "official_scorer": "bfcl_eval multi_turn_checker"
+      "ground_truth_call_count": 7,
+      "expected_boundary_count": 6,
+      "long_context": true,
+      "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+      "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a",
+      "dataset": {
+        "path": "bfcl_eval/data/BFCL_v4_multi_turn_long_context.json",
+        "sha256": "78c3268c5cc8e97c0f4ec6c811b3b9a2bba14323b1830b7a874b06d822749324"
+      },
+      "ground_truth": {
+        "path": "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_long_context.json",
+        "sha256": "e82aa0e839c39d23c64a05834f7ae024d7c9738ec21738ecee78dc876e3d0d18"
+      },
+      "task_canonical_sha256": "d7d66016af3e62698cce6d276e54f2b4c577d270e6bd7116b7075badb1f5ce62",
+      "ground_truth_canonical_sha256": "6b0271f0d5b9a26011d19bd5118ac209c91e190a5bdeca4fd531eae21f713a38",
+      "function_docs": {
+        "posting_api.json": "87f9fc404a06e4107d7c366f1399c596440e84c16cb119faf374b2f532d86e8b",
+        "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d"
+      },
+      "executor_semantics": {
+        "function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call",
+        "argument": "long_context",
+        "value": true,
+        "state_scope": "initial_config is deep-copied on first instance and reused across official turns"
+      },
+      "history_probe": {
+        "older_than_final_turns": 2,
+        "serialized_bytes_approximate": 49166,
+        "comparison_selector": "multi_turn_base/multi_turn_base_131",
+        "comparison_statement": "materially more removable history than the prior seven-turn base task"
+      }
     }
   ]
 }

@@ -33,8 +33,9 @@ HOST_CODEX_HOME = Path("/Users/tusharchopra/.codex")
 CODEX_BIN = Path("/opt/homebrew/bin/codex")
 LABEL = "com.cash-burst.daemon"
 UPSTREAM_CODEX = "https://chatgpt.com/backend-api/codex"
-POLICIES = ("none", "keep_warm", "always", "adaptive")
-CONDITIONS = ("natural_cache", "forced_cache_burst")
+CURRENT_SCHEMA_VERSION = 8
+POLICIES = ("none", "adaptive")
+CONDITIONS = ("forced_cache_burst",)
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
 
@@ -669,8 +670,7 @@ def run_adapter(
     if suite in {
         "terminal_bench_harbor",
         "browsergym_miniwob",
-        "bfcl_v4_multi_turn_short",
-        "bfcl_v4_multi_turn_long",
+        "bfcl_v4_multi_turn_long_context",
     }:
         control_dir = runtime_dir.parent / "adapter-control"
         control_dir.mkdir(parents=True, exist_ok=True)
@@ -777,6 +777,11 @@ def source_proof(
         elif suite.startswith("bfcl_v4_multi_turn_"):
             provenance = json.loads((artifact_dir / "provenance.json").read_text())
             source = provenance["source"]
+            installed = provenance["installed"]
+            expected_category = plan.get("task_category")
+            dataset_hash = plan.get("dataset", {}).get("sha256")
+            truth_hash = plan.get("ground_truth", {}).get("sha256")
+            expected_function_docs = plan.get("function_docs", {})
             proof.update(
                 {
                     "resolved_revision": source["revision"],
@@ -784,10 +789,35 @@ def source_proof(
                         source["revision"] == expected
                         and provenance.get("task_selector")
                         == plan["task_selector"]
+                        and provenance.get("category") == expected_category
+                        and provenance.get("long_context") is True
+                        and provenance.get("official_scorer") == plan["official_scorer"]
+                        and provenance.get("wheel_sha256") == plan.get("wheel_sha256")
+                        and source.get("file_hashes") == installed.get("file_hashes")
+                        and source.get("file_hashes", {}).get("dataset") == dataset_hash
+                        and source.get("file_hashes", {}).get("ground_truth") == truth_hash
+                        and provenance.get("function_doc_hashes") == expected_function_docs
+                        and provenance.get("source_function_doc_hashes")
+                        == expected_function_docs
+                        and provenance.get("installed_function_doc_hashes")
+                        == expected_function_docs
+                        and provenance.get("task_canonical_sha256")
+                        == plan.get("task_canonical_sha256")
+                        and provenance.get("ground_truth_canonical_sha256")
+                        == plan.get("ground_truth_canonical_sha256")
+                        and provenance.get("turn_count") == plan.get("expected_turn_count")
+                        and provenance.get("ground_truth_call_count")
+                        == plan.get("ground_truth_call_count")
+                        and provenance.get("executor_semantics")
+                        == plan.get("executor_semantics")
+                        and installed.get("wheel_sha256")
+                        == plan.get("wheel_sha256")
                         and provenance.get("provider_turn_count", 0)
                         >= plan["expected_turn_count"]
                         and len(provenance.get("observed_idle_seconds", []))
                         == plan["expected_turn_count"]
+                        and provenance.get("boundary_signal_count")
+                        == plan.get("expected_boundary_count")
                     ),
                 }
             )
@@ -821,8 +851,7 @@ def expected_provider_sessions(
     if suite in {
         "terminal_bench_harbor",
         "browsergym_miniwob",
-        "bfcl_v4_multi_turn_short",
-        "bfcl_v4_multi_turn_long",
+        "bfcl_v4_multi_turn_long_context",
     }:
         return 1 if isinstance(result.get("official_success"), bool) else None
     if suite == "tau2_mock":
@@ -1015,6 +1044,7 @@ def registered_plan(preregistration: dict[str, Any]) -> list[dict[str, Any]]:
                     trajectory_id = f"{suite['name']}.r{repeat}.{condition}.{policy}"
                     plan.append(
                         {
+                            "campaign_schema_version": preregistration["schema_version"],
                             "trajectory_id": trajectory_id,
                             "suite": suite["name"],
                             "suite_index": suite_index,
@@ -1027,6 +1057,19 @@ def registered_plan(preregistration: dict[str, Any]) -> list[dict[str, Any]]:
                             "task_selector": suite["task_selector"],
                             "official_scorer": suite["official_scorer"],
                             "expected_turn_count": suite.get("expected_turn_count"),
+                            "ground_truth_call_count": suite.get("ground_truth_call_count"),
+                            "expected_boundary_count": suite.get("expected_boundary_count"),
+                            "task_category": suite.get("task_category"),
+                            "long_context": suite.get("long_context"),
+                            "dataset": suite.get("dataset"),
+                            "ground_truth": suite.get("ground_truth"),
+                            "task_canonical_sha256": suite.get("task_canonical_sha256"),
+                            "ground_truth_canonical_sha256": suite.get(
+                                "ground_truth_canonical_sha256"
+                            ),
+                            "function_docs": suite.get("function_docs"),
+                            "wheel_sha256": suite.get("wheel_sha256"),
+                            "executor_semantics": suite.get("executor_semantics"),
                         }
                     )
     if len(plan) != preregistration["registered_trajectory_count"]:
@@ -1037,9 +1080,22 @@ def registered_plan(preregistration: dict[str, Any]) -> list[dict[str, Any]]:
 def verify_registration(
     preregistration: dict[str, Any], source_lock: dict[str, Any]
 ) -> None:
+    if preregistration.get("schema_version") != CURRENT_SCHEMA_VERSION:
+        raise ValueError("agentic campaign must use preregistration schema 8")
+    if len(preregistration.get("suites", [])) != 1:
+        raise ValueError("schema-8 proof must register exactly one BFCL task")
+    prior = {
+        item.get("schema_version"): item.get("status")
+        for item in preregistration.get("invalidated_prior_evidence", [])
+        if isinstance(item, dict)
+    }
+    if prior.get(6) != "invalid" or prior.get(7) != "partial":
+        raise ValueError("schema-6/7 evidence invalidation is incomplete")
     if preregistration.get("registered_before_outcomes") is not True:
         raise ValueError("campaign was not registered before outcomes")
     sources = {source["suite"]: source for source in source_lock["sources"]}
+    if source_lock.get("schema_version") < 4:
+        raise ValueError("BFCL source lock is too old for schema 8")
     for suite in preregistration["suites"]:
         source = sources.get(suite.get("source_suite", suite["name"]))
         if source is None or (
@@ -1052,13 +1108,59 @@ def verify_registration(
             suite["release"],
         ):
             raise ValueError(f"source lock mismatch for {suite['name']}")
+        if suite.get("task_category") != "multi_turn_long_context":
+            raise ValueError(f"{suite['name']}: wrong registered BFCL category")
+        if suite.get("task_selector") != "multi_turn_long_context/multi_turn_long_context_109":
+            raise ValueError(f"{suite['name']}: wrong registered BFCL task")
+        if suite.get("long_context") is not True:
+            raise ValueError(f"{suite['name']}: long_context metadata is not true")
+        task_lock = source.get("registered_tasks", {}).get(suite["task_selector"])
+        if not isinstance(task_lock, dict):
+            raise ValueError(f"{suite['name']}: exact task is absent from source lock")
+        for field in (
+            "category",
+            "dataset",
+            "ground_truth",
+            "task_canonical_sha256",
+            "ground_truth_canonical_sha256",
+            "function_docs",
+            "long_context",
+            "turn_count",
+            "ground_truth_call_count",
+            "expected_boundary_count",
+            "official_scorer",
+            "executor_semantics",
+        ):
+            suite_field = {
+                "category": "task_category",
+                "turn_count": "expected_turn_count",
+            }.get(field, field)
+            if task_lock.get(field) != suite.get(suite_field):
+                raise ValueError(f"{suite['name']}: source lock {field} mismatch")
+        if source.get("wheel", {}).get("sha256") != suite.get("wheel_sha256"):
+            raise ValueError(f"{suite['name']}: official wheel pin mismatch")
     bfcl = sources["bfcl_v4_multi_turn"]["commit"]
     if bfcl != "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8":
         raise ValueError("BFCL V4 Gorilla commit is not the registered official pin")
-    if not set(preregistration["policies"]).issubset(POLICIES) or "none" not in preregistration["policies"]:
+    if preregistration.get("policies") != ["none", "adaptive"]:
         raise ValueError("policy registration is not a supported paired subset")
-    if not {item["name"] for item in preregistration["conditions"]}.issubset(CONDITIONS):
+    if [item["name"] for item in preregistration["conditions"]] != ["forced_cache_burst"]:
         raise ValueError("condition registration is not a supported subset")
+    if preregistration.get("repetitions") != 3 or preregistration.get("registered_trajectory_count") != 6:
+        raise ValueError("schema-8 campaign must register exactly three paired repeats")
+    boundary = preregistration.get("explicit_boundary_control", {})
+    if boundary.get("expected_signals") != {"bfcl_v4_multi_turn_long_context": 6}:
+        raise ValueError("schema-8 campaign must register exactly six idle boundaries")
+    if boundary.get("expected_boundary_sequences") != [1, 2, 3, 4, 5, 6]:
+        raise ValueError("schema-8 boundary sequence registration drifted")
+    pilot = preregistration.get("pilot_selection", {})
+    if (
+        pilot.get("suite") != "bfcl_v4_multi_turn_long_context"
+        or pilot.get("task_selector") != "multi_turn_long_context/multi_turn_long_context_109"
+        or pilot.get("policies") != ["none", "adaptive"]
+        or pilot.get("selected_trajectories") != 2
+    ):
+        raise ValueError("schema-8 pilot is not the one long-context pair")
 
 
 def _percentile(values: list[float], probability: float) -> float:
@@ -1134,8 +1236,15 @@ def paired_bootstrap(
 
 def record_complete(record: dict[str, Any]) -> bool:
     return bool(
+        record.get("campaign_schema_version") == CURRENT_SCHEMA_VERSION
+        and
         record.get("status") == "completed_official"
         and isinstance(record.get("official_success"), bool)
+        and isinstance(record.get("official_score"), (bool, int, float))
+        and record.get("suite") == "bfcl_v4_multi_turn_long_context"
+        and record.get("task_category") == "multi_turn_long_context"
+        and record.get("long_context") is True
+        and record.get("expected_boundary_count") == 6
         and record.get("source_proof", {}).get("matches") is True
         and record.get("provider_metrics", {}).get("complete_for_accounting") is True
         and record.get("cleanup", {}).get("complete") is True
@@ -1268,6 +1377,26 @@ def analyze(
                 "charged_cost_ratio": (
                     policy_cost / base_cost if base_cost > 0 else None
                 ),
+                "exact_score_parity_pairs": sum(
+                    baseline.get("official_score") == treatment.get("official_score")
+                    for baseline, treatment in pairs
+                ),
+                "lower_cost_pairs": sum(
+                    int(treatment["provider_metrics"]["charged_cost_nano_usd"])
+                    < int(baseline["provider_metrics"]["charged_cost_nano_usd"])
+                    for baseline, treatment in pairs
+                ),
+                "adaptive_successful_checkpoint_repeats": sum(
+                    sum(
+                        event.get("event_kind") == "checkpoint"
+                        and event.get("outcome") == "success"
+                        for event in treatment.get("provider_metrics", {}).get(
+                            "events", []
+                        )
+                    )
+                    == 1
+                    for _, treatment in pairs
+                ),
                 "suite_breakdowns": suite_breakdowns(pairs),
                 "registered_primary": policy in preregistration["primary_policies"],
                 "support": "INCONCLUSIVE",
@@ -1293,6 +1422,13 @@ def analyze(
                     if comparison["registered_primary"]
                     and success_lower >= analysis["success_noninferiority_margin"]
                     and cost_upper < 1
+                    and policy_cost < base_cost
+                    and comparison["exact_score_parity_pairs"]
+                    >= analysis["required_matching_score_pairs"]
+                    and comparison["lower_cost_pairs"]
+                    >= analysis["required_matching_score_pairs"]
+                    and comparison["adaptive_successful_checkpoint_repeats"]
+                    >= analysis["required_successful_checkpoint_repeats"]
                     else "NOT_SUPPORTED_FOR_REGISTERED_PILOT"
                 )
             comparisons.append(comparison)
@@ -1507,9 +1643,14 @@ def selected_plan(
             item
             for item in plan
             if item["condition"] == "forced_cache_burst"
+            and item["suite"] == "bfcl_v4_multi_turn_long_context"
             and item["policy"] in {"none", "adaptive"}
             and item["repeat"] in args.repeat_index
         ]
+        if len(selected) != 2 or {
+            item["policy"] for item in selected
+        } != {"none", "adaptive"}:
+            raise SystemExit("pilot selection drifted from the one registered long-context pair")
         return selected
     selected = [
         item
@@ -1537,8 +1678,7 @@ def main() -> int:
             "tau2_mock",
             "terminal_bench_harbor",
             "browsergym_miniwob",
-            "bfcl_v4_multi_turn_short",
-            "bfcl_v4_multi_turn_long",
+            "bfcl_v4_multi_turn_long_context",
         ),
     )
     parser.add_argument("--condition", action="append", choices=CONDITIONS)
@@ -1549,7 +1689,7 @@ def main() -> int:
     parser.add_argument(
         "--adaptive-pilot",
         action="store_true",
-        help="run the preregistered none/adaptive pair for both BFCL horizons at --repeat-index",
+        help="run only the preregistered none/adaptive long-context pair at --repeat-index",
     )
     parser.add_argument(
         "--smoke",
@@ -1596,6 +1736,7 @@ def main() -> int:
 
     provenance = {
         "schema_version": 3,
+        "campaign_schema_version": preregistration["schema_version"],
         "run_id": args.run_id,
         "started_at_unix": time.time(),
         "execute": args.execute,

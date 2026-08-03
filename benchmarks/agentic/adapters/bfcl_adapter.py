@@ -19,6 +19,7 @@ from .bfcl.protocol import (
     BFCL_WHEEL,
     BFCL_WHEEL_SHA256,
     BFCL_WHEEL_URL,
+    LEGACY_TASK_SELECTOR,
     OFFICIAL_SCORER,
     SOURCE_FILES,
     SOURCE_REVISION,
@@ -29,6 +30,7 @@ from .bfcl.protocol import (
     ProtocolError,
     scrub,
     sha256_file,
+    source_files_for_task,
     validate_endpoint,
     validate_idle_seconds,
     verify_official_payloads,
@@ -150,7 +152,9 @@ def _download_verified_wheel(destination: Path) -> dict[str, Any]:
             partial.unlink()
 
 
-def _installed_provenance(python: Path) -> dict[str, Any]:
+def _installed_provenance(
+    python: Path, task_selector: str = LEGACY_TASK_SELECTOR
+) -> dict[str, Any]:
     script = (
         "import bfcl_eval,importlib.metadata as m,json,pathlib,platform;"
         "print(json.dumps({'package_root':str(pathlib.Path(bfcl_eval.__path__[0])),"
@@ -164,16 +168,20 @@ def _installed_provenance(python: Path) -> dict[str, Any]:
         raise AdapterError("isolated Python version does not match runtime pin")
     package_root = Path(value["package_root"])
     distribution_root = package_root.parent
-    verify_official_payloads(distribution_root)
+    verify_official_payloads(distribution_root, task_selector)
     value["distribution_root"] = str(distribution_root)
     value["file_hashes"] = {
         name: sha256_file(distribution_root / relative)
-        for name, (relative, _expected) in SOURCE_FILES.items()
+        for name, (relative, _expected) in source_files_for_task(task_selector).items()
     }
-    # Retain the v1 marker shape so the existing verified runtime remains usable.
-    value["file_hashes"]["function_docs"] = sha256_file(
-        distribution_root / LEGACY_DEFAULT_DOC
-    )
+    # Retain the v1 marker shape for old runtimes while recording exact docs
+    # for the selected task in new provenance.
+    if task_selector == LEGACY_TASK_SELECTOR:
+        value["file_hashes"]["function_docs"] = sha256_file(
+            distribution_root / LEGACY_DEFAULT_DOC
+        )
+    else:
+        value["task_selector"] = task_selector
     return value
 
 

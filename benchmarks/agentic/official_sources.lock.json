@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "sources": [
     {
       "suite": "tau2_mock",
@@ -36,6 +36,36 @@
         "package": "bfcl_eval",
         "version": "2026.3.23",
         "sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a"
+      },
+      "registered_tasks": {
+        "multi_turn_long_context/multi_turn_long_context_109": {
+          "category": "multi_turn_long_context",
+          "dataset": {
+            "path": "bfcl_eval/data/BFCL_v4_multi_turn_long_context.json",
+            "sha256": "78c3268c5cc8e97c0f4ec6c811b3b9a2bba14323b1830b7a874b06d822749324"
+          },
+          "ground_truth": {
+            "path": "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_long_context.json",
+            "sha256": "e82aa0e839c39d23c64a05834f7ae024d7c9738ec21738ecee78dc876e3d0d18"
+          },
+          "task_canonical_sha256": "d7d66016af3e62698cce6d276e54f2b4c577d270e6bd7116b7075badb1f5ce62",
+          "ground_truth_canonical_sha256": "6b0271f0d5b9a26011d19bd5118ac209c91e190a5bdeca4fd531eae21f713a38",
+          "function_docs": {
+            "posting_api.json": "87f9fc404a06e4107d7c366f1399c596440e84c16cb119faf374b2f532d86e8b",
+            "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d"
+          },
+          "long_context": true,
+          "turn_count": 7,
+          "ground_truth_call_count": 7,
+          "expected_boundary_count": 6,
+          "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+          "executor_semantics": {
+            "function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call",
+            "argument": "long_context",
+            "value": true,
+            "state_scope": "initial_config is deep-copied on first instance and reused across official turns"
+          }
+        }
       }
     }
   ]

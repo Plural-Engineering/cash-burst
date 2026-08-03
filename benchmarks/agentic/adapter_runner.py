@@ -30,8 +30,7 @@ def main() -> int:
         choices=(
             "terminal_bench_harbor",
             "browsergym_miniwob",
-            "bfcl_v4_multi_turn_short",
-            "bfcl_v4_multi_turn_long",
+            "bfcl_v4_multi_turn_long_context",
         ),
     )
     parser.add_argument("--request", required=True, type=Path)

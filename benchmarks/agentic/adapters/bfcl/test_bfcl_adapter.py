@@ -11,6 +11,7 @@ from adapters.bfcl.protocol import (
     SOURCE_REVISION,
     TASK_ID,
     TASK_SELECTOR,
+    LEGACY_TASK_SELECTOR,
     task_spec,
     ProtocolError,
     action_to_official_call,
@@ -54,12 +55,14 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(BFCL_RELEASE, "2026.3.23")
         self.assertRegex(SOURCE_REVISION, r"^[0-9a-f]{40}$")
         self.assertRegex(BFCL_WHEEL_SHA256, r"^[0-9a-f]{64}$")
-        self.assertEqual(TASK_ID, "multi_turn_base_1")
-        self.assertEqual(TASK_SELECTOR, "multi_turn_base/multi_turn_base_1")
-        long = task_spec("multi_turn_base/multi_turn_base_131")
-        self.assertEqual(long["task_id"], "multi_turn_base_131")
+        self.assertEqual(TASK_ID, "multi_turn_long_context_109")
+        self.assertEqual(TASK_SELECTOR, "multi_turn_long_context/multi_turn_long_context_109")
+        long = task_spec(TASK_SELECTOR)
+        self.assertEqual(long["task_id"], "multi_turn_long_context_109")
         self.assertEqual(long["turn_count"], 7)
-        self.assertEqual(long["classes"], ("MessageAPI", "TradingBot"))
+        self.assertEqual(long["classes"], ("TwitterAPI", "TradingBot"))
+        self.assertTrue(long["long_context"])
+        self.assertEqual(task_spec(LEGACY_TASK_SELECTOR)["long_context"], False)
         with self.assertRaises(ProtocolError):
             task_spec("multi_turn_base/not-registered")
 

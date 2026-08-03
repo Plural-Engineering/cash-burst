@@ -31,9 +31,43 @@ def validate_metrics(
     if not isinstance(events, list) or not events:
         errors.append(f"{trajectory_id}: provider ledger is empty")
         return
-    raw = sum(
-        int(event["input_tokens"]) + int(event["output_tokens"]) for event in events
+    required_event_fields = {
+        "provider",
+        "model",
+        "event_kind",
+        "outcome",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "charged_cost_nano_usd",
+    }
+    missing = sorted(
+        {
+            field
+            for event in events
+            if not isinstance(event, dict)
+            for field in required_event_fields
+        }
+        | {
+            field
+            for event in events
+            if isinstance(event, dict)
+            for field in required_event_fields
+            if field not in event
+        }
     )
+    if missing:
+        errors.append(f"{trajectory_id}: provider counters missing: {','.join(missing)}")
+        return
+    try:
+        raw = sum(
+            int(event["input_tokens"]) + int(event["output_tokens"])
+            for event in events
+        )
+    except (TypeError, ValueError):
+        errors.append(f"{trajectory_id}: provider token counters are malformed")
+        return
     if raw != metrics.get("raw_total_input_plus_output_tokens"):
         errors.append(f"{trajectory_id}: raw token total double-count or drift")
     for field in (
@@ -55,6 +89,26 @@ def validate_metrics(
     else:
         if charged != metrics.get("charged_cost_nano_usd"):
             errors.append(f"{trajectory_id}: charged cost total drift")
+        reported = sum(int(event["charged_cost_nano_usd"]) for event in events)
+        if reported != charged:
+            errors.append(f"{trajectory_id}: provider charged-cost counters drift")
+    for field in (
+        "foreground_event_count",
+        "background_event_count",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+    ):
+        if not isinstance(metrics.get(field), int) or metrics[field] < 0:
+            errors.append(f"{trajectory_id}: {field} is absent or invalid")
+    if isinstance(metrics.get("foreground_event_count"), int) and metrics[
+        "foreground_event_count"
+    ] != sum(event.get("event_kind") == "request" for event in events):
+        errors.append(f"{trajectory_id}: foreground provider event count drift")
+    if isinstance(metrics.get("background_event_count"), int) and metrics[
+        "background_event_count"
+    ] != sum(event.get("event_kind") != "request" for event in events):
+        errors.append(f"{trajectory_id}: background provider event count drift")
     if metrics.get("complete_for_accounting") is not True:
         errors.append(f"{trajectory_id}: accounting proof gate is incomplete")
 
@@ -85,33 +139,78 @@ def successful_checkpoints(record: dict[str, Any]) -> int:
 def validate_adaptive_pairs(
     records: list[dict[str, Any]], errors: list[str]
 ) -> None:
-    """Apply schema-6 hard gates only when a complete paired block is present."""
+    """Apply schema-8 paired cost, score, and checkpoint gates fail-closed."""
+    preregistration = json.loads((ROOT / "preregistration.json").read_text())
     pairs: dict[tuple[str, int, str], dict[str, dict[str, Any]]] = {}
     for record in records:
         key = (record.get("suite"), record.get("repeat"), record.get("condition"))
-        pairs.setdefault(key, {})[record.get("policy")] = record
+        policy = record.get("policy")
+        values = pairs.setdefault(key, {})
+        if policy in values:
+            errors.append(f"{key}: duplicate {policy} trajectory; retries are not admissible")
+            continue
+        values[policy] = record
+    expected_pairs = preregistration["analysis"][
+        "required_complete_pairs_per_condition_policy"
+    ]
     total_none = 0
     total_adaptive = 0
     complete_pair_count = 0
+    matching_score_pairs = 0
+    lower_cost_pairs = 0
+    checkpoint_repeats = 0
     for key, values in pairs.items():
         baseline, adaptive = values.get("none"), values.get("adaptive")
         if baseline is None or adaptive is None:
+            if values and any(
+                record.get("status") == "completed_official"
+                for record in values.values()
+            ):
+                errors.append(f"{key}: paired block is partial")
             continue
         complete_pair_count += 1
         if baseline.get("official_success") != adaptive.get("official_success"):
             errors.append(f"{key}: adaptive official success differs from none")
         if baseline.get("official_score") != adaptive.get("official_score"):
             errors.append(f"{key}: adaptive official score differs from none")
+        else:
+            matching_score_pairs += 1
+        baseline_checkpoints = successful_checkpoints(baseline)
+        adaptive_checkpoints = successful_checkpoints(adaptive)
+        if baseline_checkpoints != 0:
+            errors.append(f"{key}: none policy unexpectedly used a successful checkpoint")
+        bound = preregistration["adaptive_checkpoint_bounds"].get(key[0], {})
+        maximum = bound.get("successful_checkpoints_at_most")
+        if maximum is not None and adaptive_checkpoints > maximum:
+            errors.append(f"{key}: adaptive checkpoint count exceeds {maximum}")
+        if adaptive_checkpoints == 1:
+            checkpoint_repeats += 1
         total_none += int(
             baseline.get("provider_metrics", {}).get("charged_cost_nano_usd", 0)
         )
-        total_adaptive += int(
+        adaptive_cost = int(
             adaptive.get("provider_metrics", {}).get("charged_cost_nano_usd", 0)
         )
-    # A partial pilot is still intentionally non-decisive. Cost becomes a hard
-    # gate only once every registered pair has been observed.
-    if complete_pair_count == 6 and total_adaptive >= total_none:
-        errors.append("adaptive aggregate provider-charged cost is not lower than none")
+        total_adaptive += adaptive_cost
+        if adaptive_cost < int(
+            baseline.get("provider_metrics", {}).get("charged_cost_nano_usd", 0)
+        ):
+            lower_cost_pairs += 1
+    if complete_pair_count == expected_pairs:
+        if total_adaptive >= total_none:
+            errors.append("adaptive aggregate provider-charged cost is not lower than none")
+        if checkpoint_repeats < preregistration["analysis"][
+            "required_successful_checkpoint_repeats"
+        ]:
+            errors.append("adaptive successful checkpoint usage is below the preregistered repeat minimum")
+        if matching_score_pairs < preregistration["analysis"][
+            "required_matching_score_pairs"
+        ]:
+            errors.append("adaptive exact official-score parity lacks the preregistered majority")
+        if lower_cost_pairs < preregistration["analysis"][
+            "required_matching_score_pairs"
+        ]:
+            errors.append("adaptive lower-cost individual-pair majority is missing")
 
 
 def validate_explicit_boundary(
@@ -141,6 +240,9 @@ def main(run_root: Path) -> int:
     provenance = json.loads((run_root / "provenance.json").read_text())
     aggregate = json.loads((run_root / "aggregate.json").read_text())
     records = load_records(run_root / "trajectories.jsonl")
+
+    if provenance.get("campaign_schema_version") != preregistration["schema_version"]:
+        errors.append("campaign schema version drifted from preregistration")
 
     if provenance.get("preregistration_sha256") != campaign.sha256(
         ROOT / "preregistration.json"
@@ -182,6 +284,7 @@ def main(run_root: Path) -> int:
         if expected is None:
             continue
         for field in (
+            "campaign_schema_version",
             "suite",
             "repeat",
             "seed",
@@ -190,6 +293,9 @@ def main(run_root: Path) -> int:
             "revision",
             "task_selector",
             "official_scorer",
+            "expected_boundary_count",
+            "task_category",
+            "long_context",
         ):
             if record.get(field) != expected[field]:
                 errors.append(f"{trajectory_id}: registered {field} drift")
@@ -221,8 +327,19 @@ def main(run_root: Path) -> int:
             errors.append(f"{trajectory_id}: Harbor containers remained after cleanup")
         if record["suite"].startswith("bfcl_v4_multi_turn_"):
             result = record.get("adapter_result", {})
+            if result.get("official_success") != record.get("official_success"):
+                errors.append(f"{trajectory_id}: adapter boolean score drift")
+            if result.get("official_score") != record.get("official_score"):
+                errors.append(f"{trajectory_id}: adapter exact official score drift")
             if (
                 result.get("task_selector") != expected["task_selector"]
+                or result.get("category") != expected["task_category"]
+                or result.get("long_context") is not True
+                or result.get("turn_count") != expected["expected_turn_count"]
+                or result.get("ground_truth_call_count")
+                != expected["ground_truth_call_count"]
+                or result.get("executor_semantics")
+                != expected["executor_semantics"]
                 or result.get("provider_turn_count", 0) < expected["expected_turn_count"]
                 or len(result.get("observed_idle_seconds", []))
                 != expected["expected_turn_count"]
@@ -255,9 +372,7 @@ def main(run_root: Path) -> int:
                 )
             ledger = relay.get("ledger", {})
             if record["suite"].startswith("bfcl_v4_multi_turn_"):
-                expected_boundaries = preregistration["explicit_boundary_control"][
-                    "expected_signals"
-                ][record["suite"]]
+                expected_boundaries = expected["expected_boundary_count"]
                 validate_explicit_boundary(
                     relay, result, expected_boundaries, errors, trajectory_id
                 )
@@ -311,7 +426,9 @@ def main(run_root: Path) -> int:
                     )
         validate_artifact_tree(record, run_root, errors)
         if record["policy"] == "adaptive":
-            bounds = preregistration["adaptive_checkpoint_bounds"][record["suite"]]
+            bounds = preregistration["adaptive_checkpoint_bounds"].get(
+                record["suite"], {}
+            )
             observed = successful_checkpoints(record)
             exact = bounds.get("successful_checkpoints")
             maximum = bounds.get("successful_checkpoints_at_most")
@@ -319,6 +436,8 @@ def main(run_root: Path) -> int:
                 errors.append(f"{trajectory_id}: adaptive checkpoint count is not {exact}")
             if maximum is not None and observed > maximum:
                 errors.append(f"{trajectory_id}: adaptive checkpoint count exceeds {maximum}")
+            if not isinstance(record.get("official_score"), (bool, int, float)):
+                errors.append(f"{trajectory_id}: exact official score is missing")
 
     full_campaign = bool(
         execute

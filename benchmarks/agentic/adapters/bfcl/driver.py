@@ -23,12 +23,12 @@ from urllib.parse import urlsplit
 from protocol import (
     ACTION_SCHEMA,
     BFCL_RELEASE,
+    BFCL_WHEEL,
     BFCL_WHEEL_SHA256,
     OFFICIAL_SCORER,
-    SOURCE_FILES,
     SOURCE_REVISION,
     SOURCE_URL,
-    TEST_CATEGORY,
+    source_files_for_task,
     ProtocolError,
     action_to_official_call,
     scrub,
@@ -390,6 +390,7 @@ def _load_official(
     dict[str, Any],
     list[dict[str, Any]],
     dict[str, Any],
+    dict[str, Any],
 ]:
     import bfcl_eval
 
@@ -408,31 +409,63 @@ def _load_official(
         spec,
     ):
         raise DriverError("installed BFCL payloads differ from pinned Gorilla source")
+    source_files = source_files_for_task(task_selector)
+    source_file_hashes = {
+        name: sha256_file(source / relative)
+        for name, (relative, _expected) in source_files.items()
+    }
+    installed_file_hashes = {
+        name: sha256_file(installed / relative)
+        for name, (relative, _expected) in source_files.items()
+    }
+    source_function_doc_hashes = {
+        name: sha256_file(source / "bfcl_eval/data/multi_turn_func_doc" / name)
+        for name in spec["function_docs"]
+    }
+    installed_function_doc_hashes = {
+        name: sha256_file(installed / "bfcl_eval/data/multi_turn_func_doc" / name)
+        for name in spec["function_docs"]
+    }
+    runtime_root = source.parent.parent
+    wheel = runtime_root / BFCL_WHEEL
+    if not wheel.is_file() or sha256_file(wheel) != BFCL_WHEEL_SHA256:
+        raise DriverError("installed BFCL wheel is missing or does not match the pin")
     provenance = {
         "schema_version": 1,
         "source": {
             "url": SOURCE_URL,
             "revision": SOURCE_REVISION,
             "path": str(source),
-            "file_hashes": {
-                name: sha256_file(source / relative)
-                for name, (relative, _expected) in SOURCE_FILES.items()
-            },
+            "file_hashes": source_file_hashes,
         },
         "installed": {
             "release": importlib.metadata.version("bfcl-eval"),
             "package_root": str(installed_package),
             "distribution_root": str(installed),
             "wheel_sha256": BFCL_WHEEL_SHA256,
-            "file_hashes": {
-                name: sha256_file(installed / relative)
-                for name, (relative, _expected) in SOURCE_FILES.items()
-            },
+            "file_hashes": installed_file_hashes,
         },
+        "wheel_sha256": BFCL_WHEEL_SHA256,
         "task_selector": task_selector,
+        "category": spec["category"],
+        "long_context": spec["long_context"],
+        "dataset_path": spec["source_files"]["dataset"][0],
+        "ground_truth_path": spec["source_files"]["ground_truth"][0],
+        "function_doc_hashes": dict(spec["function_docs"]),
+        "source_function_doc_hashes": source_function_doc_hashes,
+        "installed_function_doc_hashes": installed_function_doc_hashes,
         "task_canonical_sha256": spec["task_sha256"],
         "ground_truth_canonical_sha256": spec["ground_truth_sha256"],
+        "turn_count": spec["turn_count"],
+        "ground_truth_call_count": spec["ground_truth_call_count"],
         "official_scorer": OFFICIAL_SCORER,
+        "executor_semantics": dict(spec["executor_semantics"])
+        if "executor_semantics" in spec
+        else {
+            "function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call",
+            "argument": "long_context",
+            "value": spec["long_context"],
+        },
         "adapter": {
             "driver_sha256": sha256_file(Path(__file__).resolve()),
             "protocol_sha256": sha256_file(Path(__file__).with_name("protocol.py")),
@@ -453,6 +486,7 @@ def _score(
     task: dict[str, Any],
     truth: dict[str, Any],
     model_name: str,
+    spec: dict[str, Any],
 ) -> dict[str, Any]:
     from bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker import (
         multi_turn_checker,
@@ -462,7 +496,7 @@ def _score(
         decoded_turns,
         truth["ground_truth"],
         copy.deepcopy(task),
-        TEST_CATEGORY,
+        spec["category"],
         model_name,
     )
     if not isinstance(result, dict) or not isinstance(result.get("valid"), bool):
@@ -505,6 +539,7 @@ def run_smoke(
         task=task,
         truth=truth,
         model_name="cash_burst_scorer_smoke_positive",
+        spec=_spec,
     )
     negative_decoded_turns = copy.deepcopy(decoded_turns)
     negative_decoded_turns[0] = [["mkdir(dir_name='unexpected')"]]
@@ -513,6 +548,7 @@ def run_smoke(
         task=task,
         truth=truth,
         model_name="cash_burst_scorer_smoke_negative",
+        spec=_spec,
     )
     if not score["valid"] or negative_score["valid"]:
         raise DriverError(
@@ -538,6 +574,12 @@ def run_smoke(
         "official_reward": float(score["valid"]),
         "score_source": OFFICIAL_SCORER,
         "task_selector": task_selector,
+        "category": _spec["category"],
+        "long_context": _spec["long_context"],
+        "official_score": float(score["valid"]),
+        "turn_count": _spec["turn_count"],
+        "ground_truth_call_count": _spec["ground_truth_call_count"],
+        "executor_semantics": provenance["executor_semantics"],
         "smoke_only": True,
         "model_traffic": False,
         "source": provenance["source"],
@@ -592,7 +634,9 @@ def run_agent(
         raise ProtocolError("max_steps_per_turn must be an integer from 1 to 20")
 
     task_selector = request["task_selector"]
-    _installed, task, truth, docs, provenance, spec = _load_official(source, task_selector)
+    _installed, task, truth, docs, provenance, spec = _load_official(
+        source, task_selector
+    )
     _write_official_inputs(
         artifacts, task=task, truth=truth, docs=docs, task_selector=task_selector
     )
@@ -669,7 +713,9 @@ def run_agent(
                     task["involved_classes"],
                     "cash_burst_codex",
                     spec["task_id"],
-                    long_context=False,
+                    # This flag is supplied only by the exact registered task
+                    # metadata. Never infer it from a category substring.
+                    long_context=bool(spec["long_context"]),
                     is_evaL_run=False,
                 )
                 if (
@@ -709,6 +755,7 @@ def run_agent(
             task=task,
             truth=truth,
             model_name="cash_burst_codex",
+            spec=spec,
         )
         _dump(
             artifacts / "official_score.json",
@@ -746,6 +793,12 @@ def run_agent(
             "official_reward": float(score["valid"]),
             "score_source": OFFICIAL_SCORER,
             "task_selector": task_selector,
+            "category": spec["category"],
+            "long_context": spec["long_context"],
+            "official_score": float(score["valid"]),
+            "turn_count": spec["turn_count"],
+            "ground_truth_call_count": spec["ground_truth_call_count"],
+            "executor_semantics": provenance["executor_semantics"],
             "model": request["model"],
             "session_fingerprint": fingerprint,
             "provider_turn_count": total_provider_turns,
