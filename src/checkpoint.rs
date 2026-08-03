@@ -20,6 +20,117 @@ pub struct EconomicDecision {
     pub safety_margin_micro_usd: i64,
     pub accepted: bool,
 }
+
+/// Price one adaptive decision from a single, consistent token basis.
+///
+/// `cacheable_prefix_tokens` is deliberately used only as an eligibility
+/// constraint.  The provider-visible checkpoint request and both future
+/// resume requests are priced from their complete input payloads instead of
+/// treating the cacheable prefix as the whole request.
+fn economic_decision_for_requests(
+    cacheable_prefix_tokens: i64,
+    checkpoint_input_tokens: i64,
+    uncompacted_input_tokens: i64,
+    compacted_input_tokens: i64,
+    profile: &ModelProfile,
+) -> Option<EconomicDecision> {
+    if cacheable_prefix_tokens < 0
+        || checkpoint_input_tokens <= 0
+        || uncompacted_input_tokens <= 0
+        || compacted_input_tokens <= 0
+        || profile.minimum_cacheable_tokens <= 0
+        || profile.expected_output_tokens <= 0
+        || profile.estimated_checkpoint_uncached_input_tokens < 0
+        || profile.estimated_checkpoint_cache_write_tokens < 0
+        || profile.expected_resume_cache_reads <= 0
+        || profile.required_savings_micro_usd < 0
+        || profile.safety_margin_micro_usd < 0
+        || !profile.pricing_known
+        || !profile.cache_write_price_known
+        || [
+            profile.input_micro_usd_per_million_tokens,
+            profile.output_micro_usd_per_million_tokens,
+            profile.cache_read_micro_usd_per_million_tokens,
+            profile.cache_write_micro_usd_per_million_tokens,
+        ]
+        .iter()
+        .any(|price| *price < 0)
+    {
+        return None;
+    }
+
+    // Admission is intentionally conservative: the scheduled checkpoint may
+    // not hit a provider cache at all, so every input token in its actual
+    // provider-visible request is charged at the ordinary input rate.  The
+    // provider's later usage counters remain authoritative for the ledger.
+    let checkpoint_uncached_input_tokens =
+        checkpoint_input_tokens.checked_add(profile.estimated_checkpoint_uncached_input_tokens)?;
+    let checkpoint_billed_input_tokens = match profile.pricing_semantics {
+        UsagePricingSemantics::Disjoint => checkpoint_uncached_input_tokens,
+        UsagePricingSemantics::OpenAiInputIncludesCacheSubsets => checkpoint_uncached_input_tokens
+            .checked_add(profile.estimated_checkpoint_cache_write_tokens)?,
+    };
+    let checkpoint_cost = checkpoint_cost_micro_usd(
+        &Usage {
+            input_tokens: checkpoint_billed_input_tokens,
+            output_tokens: profile.expected_output_tokens,
+            cache_write_tokens: profile.estimated_checkpoint_cache_write_tokens,
+            pricing_semantics: profile.pricing_semantics,
+            ..Usage::default()
+        },
+        profile,
+    )?;
+    let expired_input_cost_micro_usd = checkpoint_cost_micro_usd(
+        &Usage {
+            input_tokens: uncompacted_input_tokens,
+            pricing_semantics: profile.pricing_semantics,
+            ..Usage::default()
+        },
+        profile,
+    )?;
+    let compacted_input_cost_micro_usd = checkpoint_cost_micro_usd(
+        &Usage {
+            input_tokens: compacted_input_tokens,
+            pricing_semantics: profile.pricing_semantics,
+            ..Usage::default()
+        },
+        profile,
+    )?;
+    let per_resume_savings_micro_usd = expired_input_cost_micro_usd
+        .checked_sub(compacted_input_cost_micro_usd)?
+        .max(0);
+    let total_savings_micro_usd =
+        per_resume_savings_micro_usd.checked_mul(profile.expected_resume_cache_reads)?;
+    let hurdle = checkpoint_cost
+        .checked_add(profile.required_savings_micro_usd)?
+        .checked_add(profile.safety_margin_micro_usd)?;
+
+    Some(EconomicDecision {
+        estimated: true,
+        prefix_tokens: cacheable_prefix_tokens,
+        checkpoint_cache_read_tokens: 0,
+        // This field is an estimate of the complete uncached checkpoint input
+        // now, rather than only the non-prefix bins from the profile.
+        checkpoint_uncached_input_tokens,
+        checkpoint_cache_write_tokens: profile.estimated_checkpoint_cache_write_tokens,
+        checkpoint_output_tokens: profile.expected_output_tokens,
+        estimated_compacted_input_tokens: compacted_input_tokens,
+        checkpoint_cost_micro_usd: checkpoint_cost,
+        expired_input_cost_micro_usd,
+        compacted_input_cost_micro_usd,
+        per_resume_savings_micro_usd,
+        expected_resume_cache_reads: profile.expected_resume_cache_reads,
+        total_savings_micro_usd,
+        required_savings_micro_usd: profile.required_savings_micro_usd,
+        safety_margin_micro_usd: profile.safety_margin_micro_usd,
+        // A zero (or negative, after clamping) per-resume saving must never
+        // admit paid background work, even when a caller supplied no hurdle.
+        accepted: cacheable_prefix_tokens >= profile.minimum_cacheable_tokens
+            && per_resume_savings_micro_usd > 0
+            && total_savings_micro_usd > hurdle,
+    })
+}
+
 pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<EconomicDecision> {
     if prefix < 0
         || profile.minimum_cacheable_tokens <= 0
@@ -121,14 +232,15 @@ pub fn request_economic_decision(facts: &RequestFacts) -> Option<EconomicDecisio
         }
         ProviderKind::AnthropicMessages => UsagePricingSemantics::Disjoint,
     };
+    let observed_context_tokens = facts.whole_request_tokens.max(observed_input);
     let unmodeled_long_context_tier = match facts.provider {
         ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat => {
             matches!(
                 facts.model.as_str(),
                 "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-terra"
-            ) && facts.whole_request_tokens > 272_000
+            ) && observed_context_tokens > 272_000
         }
-        ProviderKind::AnthropicMessages => facts.whole_request_tokens > 200_000,
+        ProviderKind::AnthropicMessages => observed_context_tokens > 200_000,
     };
     if facts.whole_request_tokens <= 0
         || facts.cacheable_prefix_tokens <= 0
@@ -140,11 +252,38 @@ pub fn request_economic_decision(facts: &RequestFacts) -> Option<EconomicDecisio
     {
         return None;
     }
+
+    // Build the exact provider request that the checkpoint path will send and
+    // estimate that full payload.  This matters for native OpenAI Responses:
+    // the compaction endpoint receives the complete canonical request, not
+    // just the cacheable prefix.  A request-shape failure is an economic
+    // unknown and therefore rejects adaptive admission.
+    let checkpoint_request = crate::provider::adapter(facts.provider, false)
+        .checkpoint_request(facts)
+        .ok()?;
+    let checkpoint_request_tokens = crate::provider::estimated_tokens(&checkpoint_request);
+    if checkpoint_request_tokens <= 0 {
+        return None;
+    }
+
+    // The provider-reported foreground usage is authoritative when available;
+    // retain the larger local estimate as a conservative floor for the full
+    // request because the checkpoint adds provider-specific controls.  The
+    // future uncompacted and compacted requests are then compared on this same
+    // whole-request basis.
+    let uncompacted_input_tokens = facts.whole_request_tokens.max(observed_input);
+    let checkpoint_input_tokens = checkpoint_request_tokens.max(uncompacted_input_tokens);
     let mut profile = facts.profile.clone();
     profile.estimated_compacted_input_tokens = facts
         .estimated_compacted_input_tokens
         .max(profile.estimated_compacted_input_tokens);
-    economic_decision(facts.cacheable_prefix_tokens.min(observed_input), &profile)
+    economic_decision_for_requests(
+        facts.cacheable_prefix_tokens.min(observed_input),
+        checkpoint_input_tokens,
+        uncompacted_input_tokens,
+        profile.estimated_compacted_input_tokens,
+        &profile,
+    )
 }
 
 /// Computes an adaptive decision only from completed, provider-accounted
@@ -399,7 +538,10 @@ mod tests {
             observed_total_input_tokens: Some(40_000),
             cache_write_price_known: true,
             profile: model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap(),
-            canonical: serde_json::json!({"input": []}),
+            canonical: serde_json::json!({
+                "model": "gpt-5.6-terra",
+                "input": [{"role": "user", "content": "context"}]
+            }),
             recent_turns: 2,
             source_lineage: crate::model::SourceLineage {
                 digest: [0; 32],
@@ -414,8 +556,52 @@ mod tests {
         let decision = observed_reuse_economic_decision(&facts, 3).unwrap();
         assert_eq!(decision.checkpoint_cache_read_tokens, 0);
         assert!(decision.checkpoint_cost_micro_usd > 75_000);
+        assert_eq!(decision.expired_input_cost_micro_usd, 100_000);
         assert_eq!(decision.expected_resume_cache_reads, 3);
         assert!(decision.accepted);
+    }
+
+    #[test]
+    fn adaptive_prices_full_anthropic_requests_on_the_same_basis() {
+        use crate::provider::{anthropic::Anthropic, ProviderAdapter};
+        let mut facts = Anthropic
+            .inspect_request(
+                &serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "messages": [
+                        {"role": "user", "content": "old"},
+                        {"role": "assistant", "content": "middle"},
+                        {"role": "user", "content": "tail"}
+                    ]
+                }),
+                &http::HeaderMap::from_iter([(
+                    http::header::HeaderName::from_static("x-cash-burst-session-id"),
+                    http::HeaderValue::from_static("anthropic-economics"),
+                )]),
+            )
+            .unwrap();
+        facts.whole_request_tokens = 40_000;
+        facts.cacheable_prefix_tokens = 30_000;
+        facts.estimated_compacted_input_tokens = 2_048;
+        facts.observed_total_input_tokens = Some(40_000);
+        facts.profile.expected_output_tokens = 1;
+        facts.profile.expected_resume_cache_reads = 1;
+        facts.profile.estimated_checkpoint_uncached_input_tokens = 0;
+        facts.profile.estimated_checkpoint_cache_write_tokens = 0;
+
+        let one = observed_reuse_economic_decision(&facts, 1).unwrap();
+        assert_eq!(one.expired_input_cost_micro_usd, 120_000);
+        assert!(
+            !one.accepted,
+            "one observed reuse cannot repay the checkpoint"
+        );
+
+        let two = observed_reuse_economic_decision(&facts, 2).unwrap();
+        assert!(two.compacted_input_cost_micro_usd < two.expired_input_cost_micro_usd);
+        assert!(
+            two.accepted,
+            "a second observed reuse makes net savings positive"
+        );
     }
 
     #[test]
