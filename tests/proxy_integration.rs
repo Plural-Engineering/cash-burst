@@ -916,6 +916,185 @@ async fn short_ttl_pipeline_durably_activates_once() {
 }
 
 #[tokio::test]
+async fn foreground_waits_for_accepted_checkpoint_and_reuses_single_result() {
+    let store = Store::memory_with_key([92; 32]);
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::Always;
+    let compact = br#"{"output":[{"type":"compaction","encrypted_content":"opaque-race"}],"usage":{"input_tokens":7,"output_tokens":1}}"#.to_vec();
+    let (proxy, upstream, sessions) = pipeline_with(
+        config,
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![compact.clone()],
+                // `seen` is recorded before this delay, proving that the
+                // foreground arrives after the provider attempt starts.
+                delay: Duration::from_millis(600),
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2100,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            // A duplicate attempt would consume this fixture; the path and
+            // metric assertions below still fail the test if that happens.
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![compact],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        post(
+            &proxy,
+            "/v1/responses",
+            "in-flight",
+            long_responses_request()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_events(&store, 1).await;
+
+    // The short-TTL scheduler reaches the compact endpoint after one second.
+    // Waiting for its request body to be observed, rather than sleeping a
+    // guessed fraction of the response delay, proves the race ordering.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    eventually_seen(&upstream, 2).await;
+    let resumed = extended_long_responses_request("foreground during checkpoint");
+    let response = post(&proxy, "/v1/responses", "in-flight", resumed.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        br#"{"output":[],"usage":{"input_tokens":2100,"output_tokens":1}}"#
+    );
+
+    eventually_events(&store, 3).await;
+    eventually_checkpoint(&sessions, "in-flight").await;
+    let paths = upstream.paths.lock().await.clone();
+    assert_eq!(
+        paths,
+        vec![
+            "/v1/responses".to_owned(),
+            "/v1/responses/compact".to_owned(),
+            "/v1/responses".to_owned()
+        ],
+        "an accepted checkpoint is single-flight and cannot be relaunched by ingress"
+    );
+    let seen = upstream.seen.lock().await.clone();
+    assert_eq!(seen.len(), 3);
+    let forwarded: serde_json::Value = serde_json::from_slice(&seen[2]).unwrap();
+    assert!(
+        forwarded["input"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item
+                == &serde_json::json!({
+                    "role": "assistant",
+                    "content": "foreground during checkpoint"
+                }))),
+        "the real foreground suffix must be forwarded after checkpoint reuse"
+    );
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.event_count, 3);
+    assert_eq!(
+        report
+            .checkpoint_outcomes
+            .iter()
+            .filter(|outcome| outcome.outcome == "success")
+            .map(|outcome| outcome.event_count)
+            .sum::<usize>(),
+        1,
+        "one accepted provider attempt produces one terminal checkpoint metric"
+    );
+}
+
+#[tokio::test]
+async fn foreground_cancels_idle_checkpoint_before_provider_work_starts() {
+    let store = Store::memory_with_key([93; 32]);
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::Always;
+    let (proxy, upstream, _sessions) = pipeline_with(
+        config,
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2100,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    assert_eq!(
+        post(
+            &proxy,
+            "/v1/responses",
+            "cancel-before-start",
+            long_responses_request()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_events(&store, 1).await;
+    // The configured idle delay is one second. Ingress cancels the pending
+    // callback while it is still local admission work, so no compact request
+    // can reach the upstream before the real second turn.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        post(
+            &proxy,
+            "/v1/responses",
+            "cancel-before-start",
+            extended_long_responses_request("foreground arrival"),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_events(&store, 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let paths = upstream.paths.lock().await.clone();
+    assert_eq!(paths, vec!["/v1/responses".to_owned(); 2]);
+    assert!(
+        store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .checkpoint_outcomes
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground_request() {
     let store = Store::memory_with_key([118; 32]);
     let (proxy, upstream, _sessions) = pipeline_with(
@@ -2070,6 +2249,88 @@ async fn shutdown_drain_is_bounded_while_upstream_work_is_active() {
 }
 
 #[tokio::test]
+async fn shutdown_of_accepted_checkpoint_drains_provider_response() {
+    let mut config = short_ttl_config();
+    config.compaction_policy = CompactionPolicy::Always;
+    // The old scheduler imposed an arbitrary five-second drain bound.  Keep
+    // the provider response just beyond that boundary while remaining below
+    // the configured body timeout; graceful shutdown must consume it and
+    // account the provider result instead of dropping the HTTP future.
+    config.upstream_request_timeout_secs = 10;
+    let store = Store::memory_with_key([94; 32]);
+    let pipeline = restartable_pipeline(
+        config,
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[{"type":"compaction","encrypted_content":"shutdown"}]}"#
+                        .to_vec(),
+                ],
+                delay: Duration::from_secs(6),
+            },
+        ],
+    )
+    .await;
+    assert_eq!(
+        post(
+            &pipeline.proxy,
+            "/v1/responses",
+            "shutdown-checkpoint",
+            long_responses_request(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&pipeline.upstream, 2).await;
+    pipeline.shutdown.cancel();
+    pipeline.scheduler.cancel_all().await;
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert_eq!(report.event_count, 2);
+    assert_eq!(report.event_count, 2);
+    assert_eq!(
+        report
+            .checkpoint_outcomes
+            .iter()
+            .filter(|outcome| outcome.outcome == "success")
+            .map(|outcome| outcome.event_count)
+            .sum::<usize>(),
+        1,
+        "shutdown must consume the provider response and record its actual success"
+    );
+    assert_eq!(
+        report
+            .checkpoint_outcomes
+            .iter()
+            .filter(|outcome| outcome.outcome == "transport_error")
+            .map(|outcome| outcome.event_count)
+            .sum::<usize>(),
+        0,
+        "a locally synthesized shutdown error would mask the consumed provider result"
+    );
+    assert!(
+        pipeline
+            .sessions
+            .checkpoint("shutdown-checkpoint")
+            .await
+            .is_some(),
+        "accepted provider compaction must activate after its response is drained"
+    );
+    pipeline.close(&store).await;
+}
+
+#[tokio::test]
 async fn request_at_checkpoint_deadline_cancels_stale_activation() {
     let checkpoint = r#"{"facts":[],"decisions":[],"constraints":[],"open_tasks":[],"artifacts":[],"recent_context":"late"}"#;
     let store = Store::memory_with_key([92; 32]);
@@ -2140,7 +2401,8 @@ async fn request_at_checkpoint_deadline_cancels_stale_activation() {
             .unwrap()
             .checkpoint_outcomes
             .len(),
-        0
+        1,
+        "an accepted provider attempt must have one terminal checkpoint outcome"
     );
 }
 

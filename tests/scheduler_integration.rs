@@ -136,3 +136,116 @@ async fn zero_delay_and_many_keys_are_exactly_once() {
     callbacks.sort_unstable();
     assert_eq!(callbacks, (0..64).collect::<Vec<_>>());
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn accepted_work_drains_after_foreground_cancellation() {
+    let scheduler = Scheduler::default();
+    let (started, started_at) = oneshot::channel();
+    let (release, release_at) = oneshot::channel();
+    let (completed, completed_at) = oneshot::channel();
+    scheduler
+        .schedule_with_permit(
+            "session".into(),
+            1,
+            Duration::ZERO,
+            move |_, permit| async move {
+                assert!(permit.accept());
+                started.send(()).unwrap();
+                release_at.await.unwrap();
+                completed.send(()).unwrap();
+            },
+        )
+        .await;
+    started_at.await.unwrap();
+
+    // Cancellation after acceptance must not abort the provider-facing task.
+    scheduler.cancel("session").await;
+    release.send(()).unwrap();
+    completed_at.await.unwrap();
+    settle().await;
+
+    // The key is reusable only after the accepted callback has drained.
+    let (rerun, rerun_at) = oneshot::channel();
+    scheduler
+        .schedule_with_permit(
+            "session".into(),
+            2,
+            Duration::ZERO,
+            move |generation, permit| async move {
+                assert_eq!(generation, 2);
+                assert!(permit.accept());
+                rerun.send(()).unwrap();
+            },
+        )
+        .await;
+    rerun_at.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn accepted_replacement_is_single_flight() {
+    let scheduler = Scheduler::default();
+    let (release, release_at) = oneshot::channel();
+    let (old_started, old_started_at) = oneshot::channel();
+    let (new_ran, mut new_ran_at) = oneshot::channel();
+    scheduler
+        .schedule_with_permit(
+            "session".into(),
+            1,
+            Duration::ZERO,
+            move |_, permit| async move {
+                assert!(permit.accept());
+                old_started.send(()).unwrap();
+                release_at.await.unwrap();
+            },
+        )
+        .await;
+    old_started_at.await.unwrap();
+
+    // A replacement while the old callback owns an accepted attempt is
+    // ignored rather than overlapping a second provider request.
+    scheduler
+        .schedule_with_permit(
+            "session".into(),
+            2,
+            Duration::ZERO,
+            move |_, permit| async move {
+                assert!(permit.accept());
+                new_ran.send(()).unwrap();
+            },
+        )
+        .await;
+    release.send(()).unwrap();
+    settle().await;
+    assert!(new_ran_at.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn shutdown_cancellation_drains_accepted_callback() {
+    let scheduler = Scheduler::default();
+    let (started, started_at) = oneshot::channel();
+    let (release, release_at) = oneshot::channel();
+    let (completed, completed_at) = oneshot::channel();
+    scheduler
+        .schedule_with_permit(
+            "session".into(),
+            1,
+            Duration::ZERO,
+            move |_, permit| async move {
+                assert!(permit.accept());
+                started.send(()).unwrap();
+                release_at.await.unwrap();
+                completed.send(()).unwrap();
+            },
+        )
+        .await;
+    started_at.await.unwrap();
+
+    let draining = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.cancel_all().await }
+    });
+    settle().await;
+    release.send(()).unwrap();
+    draining.await.unwrap();
+    completed_at.await.unwrap();
+}

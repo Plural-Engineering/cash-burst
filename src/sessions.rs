@@ -71,6 +71,11 @@ pub struct GenerationGuard {
     id: String,
     generation: u64,
     guard: OwnedMutexGuard<Session>,
+    /// The request waited for an in-flight activation and then could not
+    /// safely reuse the newly committed checkpoint (branch/replay). The proxy
+    /// uses this bit to delete that matching durable row before forwarding;
+    /// pre-existing checkpoints remain available for a later valid lineage.
+    checkpoint_invalidated: bool,
     post_idle_resume: bool,
     post_idle_cache_evidence: bool,
     post_idle_cache_read_tokens: Option<i64>,
@@ -173,9 +178,11 @@ impl SessionRegistry {
                 .or_insert_with(|| Arc::new(AsyncMutex::new(Session::default())))
                 .clone()
         };
+        let mut waited_for_activation = false;
         let mut guard = loop {
             let guard = cell.clone().lock_owned().await;
             if guard.activation_lease.is_some() {
+                waited_for_activation = true;
                 let notify = guard.activation_notify.clone();
                 let notified = notify.notified();
                 drop(guard);
@@ -202,10 +209,12 @@ impl SessionRegistry {
             guard.sensitive_state = false;
         }
         guard.sensitive_state = sensitive_state;
+        let mut checkpoint_invalidated = false;
         if sensitive_state {
             // A sensitive suffix must never be sent with an earlier
             // checkpoint, nor leave stale cache-burst evidence armed for a
             // later turn in this session.
+            checkpoint_invalidated = guard.checkpoint.is_some() || recovered.is_some();
             guard.checkpoint = None;
             guard.observed_post_idle_reuses = 0;
             guard.observed_cache_read_max = None;
@@ -265,6 +274,7 @@ impl SessionRegistry {
         if guard.checkpoint.as_ref().is_some_and(|checkpoint| {
             !crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
         }) {
+            checkpoint_invalidated = waited_for_activation;
             guard.checkpoint = None;
             // A transcript branch is not evidence that the newly selected
             // lineage will be resumed after idle.
@@ -310,6 +320,7 @@ impl SessionRegistry {
             id,
             generation,
             guard,
+            checkpoint_invalidated,
             post_idle_resume,
             post_idle_cache_evidence: false,
             post_idle_cache_read_tokens: None,
@@ -610,6 +621,9 @@ impl GenerationGuard {
     }
     pub fn active_checkpoint(&self) -> Option<&ActiveCheckpoint> {
         self.guard.checkpoint.as_ref()
+    }
+    pub fn checkpoint_invalidated(&self) -> bool {
+        self.checkpoint_invalidated
     }
     pub fn sensitive_state(&self) -> bool {
         self.guard.sensitive_state

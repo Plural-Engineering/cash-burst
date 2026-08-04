@@ -322,6 +322,29 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         Ok(guard) => guard,
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "session unavailable").into_response(),
     };
+    // A sensitive foreground can have waited for an already-accepted
+    // checkpoint attempt. That attempt may have committed durable state after
+    // the pre-begin invalidation above. Likewise, a replay/branch may have
+    // invalidated a volatile checkpoint during begin. In either case remove
+    // the matching durable row after the wait and before any rewrite decision.
+    if (sensitive_state || guard.checkpoint_invalidated())
+        && state
+            .store
+            .invalidate_checkpoint(
+                &facts.session_id,
+                &format!("{:?}", facts.provider),
+                &facts.model,
+            )
+            .await
+            .is_err()
+    {
+        state.persistence_healthy.store(false, Ordering::Release);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sensitive state recovery required",
+        )
+            .into_response();
+    }
     if sensitive_state {
         // This is a local zero-provider-work outcome.  The original request
         // remains byte-for-byte eligible for forwarding below; only Adaptive
@@ -637,14 +660,19 @@ async fn schedule_checkpoint(state: ProxyState, id: String, generation: u64) {
     state
         .scheduler
         .clone()
-        .schedule(id.clone(), generation, after, move |expected| {
+        .schedule_with_permit(id.clone(), generation, after, move |expected, permit| {
             let state = state.clone();
             let id = id.clone();
-            async move { checkpoint_once(state, id, expected).await }
+            async move { checkpoint_once(state, id, expected, permit).await }
         })
         .await;
 }
-async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
+async fn checkpoint_once(
+    state: ProxyState,
+    id: String,
+    generation: u64,
+    permit: crate::scheduler::TaskPermit,
+) {
     if state.shutdown.is_cancelled() {
         return;
     }
@@ -768,31 +796,52 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     } else {
         background_headers(headers, &facts)
     };
-    let response = match send_with_header_timeout(
+    // Freeze this idle generation before accepting the provider attempt. A
+    // foreground request that arrives after acceptance waits on the lease in
+    // `SessionRegistry::begin_with_sensitivity`; it can therefore consume a
+    // completed checkpoint without racing the durable activation.
+    let Some(lease) = state.sessions.reserve_activation(&id, generation).await else {
+        record_background(&state, &facts, "checkpoint", "transport_error", None).await;
+        return;
+    };
+    // The scheduler may still cancel admission work up to this exact point.
+    // Once accepted, the callback must drain to one terminal metric instead
+    // of being aborted by foreground ingress or shutdown cancellation.
+    if !permit.accept() {
+        let _ = lease.finish(None).await;
+        return;
+    }
+    // The permit is now accepted, so this callback owns provider I/O.  Do not
+    // select it against daemon shutdown: dropping the request future here can
+    // leave the provider/relay with an incomplete attempt and no truthful
+    // terminal accounting.  The configured header timeout bounds connection
+    // and response-header arrival; body consumption below applies the
+    // configured body/stream-idle bounds.
+    let response = send_with_header_timeout(
         client
             .post(format!("{}{}", base.trim_end_matches('/'), path))
             .headers(headers)
             .json(&request),
         &state.config,
     )
-    .await
-    {
+    .await;
+    let response = match response {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
-            return record_background(
-                &state,
-                &facts,
-                "checkpoint",
-                status_outcome(r.status()),
-                None,
-            )
-            .await;
+            finish_checkpoint_failure(&state, &facts, lease, status_outcome(r.status()), None)
+                .await;
+            return;
         }
         Err(_) => {
-            return record_background(&state, &facts, "checkpoint", "transport_error", None).await;
+            finish_checkpoint_failure(&state, &facts, lease, "transport_error", None).await;
+            return;
         }
     };
-    let response_json = match consume_background_response(
+    // As above, once the response headers arrive the body must be drained to
+    // the configured body/stream-idle timeout, even if shutdown is already in
+    // progress.  This preserves the provider's actual terminal status and
+    // usage instead of synthesizing a local shutdown error.
+    let response_json = consume_background_response(
         response,
         BackgroundResponseOptions {
             kind: facts.provider,
@@ -809,48 +858,53 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
             },
         },
     )
-    .await
-    {
+    .await;
+    let response_json = match response_json {
         Ok(value) => value,
         Err(BackgroundReadError::Transport) => {
-            return record_background(&state, &facts, "checkpoint", "transport_error", None).await;
+            finish_checkpoint_failure(&state, &facts, lease, "transport_error", None).await;
+            return;
         }
         Err(BackgroundReadError::SchemaSse) => {
-            return record_background(&state, &facts, "checkpoint", "schema_error_sse", None).await;
+            finish_checkpoint_failure(&state, &facts, lease, "schema_error_sse", None).await;
+            return;
         }
         Err(BackgroundReadError::SchemaJson) => {
-            return record_background(&state, &facts, "checkpoint", "schema_error_json", None)
-                .await;
+            finish_checkpoint_failure(&state, &facts, lease, "schema_error_json", None).await;
+            return;
         }
         Err(BackgroundReadError::Provider(usage)) => {
-            return record_background(&state, &facts, "checkpoint", "provider_error", usage).await;
+            finish_checkpoint_failure(&state, &facts, lease, "provider_error", usage).await;
+            return;
         }
     };
     let terminal_usage = response_json.usage.clone();
     let provider_checkpoint = match provider.checkpoint_from_json(&response_json.body) {
         Ok(v) => v,
         Err(_) => {
-            return record_background(
+            finish_checkpoint_failure(
                 &state,
                 &facts,
-                "checkpoint",
+                lease,
                 checkpoint_schema_outcome(response_json.streamed),
                 terminal_usage,
             )
             .await;
+            return;
         }
     };
     let checkpoint_bytes = match serde_json::to_vec(&provider_checkpoint) {
         Ok(v) => v,
         Err(_) => {
-            return record_background(
+            finish_checkpoint_failure(
                 &state,
                 &facts,
-                "checkpoint",
+                lease,
                 checkpoint_schema_outcome(response_json.streamed),
                 terminal_usage,
             )
             .await;
+            return;
         }
     };
     // Provider-native compaction is an opaque encrypted context item, not the
@@ -865,14 +919,15 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     let checkpoint = match validate(&checkpoint_bytes, checkpoint_limit, 8 * 1024) {
         Ok(v) => v,
         Err(_) => {
-            return record_background(
+            finish_checkpoint_failure(
                 &state,
                 &facts,
-                "checkpoint",
+                lease,
                 checkpoint_schema_outcome(response_json.streamed),
                 terminal_usage,
             )
             .await;
+            return;
         }
     };
     let usage = response_json.usage;
@@ -900,13 +955,9 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     event.counting_method = counting_method.into();
     event.pricing_profile_version = profile.name.clone();
     let created_at = now_secs();
-    let Some(lease) = state.sessions.reserve_activation(&id, generation).await else {
-        record_background(&state, &facts, "checkpoint", "transport_error", None).await;
-        return;
-    };
-    // The lease is taken only after all network/provider work.  It spans the
-    // durable CAS and volatile activation, preventing a newer request from
-    // invalidating a checkpoint after it has reached disk.
+    // The lease spans the provider attempt, durable CAS, and volatile
+    // activation, preventing a newer request from invalidating a checkpoint
+    // after it has been accepted or reached disk.
     let activation = crate::store::CheckpointActivation {
         session_id: id.clone(),
         provider: format!("{:?}", lease.facts().provider),
@@ -1068,6 +1119,21 @@ async fn record_background(
     if state.store.record_usage_async(event).await.is_err() {
         state.persistence_healthy.store(false, Ordering::Release);
     }
+}
+
+/// Record exactly one terminal result for an accepted checkpoint attempt and
+/// release the session's in-flight reservation.  Keeping these operations in
+/// one helper makes every provider/transport/schema failure fail closed while
+/// still unblocking the real foreground request.
+async fn finish_checkpoint_failure(
+    state: &ProxyState,
+    facts: &RequestFacts,
+    lease: crate::sessions::ActivationLease,
+    outcome: &str,
+    usage: Option<Usage>,
+) {
+    record_background(state, facts, "checkpoint", outcome, usage).await;
+    let _ = lease.finish(None).await;
 }
 
 enum BackgroundReadError {
