@@ -67,6 +67,8 @@ impl ProviderAdapter for Anthropic {
             cacheable_prefix_tokens: 0,
             estimated_compacted_input_tokens: profile.estimated_compacted_input_tokens,
             observed_total_input_tokens: None,
+            observed_cache_read_tokens: None,
+            observed_cache_write_tokens: None,
             cache_write_price_known,
             profile,
             canonical: b.clone(),
@@ -440,6 +442,8 @@ mod tests {
             cacheable_prefix_tokens: 2000,
             estimated_compacted_input_tokens: 2048,
             observed_total_input_tokens: Some(2000),
+            observed_cache_read_tokens: None,
+            observed_cache_write_tokens: None,
             cache_write_price_known: true,
             profile: model_profile(
                 ProviderKind::AnthropicMessages,
@@ -672,6 +676,8 @@ mod tests {
                 cacheable_prefix_tokens: 2000,
                 estimated_compacted_input_tokens: 2048,
                 observed_total_input_tokens: Some(2000),
+                observed_cache_read_tokens: None,
+                observed_cache_write_tokens: None,
                 cache_write_price_known: true,
                 profile: model_profile(
                     ProviderKind::AnthropicMessages,

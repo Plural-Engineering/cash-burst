@@ -75,6 +75,8 @@ fn facts(session_id: &str) -> RequestFacts {
         cacheable_prefix_tokens: 0,
         estimated_compacted_input_tokens: 1,
         observed_total_input_tokens: Some(1),
+        observed_cache_read_tokens: None,
+        observed_cache_write_tokens: None,
         cache_write_price_known: true,
         profile: ModelProfile {
             name: "openai".into(),

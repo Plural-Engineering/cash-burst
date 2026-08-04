@@ -55,6 +55,14 @@ pub struct RequestFacts {
     /// Adaptive economics require this cap; local bytes/token estimates alone
     /// cannot establish a billable input bound.
     pub observed_total_input_tokens: Option<i64>,
+    /// Provider-reported cached-input bin for the exact session lineage. A
+    /// missing value means the provider did not expose cache-bin evidence;
+    /// zero is an explicit provider-reported miss and remains meaningful.
+    pub observed_cache_read_tokens: Option<i64>,
+    /// Provider-reported cache-creation bin for the exact session lineage.
+    /// This is retained separately because OpenAI includes cache subsets in
+    /// `input_tokens` while Anthropic reports disjoint bins.
+    pub observed_cache_write_tokens: Option<i64>,
     /// Whether provider cache-creation counters can be priced exactly for this
     /// request.  Kept outside the configured profile so a custom economics
     /// profile cannot erase a mixed-TTL fail-closed determination.

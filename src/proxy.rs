@@ -1,8 +1,8 @@
 //! Loopback reverse proxy. Streaming bodies are forwarded byte-for-byte.
 use crate::{
     checkpoint::{
-        checkpoint_cost_micro_usd, observed_reuse_economic_decision, request_economic_decision,
-        validate,
+        checkpoint_cost_micro_usd, estimated_request_cost_micro_usd,
+        observed_reuse_economic_decision, request_economic_decision, validate,
     },
     config::{CompactionPolicy, Config},
     model::{Checkpoint, RequestFacts, Usage},
@@ -508,9 +508,10 @@ async fn complete_success(
             guard.consume_native_compaction();
         }
     }
-    if let Some(total) = usage.as_ref().and_then(observed_total_input_tokens) {
-        let _ = guard.set_observed_total_input_tokens(total);
-        guard.record_post_idle_reuse();
+    if let Some(usage) = usage.as_ref() {
+        if guard.record_provider_usage(usage) && usage.cache_read_reported {
+            guard.record_post_idle_reuse();
+        }
     }
     let recorded = record(
         state,
@@ -578,16 +579,6 @@ async fn install_native_checkpoint(
     guard.activate(active).is_ok()
 }
 
-fn observed_total_input_tokens(usage: &Usage) -> Option<i64> {
-    let total = match usage.pricing_semantics {
-        crate::model::UsagePricingSemantics::OpenAiInputIncludesCacheSubsets => usage.input_tokens,
-        crate::model::UsagePricingSemantics::Disjoint => usage
-            .input_tokens
-            .checked_add(usage.cache_read_tokens)?
-            .checked_add(usage.cache_write_tokens)?,
-    };
-    (total > 0).then_some(total)
-}
 async fn schedule_checkpoint(state: ProxyState, id: String, generation: u64) {
     if matches!(state.config.compaction_policy, CompactionPolicy::None) {
         return;
@@ -1228,19 +1219,20 @@ struct RequestEstimate {
 fn estimates(facts: &RequestFacts, forwarded: &serde_json::Value) -> RequestEstimate {
     let original = crate::provider::estimated_tokens(&facts.canonical);
     let forwarded = crate::provider::estimated_tokens(forwarded);
-    let price = |tokens| {
-        checkpoint_cost_micro_usd(
-            &Usage {
-                input_tokens: tokens,
-                ..Usage::default()
-            },
-            &facts.profile,
-        )
-    };
-    let gross = price(original)
-        .and_then(|full| price(forwarded).and_then(|sent| full.checked_sub(sent)))
-        .unwrap_or(0)
-        .max(0);
+    // The original lineage can reuse only the cache bin actually observed for
+    // this exact session. A rewritten compacted payload starts a new lineage,
+    // so it is priced uncached until a later provider response proves a hit.
+    let gross = estimated_request_cost_micro_usd(
+        facts,
+        original,
+        facts.observed_cache_read_tokens.is_some(),
+    )
+    .and_then(|full| {
+        estimated_request_cost_micro_usd(facts, forwarded, false)
+            .and_then(|sent| full.checked_sub(sent))
+    })
+    .unwrap_or(0)
+    .max(0);
     RequestEstimate {
         original,
         forwarded,
@@ -1732,8 +1724,8 @@ impl Stream for Tee {
 mod tests {
     use super::{
         BackgroundResponseExpectation, OpenAiRoute, SseParser, background_response_success,
-        estimates, forward_headers, native_openai_compaction_envelope, openai_route,
-        upstream_client, upstream_target,
+        estimated_request_cost_micro_usd, estimates, forward_headers,
+        native_openai_compaction_envelope, openai_route, upstream_client, upstream_target,
     };
     use crate::{
         config::Config,
@@ -1883,6 +1875,8 @@ mod tests {
             cacheable_prefix_tokens: 300_000,
             estimated_compacted_input_tokens: 2048,
             observed_total_input_tokens: Some(300_000),
+            observed_cache_read_tokens: None,
+            observed_cache_write_tokens: None,
             cache_write_price_known: true,
             profile,
             canonical: serde_json::json!({"input": "x".repeat(900_000)}),
@@ -1899,6 +1893,48 @@ mod tests {
         let unchanged = estimates(&facts, &facts.canonical);
         assert_eq!(unchanged.original, unchanged.forwarded);
         assert_eq!(unchanged.gross, 0);
+    }
+
+    #[test]
+    fn request_savings_estimate_prices_only_observed_cache_reads() {
+        let mut profile =
+            model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
+        profile.input_micro_usd_per_million_tokens = 1_000_000;
+        profile.cache_read_micro_usd_per_million_tokens = 100_000;
+        let mut facts = RequestFacts {
+            provider: ProviderKind::OpenAiResponses,
+            model: "gpt-5.6-terra".into(),
+            session_id: "cache-estimate".into(),
+            stream: false,
+            ttl_secs: 1800,
+            whole_request_tokens: 300_000,
+            cacheable_prefix_tokens: 300_000,
+            estimated_compacted_input_tokens: 2048,
+            observed_total_input_tokens: Some(300_000),
+            observed_cache_read_tokens: Some(200_000),
+            observed_cache_write_tokens: Some(0),
+            cache_write_price_known: true,
+            profile,
+            canonical: serde_json::json!({"input": "x".repeat(900_000)}),
+            recent_turns: 2,
+            source_lineage: crate::model::SourceLineage {
+                digest: [2; 32],
+                item_count: 1,
+            },
+            keep_warm_safe: false,
+        };
+        let forwarded = serde_json::json!({"input":"summary"});
+        let estimate = estimates(&facts, &forwarded);
+        let expected = estimated_request_cost_micro_usd(&facts, estimate.original, true)
+            .and_then(|full| {
+                estimated_request_cost_micro_usd(&facts, estimate.forwarded, false)
+                    .and_then(|sent| full.checked_sub(sent))
+            })
+            .unwrap();
+        assert_eq!(estimate.gross, expected);
+        facts.observed_cache_read_tokens = None;
+        let uncached = estimates(&facts, &forwarded);
+        assert!(estimate.gross < uncached.gross);
     }
 
     #[tokio::test]

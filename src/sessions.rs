@@ -31,6 +31,10 @@ struct Session {
     /// idle. It is deliberately volatile and provider/model scoped: restart,
     /// eviction, or a different provider/model starts from no evidence.
     observed_post_idle_reuses: i64,
+    /// Conservative provider cache-bin floors for this exact lineage.
+    /// Missing counters never overwrite an existing floor.
+    observed_cache_read_floor: Option<i64>,
+    observed_cache_write_floor: Option<i64>,
     reuse_provider: Option<crate::model::ProviderKind>,
     reuse_model: Option<String>,
     idle_boundary_generation: Option<u64>,
@@ -59,6 +63,7 @@ pub struct GenerationGuard {
     generation: u64,
     guard: OwnedMutexGuard<Session>,
     post_idle_resume: bool,
+    post_idle_cache_evidence: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +113,7 @@ impl SessionRegistry {
     pub async fn begin(
         &self,
         id: String,
-        facts: RequestFacts,
+        mut facts: RequestFacts,
         headers: HeaderMap,
         recovered: Option<ActiveCheckpoint>,
     ) -> Result<GenerationGuard, String> {
@@ -156,6 +161,10 @@ impl SessionRegistry {
             || guard.reuse_model.as_deref() != Some(&facts.model)
         {
             guard.observed_post_idle_reuses = 0;
+            guard.observed_cache_read_floor = None;
+            guard.observed_cache_write_floor = None;
+            facts.observed_cache_read_tokens = None;
+            facts.observed_cache_write_tokens = None;
             guard.reuse_provider = Some(facts.provider);
             guard.reuse_model = Some(facts.model.clone());
             guard.idle_boundary_generation = None;
@@ -163,6 +172,20 @@ impl SessionRegistry {
             guard.native_compaction_pending = false;
             guard.native_compaction_lineage = None;
             guard.background_compaction_lineage = None;
+        }
+        if let Some(floor) = guard.observed_cache_read_floor {
+            facts.observed_cache_read_tokens = Some(
+                facts
+                    .observed_cache_read_tokens
+                    .map_or(floor, |observed| observed.min(floor)),
+            );
+        }
+        if let Some(floor) = guard.observed_cache_write_floor {
+            facts.observed_cache_write_tokens = Some(
+                facts
+                    .observed_cache_write_tokens
+                    .map_or(floor, |observed| observed.min(floor)),
+            );
         }
         if guard
             .verified_cache_hit_lineage
@@ -173,6 +196,11 @@ impl SessionRegistry {
             guard.native_compaction_pending = false;
             guard.native_compaction_lineage = None;
             guard.background_compaction_lineage = None;
+            guard.observed_post_idle_reuses = 0;
+            guard.observed_cache_read_floor = None;
+            guard.observed_cache_write_floor = None;
+            facts.observed_cache_read_tokens = None;
+            facts.observed_cache_write_tokens = None;
         }
         if guard
             .native_compaction_lineage
@@ -196,6 +224,10 @@ impl SessionRegistry {
             // A transcript branch is not evidence that the newly selected
             // lineage will be resumed after idle.
             guard.observed_post_idle_reuses = 0;
+            guard.observed_cache_read_floor = None;
+            guard.observed_cache_write_floor = None;
+            facts.observed_cache_read_tokens = None;
+            facts.observed_cache_write_tokens = None;
             guard.idle_boundary_generation = None;
         }
         let recovered = recovered.filter(|checkpoint| {
@@ -231,6 +263,7 @@ impl SessionRegistry {
             generation,
             guard,
             post_idle_resume,
+            post_idle_cache_evidence: false,
         })
     }
 
@@ -545,6 +578,94 @@ impl GenerationGuard {
             .observed_total_input_tokens = Some(tokens);
         Ok(())
     }
+    /// Propagate one successful provider usage record into the exact-session
+    /// facts. Cache-read evidence is retained as a monotone floor so later
+    /// economic admission never prices an unobserved cache hit optimistically.
+    pub fn record_provider_usage(&mut self, usage: &Usage) -> bool {
+        self.post_idle_cache_evidence = false;
+        let Some(facts) = self.guard.facts.as_ref() else {
+            return false;
+        };
+        let expected = match facts.provider {
+            crate::model::ProviderKind::OpenAiResponses
+            | crate::model::ProviderKind::OpenAiChat => {
+                crate::model::UsagePricingSemantics::OpenAiInputIncludesCacheSubsets
+            }
+            crate::model::ProviderKind::AnthropicMessages => {
+                crate::model::UsagePricingSemantics::Disjoint
+            }
+        };
+        if usage.pricing_semantics != expected
+            || usage.input_tokens < 0
+            || usage.cache_read_tokens < 0
+            || usage.cache_write_tokens < 0
+            || (usage.cache_read_reported
+                && usage
+                    .cache_read_tokens
+                    .checked_add(usage.cache_write_tokens)
+                    .is_none_or(|cached| {
+                        cached
+                            > match expected {
+                                crate::model::UsagePricingSemantics::OpenAiInputIncludesCacheSubsets => {
+                                    usage.input_tokens
+                                }
+                                crate::model::UsagePricingSemantics::Disjoint => usage
+                                    .input_tokens
+                                    .checked_add(usage.cache_read_tokens)
+                                    .and_then(|value| value.checked_add(usage.cache_write_tokens))
+                                    .unwrap_or(i64::MAX),
+                            }
+                    }))
+        {
+            return false;
+        }
+        let total = match expected {
+            crate::model::UsagePricingSemantics::OpenAiInputIncludesCacheSubsets => {
+                usage.input_tokens
+            }
+            crate::model::UsagePricingSemantics::Disjoint => usage
+                .input_tokens
+                .checked_add(usage.cache_read_tokens)
+                .and_then(|value| value.checked_add(usage.cache_write_tokens))
+                .unwrap_or(0),
+        };
+        if total <= 0 {
+            return false;
+        }
+        if self.post_idle_resume && !usage.cache_read_reported {
+            // A resumed provider turn without a cache bin cannot support a
+            // new exact-session reuse count. Discard prior post-idle count
+            // rather than letting a missing telemetry field trigger paid
+            // compaction on stale evidence.
+            self.guard.observed_post_idle_reuses = 0;
+        }
+        self.post_idle_cache_evidence = usage.cache_read_reported;
+        if usage.cache_read_reported {
+            self.guard.observed_cache_read_floor = Some(
+                self.guard
+                    .observed_cache_read_floor
+                    .map_or(usage.cache_read_tokens, |floor| {
+                        floor.min(usage.cache_read_tokens)
+                    }),
+            );
+        }
+        self.guard.observed_cache_write_floor = Some(
+            self.guard
+                .observed_cache_write_floor
+                .map_or(usage.cache_write_tokens, |floor| {
+                    floor.min(usage.cache_write_tokens)
+                }),
+        );
+        let read_floor = self.guard.observed_cache_read_floor;
+        let write_floor = self.guard.observed_cache_write_floor;
+        let facts = self.guard.facts.as_mut().expect("facts checked above");
+        facts.observed_total_input_tokens = Some(total);
+        if let Some(read_floor) = read_floor {
+            facts.observed_cache_read_tokens = Some(read_floor);
+        }
+        facts.observed_cache_write_tokens = write_floor;
+        true
+    }
     pub fn native_compaction_pending(&self) -> bool {
         self.guard.native_compaction_pending
     }
@@ -599,7 +720,14 @@ impl GenerationGuard {
     /// Counts only a completed post-idle resume with provider usage. Missing
     /// usage must not bootstrap the adaptive policy from a local estimate.
     pub fn record_post_idle_reuse(&mut self) {
-        if self.post_idle_resume {
+        if self.post_idle_resume
+            && self.post_idle_cache_evidence
+            && self
+                .guard
+                .facts
+                .as_ref()
+                .is_some_and(|facts| facts.observed_cache_read_tokens.is_some())
+        {
             self.guard.observed_post_idle_reuses =
                 self.guard.observed_post_idle_reuses.saturating_add(1);
             self.post_idle_resume = false;
@@ -666,6 +794,8 @@ mod tests {
             cacheable_prefix_tokens: 2048,
             estimated_compacted_input_tokens: 2048,
             observed_total_input_tokens: Some(2048),
+            observed_cache_read_tokens: None,
+            observed_cache_write_tokens: None,
             cache_write_price_known: true,
             profile: model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap(),
             source_lineage: crate::provider::source_lineage(
@@ -918,6 +1048,26 @@ mod tests {
             .unwrap();
         // Merely beginning a request cannot create evidence; it must be a
         // completed provider-accounted foreground generation.
+        resumed.record_post_idle_reuse();
+        assert_eq!(
+            resumed
+                .facts()
+                .and_then(|facts| facts.observed_cache_read_tokens),
+            None
+        );
+        assert!(resumed.record_provider_usage(&Usage {
+            input_tokens: 2_048,
+            cache_read_tokens: 1_024,
+            cache_read_reported: true,
+            pricing_semantics: crate::model::UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+            ..Usage::default()
+        }));
+        assert_eq!(
+            resumed
+                .facts()
+                .and_then(|facts| facts.observed_cache_read_tokens),
+            Some(1_024)
+        );
         resumed.record_post_idle_reuse();
         let resumed = resumed.complete();
         assert!(

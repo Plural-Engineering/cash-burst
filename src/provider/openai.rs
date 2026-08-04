@@ -275,6 +275,8 @@ impl ProviderAdapter for OpenAi {
             cacheable_prefix_tokens: 0,
             estimated_compacted_input_tokens: profile.estimated_compacted_input_tokens,
             observed_total_input_tokens: None,
+            observed_cache_read_tokens: None,
+            observed_cache_write_tokens: None,
             cache_write_price_known: true,
             profile,
             canonical: body.clone(),
