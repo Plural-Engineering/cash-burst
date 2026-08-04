@@ -481,6 +481,85 @@ pub fn estimated_request_cost_micro_usd(
         &facts.profile,
     )
 }
+
+/// Price the raw tokens avoided by one completed foreground request.
+///
+/// This deliberately uses the provider usage that completed the request,
+/// rather than cache bins retained on the session before that request. An
+/// explicit cache-read miss values every avoided token at the ordinary input
+/// rate. For a hit, only the portion covered by the provider's reported read
+/// bin is valued at the discounted read rate; any remaining avoided tokens
+/// stay at the ordinary rate. Missing or inconsistent provider bins are an
+/// accounting unknown and therefore return zero.
+pub fn estimated_gross_savings_from_usage(
+    facts: &RequestFacts,
+    usage: &Usage,
+    original_input_tokens: i64,
+    forwarded_input_tokens: i64,
+) -> i64 {
+    let raw_avoided_tokens = original_input_tokens
+        .saturating_sub(forwarded_input_tokens)
+        .max(0);
+    if raw_avoided_tokens == 0
+        || !facts.profile.pricing_known
+        || !facts.profile.cache_write_price_known
+        || !facts.cache_write_price_known
+        || usage.pricing_semantics != facts.profile.pricing_semantics
+        || usage.input_tokens < 0
+        || usage.output_tokens < 0
+        || usage.cache_read_tokens < 0
+        || usage.cache_write_tokens < 0
+        || !usage.cache_read_reported
+    {
+        return 0;
+    }
+    let total_input_tokens = match usage.pricing_semantics {
+        UsagePricingSemantics::OpenAiInputIncludesCacheSubsets => usage.input_tokens,
+        UsagePricingSemantics::Disjoint => usage
+            .input_tokens
+            .checked_add(usage.cache_read_tokens)
+            .and_then(|tokens| tokens.checked_add(usage.cache_write_tokens))
+            .unwrap_or(0),
+    };
+    let cached_tokens = usage
+        .cache_read_tokens
+        .checked_add(usage.cache_write_tokens);
+    if total_input_tokens <= 0
+        || cached_tokens.is_none()
+        || (matches!(
+            usage.pricing_semantics,
+            UsagePricingSemantics::OpenAiInputIncludesCacheSubsets
+        ) && cached_tokens.is_some_and(|cached| cached > usage.input_tokens))
+        || (usage.cache_write_tokens > 0 && !facts.profile.cache_write_price_known)
+    {
+        return 0;
+    }
+
+    // The local byte/token estimator may exceed the provider's billable input
+    // total. Never turn that mismatch into optimistic savings; raw avoided
+    // tokens remain recorded separately for diagnostics.
+    let avoided_tokens = raw_avoided_tokens.min(total_input_tokens);
+    let cached_avoided_tokens = usage.cache_read_tokens.min(avoided_tokens);
+    let uncached_avoided_tokens = avoided_tokens.saturating_sub(cached_avoided_tokens);
+    let price_tokens = |tokens: i64, price: i64| -> Option<i64> {
+        if tokens < 0 || price < 0 {
+            return None;
+        }
+        let units = i128::from(tokens).checked_mul(i128::from(price))?;
+        i64::try_from(units.checked_add(999_999)?.checked_div(1_000_000)?).ok()
+    };
+    let uncached_cost = price_tokens(
+        uncached_avoided_tokens,
+        facts.profile.input_micro_usd_per_million_tokens,
+    );
+    let cached_cost = price_tokens(
+        cached_avoided_tokens,
+        facts.profile.cache_read_micro_usd_per_million_tokens,
+    );
+    uncached_cost
+        .and_then(|uncached| cached_cost.and_then(|cached| uncached.checked_add(cached)))
+        .unwrap_or(0)
+}
 pub fn validate(bytes: &[u8], max_bytes: usize, max_item: usize) -> Result<Checkpoint, String> {
     if bytes.len() > max_bytes {
         return Err("checkpoint exceeds size limit".into());
@@ -783,6 +862,51 @@ mod tests {
         let decision = observed_reuse_economic_decision(&facts, 1).unwrap();
         assert_eq!(decision.expired_input_cost_micro_usd, 39_000);
         assert_eq!(decision.compacted_input_cost_micro_usd, 6_144);
+    }
+
+    #[test]
+    fn foreground_savings_uses_anthropic_disjoint_read_bins() {
+        let canonical = serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "context"}]
+        });
+        let mut facts = crate::provider::anthropic::Anthropic
+            .inspect_request(
+                &canonical,
+                &http::HeaderMap::from_iter([(
+                    http::header::HeaderName::from_static("x-cash-burst-session-id"),
+                    http::HeaderValue::from_static("anthropic-foreground-pricing"),
+                )]),
+            )
+            .unwrap();
+        facts.profile.input_micro_usd_per_million_tokens = 1_000_000;
+        facts.profile.cache_read_micro_usd_per_million_tokens = 100_000;
+        let miss = estimated_gross_savings_from_usage(
+            &facts,
+            &Usage {
+                input_tokens: 298_000,
+                cache_read_reported: true,
+                pricing_semantics: UsagePricingSemantics::Disjoint,
+                ..Usage::default()
+            },
+            300_000,
+            2_000,
+        );
+        let hit = estimated_gross_savings_from_usage(
+            &facts,
+            &Usage {
+                input_tokens: 98_000,
+                cache_read_tokens: 200_000,
+                cache_read_reported: true,
+                pricing_semantics: UsagePricingSemantics::Disjoint,
+                ..Usage::default()
+            },
+            300_000,
+            2_000,
+        );
+        assert_eq!(miss, 298_000);
+        assert_eq!(hit, 118_000);
+        assert!(miss > hit);
     }
 
     #[test]

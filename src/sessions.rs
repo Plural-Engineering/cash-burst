@@ -31,10 +31,14 @@ struct Session {
     /// idle. It is deliberately volatile and provider/model scoped: restart,
     /// eviction, or a different provider/model starts from no evidence.
     observed_post_idle_reuses: i64,
-    /// Conservative provider cache-bin floors for this exact lineage.
-    /// Missing counters never overwrite an existing floor.
-    observed_cache_read_floor: Option<i64>,
-    observed_cache_write_floor: Option<i64>,
+    /// Conservative provider cache-bin maxima for this exact lineage.
+    ///
+    /// A larger cached bin leaves less future savings to recover, so maxima
+    /// are the fail-closed statistic for adaptive admission. These values are
+    /// updated only after a completed post-idle resume; ordinary foreground
+    /// turns must never erase or inflate admission evidence.
+    observed_cache_read_max: Option<i64>,
+    observed_cache_write_max: Option<i64>,
     reuse_provider: Option<crate::model::ProviderKind>,
     reuse_model: Option<String>,
     idle_boundary_generation: Option<u64>,
@@ -64,6 +68,8 @@ pub struct GenerationGuard {
     guard: OwnedMutexGuard<Session>,
     post_idle_resume: bool,
     post_idle_cache_evidence: bool,
+    post_idle_cache_read_tokens: Option<i64>,
+    post_idle_cache_write_tokens: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,8 +167,8 @@ impl SessionRegistry {
             || guard.reuse_model.as_deref() != Some(&facts.model)
         {
             guard.observed_post_idle_reuses = 0;
-            guard.observed_cache_read_floor = None;
-            guard.observed_cache_write_floor = None;
+            guard.observed_cache_read_max = None;
+            guard.observed_cache_write_max = None;
             facts.observed_cache_read_tokens = None;
             facts.observed_cache_write_tokens = None;
             guard.reuse_provider = Some(facts.provider);
@@ -173,18 +179,18 @@ impl SessionRegistry {
             guard.native_compaction_lineage = None;
             guard.background_compaction_lineage = None;
         }
-        if let Some(floor) = guard.observed_cache_read_floor {
+        if let Some(maximum) = guard.observed_cache_read_max {
             facts.observed_cache_read_tokens = Some(
                 facts
                     .observed_cache_read_tokens
-                    .map_or(floor, |observed| observed.min(floor)),
+                    .map_or(maximum, |observed| observed.max(maximum)),
             );
         }
-        if let Some(floor) = guard.observed_cache_write_floor {
+        if let Some(maximum) = guard.observed_cache_write_max {
             facts.observed_cache_write_tokens = Some(
                 facts
                     .observed_cache_write_tokens
-                    .map_or(floor, |observed| observed.min(floor)),
+                    .map_or(maximum, |observed| observed.max(maximum)),
             );
         }
         if guard
@@ -197,8 +203,8 @@ impl SessionRegistry {
             guard.native_compaction_lineage = None;
             guard.background_compaction_lineage = None;
             guard.observed_post_idle_reuses = 0;
-            guard.observed_cache_read_floor = None;
-            guard.observed_cache_write_floor = None;
+            guard.observed_cache_read_max = None;
+            guard.observed_cache_write_max = None;
             facts.observed_cache_read_tokens = None;
             facts.observed_cache_write_tokens = None;
         }
@@ -224,8 +230,8 @@ impl SessionRegistry {
             // A transcript branch is not evidence that the newly selected
             // lineage will be resumed after idle.
             guard.observed_post_idle_reuses = 0;
-            guard.observed_cache_read_floor = None;
-            guard.observed_cache_write_floor = None;
+            guard.observed_cache_read_max = None;
+            guard.observed_cache_write_max = None;
             facts.observed_cache_read_tokens = None;
             facts.observed_cache_write_tokens = None;
             guard.idle_boundary_generation = None;
@@ -264,6 +270,8 @@ impl SessionRegistry {
             guard,
             post_idle_resume,
             post_idle_cache_evidence: false,
+            post_idle_cache_read_tokens: None,
+            post_idle_cache_write_tokens: None,
         })
     }
 
@@ -579,10 +587,13 @@ impl GenerationGuard {
         Ok(())
     }
     /// Propagate one successful provider usage record into the exact-session
-    /// facts. Cache-read evidence is retained as a monotone floor so later
-    /// economic admission never prices an unobserved cache hit optimistically.
+    /// facts. Cache-bin admission evidence is staged until
+    /// [`GenerationGuard::record_post_idle_reuse`] confirms that this was a
+    /// completed resume after the scheduler's idle boundary.
     pub fn record_provider_usage(&mut self, usage: &Usage) -> bool {
         self.post_idle_cache_evidence = false;
+        self.post_idle_cache_read_tokens = None;
+        self.post_idle_cache_write_tokens = None;
         let Some(facts) = self.guard.facts.as_ref() else {
             return false;
         };
@@ -617,6 +628,17 @@ impl GenerationGuard {
                             }
                     }))
         {
+            if self.post_idle_resume {
+                // Do not let stale reuse observations admit a checkpoint after
+                // a resumed turn with malformed provider accounting.
+                self.guard.observed_post_idle_reuses = 0;
+                self.guard.observed_cache_read_max = None;
+                self.guard.observed_cache_write_max = None;
+                if let Some(facts) = self.guard.facts.as_mut() {
+                    facts.observed_cache_read_tokens = None;
+                    facts.observed_cache_write_tokens = None;
+                }
+            }
             return false;
         }
         let total = match expected {
@@ -630,6 +652,15 @@ impl GenerationGuard {
                 .unwrap_or(0),
         };
         if total <= 0 {
+            if self.post_idle_resume {
+                self.guard.observed_post_idle_reuses = 0;
+                self.guard.observed_cache_read_max = None;
+                self.guard.observed_cache_write_max = None;
+                if let Some(facts) = self.guard.facts.as_mut() {
+                    facts.observed_cache_read_tokens = None;
+                    facts.observed_cache_write_tokens = None;
+                }
+            }
             return false;
         }
         if self.post_idle_resume && !usage.cache_read_reported {
@@ -638,32 +669,26 @@ impl GenerationGuard {
             // rather than letting a missing telemetry field trigger paid
             // compaction on stale evidence.
             self.guard.observed_post_idle_reuses = 0;
+            self.guard.observed_cache_read_max = None;
+            self.guard.observed_cache_write_max = None;
+            if let Some(facts) = self.guard.facts.as_mut() {
+                facts.observed_cache_read_tokens = None;
+                facts.observed_cache_write_tokens = None;
+            }
         }
         self.post_idle_cache_evidence = usage.cache_read_reported;
-        if usage.cache_read_reported {
-            self.guard.observed_cache_read_floor = Some(
-                self.guard
-                    .observed_cache_read_floor
-                    .map_or(usage.cache_read_tokens, |floor| {
-                        floor.min(usage.cache_read_tokens)
-                    }),
-            );
+        if self.post_idle_resume && usage.cache_read_reported {
+            self.post_idle_cache_read_tokens = Some(usage.cache_read_tokens);
+            self.post_idle_cache_write_tokens = Some(usage.cache_write_tokens);
         }
-        self.guard.observed_cache_write_floor = Some(
-            self.guard
-                .observed_cache_write_floor
-                .map_or(usage.cache_write_tokens, |floor| {
-                    floor.min(usage.cache_write_tokens)
-                }),
-        );
-        let read_floor = self.guard.observed_cache_read_floor;
-        let write_floor = self.guard.observed_cache_write_floor;
+        let read_max = self.guard.observed_cache_read_max;
+        let write_max = self.guard.observed_cache_write_max;
         let facts = self.guard.facts.as_mut().expect("facts checked above");
         facts.observed_total_input_tokens = Some(total);
-        if let Some(read_floor) = read_floor {
-            facts.observed_cache_read_tokens = Some(read_floor);
+        if let Some(read_max) = read_max {
+            facts.observed_cache_read_tokens = Some(read_max);
         }
-        facts.observed_cache_write_tokens = write_floor;
+        facts.observed_cache_write_tokens = write_max;
         true
     }
     pub fn native_compaction_pending(&self) -> bool {
@@ -722,15 +747,36 @@ impl GenerationGuard {
     pub fn record_post_idle_reuse(&mut self) {
         if self.post_idle_resume
             && self.post_idle_cache_evidence
-            && self
-                .guard
-                .facts
-                .as_ref()
-                .is_some_and(|facts| facts.observed_cache_read_tokens.is_some())
+            && self.post_idle_cache_read_tokens.is_some()
         {
             self.guard.observed_post_idle_reuses =
                 self.guard.observed_post_idle_reuses.saturating_add(1);
+            let read_tokens = self
+                .post_idle_cache_read_tokens
+                .expect("post-idle cache evidence checked above");
+            let write_tokens = self
+                .post_idle_cache_write_tokens
+                .expect("post-idle cache evidence checked above");
+            self.guard.observed_cache_read_max = Some(
+                self.guard
+                    .observed_cache_read_max
+                    .map_or(read_tokens, |maximum| maximum.max(read_tokens)),
+            );
+            self.guard.observed_cache_write_max = Some(
+                self.guard
+                    .observed_cache_write_max
+                    .map_or(write_tokens, |maximum| maximum.max(write_tokens)),
+            );
+            let read_max = self.guard.observed_cache_read_max;
+            let write_max = self.guard.observed_cache_write_max;
+            if let Some(facts) = self.guard.facts.as_mut() {
+                facts.observed_cache_read_tokens = read_max;
+                facts.observed_cache_write_tokens = write_max;
+            }
             self.post_idle_resume = false;
+            self.post_idle_cache_evidence = false;
+            self.post_idle_cache_read_tokens = None;
+            self.post_idle_cache_write_tokens = None;
         }
     }
     pub fn activate(&mut self, checkpoint: ActiveCheckpoint) -> Result<(), String> {
@@ -814,6 +860,25 @@ mod tests {
         facts.source_lineage = source_lineage(ProviderKind::OpenAiResponses, &input).unwrap();
         facts.canonical = input;
         facts
+    }
+
+    fn admission_facts() -> RequestFacts {
+        let mut facts = facts();
+        facts.whole_request_tokens = 40_000;
+        facts.cacheable_prefix_tokens = 30_000;
+        facts.estimated_compacted_input_tokens = 2_048;
+        facts.observed_total_input_tokens = Some(40_000);
+        facts
+    }
+
+    fn openai_usage(cache_read_tokens: i64) -> Usage {
+        Usage {
+            input_tokens: 40_000,
+            cache_read_tokens,
+            cache_read_reported: true,
+            pricing_semantics: crate::model::UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+            ..Usage::default()
+        }
     }
 
     fn recovered(lineage: SourceLineage) -> ActiveCheckpoint {
@@ -1066,9 +1131,16 @@ mod tests {
             resumed
                 .facts()
                 .and_then(|facts| facts.observed_cache_read_tokens),
-            Some(1_024)
+            None,
+            "a provider bin is staged until the turn is recorded as post-idle reuse"
         );
         resumed.record_post_idle_reuse();
+        assert_eq!(
+            resumed
+                .facts()
+                .and_then(|facts| facts.observed_cache_read_tokens),
+            Some(1_024)
+        );
         let resumed = resumed.complete();
         assert!(
             sessions
@@ -1080,6 +1152,155 @@ mod tests {
                 .adaptive_checkpoint_state("reuse", resumed.generation)
                 .await,
             Some(AdaptiveCheckpointState::ObservedReuse(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_cache_miss_does_not_erase_post_idle_cache_evidence() {
+        let sessions = SessionRegistry::default();
+        let mut initial = sessions
+            .begin(
+                "admission".into(),
+                admission_facts(),
+                HeaderMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(initial.record_provider_usage(&openai_usage(0)));
+        assert_eq!(
+            initial
+                .facts()
+                .and_then(|facts| facts.observed_cache_read_tokens),
+            None,
+            "non-idle usage cannot become admission evidence"
+        );
+        let initial = initial.complete();
+        assert!(
+            sessions
+                .mark_idle_boundary("admission", initial.generation)
+                .await
+        );
+
+        let mut resumed = sessions
+            .begin(
+                "admission".into(),
+                admission_facts(),
+                HeaderMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(resumed.record_provider_usage(&openai_usage(30_000)));
+        assert_eq!(
+            resumed
+                .facts()
+                .and_then(|facts| facts.observed_cache_read_tokens),
+            None,
+            "post-idle evidence is staged until the turn completes"
+        );
+        resumed.record_post_idle_reuse();
+        assert_eq!(
+            resumed
+                .facts()
+                .and_then(|facts| facts.observed_cache_read_tokens),
+            Some(30_000)
+        );
+        let resumed = resumed.complete();
+        assert!(
+            sessions
+                .mark_idle_boundary("admission", resumed.generation)
+                .await
+        );
+        assert_eq!(
+            sessions
+                .adaptive_checkpoint_state("admission", resumed.generation)
+                .await,
+            Some(AdaptiveCheckpointState::ObservedReuse(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn post_idle_admission_uses_max_cache_read_not_zero_biased_minimum() {
+        let sessions = SessionRegistry::default();
+        let first = sessions
+            .begin(
+                "max-evidence".into(),
+                admission_facts(),
+                HeaderMap::new(),
+                None,
+            )
+            .await
+            .unwrap()
+            .complete();
+        assert!(
+            sessions
+                .mark_idle_boundary("max-evidence", first.generation)
+                .await
+        );
+
+        let mut miss = sessions
+            .begin(
+                "max-evidence".into(),
+                admission_facts(),
+                HeaderMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(miss.record_provider_usage(&openai_usage(0)));
+        miss.record_post_idle_reuse();
+        let miss = miss.complete();
+        assert!(
+            sessions
+                .mark_idle_boundary("max-evidence", miss.generation)
+                .await
+        );
+
+        let mut hit = sessions
+            .begin(
+                "max-evidence".into(),
+                admission_facts(),
+                HeaderMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(hit.record_provider_usage(&openai_usage(30_000)));
+        hit.record_post_idle_reuse();
+        assert_eq!(
+            hit.facts()
+                .and_then(|facts| facts.observed_cache_read_tokens),
+            Some(30_000),
+            "the lower-savings, cache-friendlier sample must win"
+        );
+        let _hit = hit.complete();
+
+        // This turn is not post-idle. Neither a hit nor a miss may change the
+        // count or the conservative cache-bin maximum.
+        let mut ordinary = sessions
+            .begin(
+                "max-evidence".into(),
+                admission_facts(),
+                HeaderMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(ordinary.record_provider_usage(&openai_usage(0)));
+        ordinary.record_post_idle_reuse();
+        assert_eq!(
+            ordinary
+                .facts()
+                .and_then(|facts| facts.observed_cache_read_tokens),
+            Some(30_000)
+        );
+        let ordinary = ordinary.complete();
+        assert_eq!(
+            sessions
+                .adaptive_checkpoint_state("max-evidence", ordinary.generation)
+                .await,
+            Some(AdaptiveCheckpointState::ObservedReuse(2))
         );
     }
 

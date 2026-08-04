@@ -1,8 +1,8 @@
 //! Loopback reverse proxy. Streaming bodies are forwarded byte-for-byte.
 use crate::{
     checkpoint::{
-        checkpoint_cost_micro_usd, estimated_request_cost_micro_usd,
-        observed_reuse_economic_decision, request_economic_decision, validate,
+        checkpoint_cost_micro_usd, observed_reuse_economic_decision, request_economic_decision,
+        validate,
     },
     config::{CompactionPolicy, Config},
     model::{Checkpoint, RequestFacts, Usage},
@@ -513,9 +513,14 @@ async fn complete_success(
             guard.record_post_idle_reuse();
         }
     }
+    // Provider bins are only known after the response completes. Use the
+    // generation's current facts for accounting; the decoder snapshot passed
+    // into this function predates those bins and is retained only for lineage
+    // and scheduling identity.
+    let accounting_facts = guard.facts().cloned().unwrap_or(facts.clone());
     let recorded = record(
         state,
-        &facts,
+        &accounting_facts,
         usage,
         estimate,
         cache_observation,
@@ -1213,30 +1218,14 @@ fn is_provider_error(value: &serde_json::Value) -> bool {
 struct RequestEstimate {
     original: i64,
     forwarded: i64,
-    gross: i64,
 }
 
 fn estimates(facts: &RequestFacts, forwarded: &serde_json::Value) -> RequestEstimate {
     let original = crate::provider::estimated_tokens(&facts.canonical);
     let forwarded = crate::provider::estimated_tokens(forwarded);
-    // The original lineage can reuse only the cache bin actually observed for
-    // this exact session. A rewritten compacted payload starts a new lineage,
-    // so it is priced uncached until a later provider response proves a hit.
-    let gross = estimated_request_cost_micro_usd(
-        facts,
-        original,
-        facts.observed_cache_read_tokens.is_some(),
-    )
-    .and_then(|full| {
-        estimated_request_cost_micro_usd(facts, forwarded, false)
-            .and_then(|sent| full.checked_sub(sent))
-    })
-    .unwrap_or(0)
-    .max(0);
     RequestEstimate {
         original,
         forwarded,
-        gross,
     }
 }
 
@@ -1251,12 +1240,18 @@ async fn record(
 ) -> bool {
     if let Some(usage) = usage {
         let iteration_count = usage.iteration_count;
+        let gross = crate::checkpoint::estimated_gross_savings_from_usage(
+            facts,
+            &usage,
+            estimate.original,
+            estimate.forwarded,
+        );
         let mut event = MetricEvent::from_usage(facts, usage);
         event.estimated_uncompacted_input_tokens = estimate.original;
         event.estimated_forwarded_input_tokens = estimate.forwarded;
         event.estimated_avoided_tokens =
             estimate.original.saturating_sub(estimate.forwarded).max(0);
-        event.estimated_gross_savings_micro_usd = estimate.gross;
+        event.estimated_gross_savings_micro_usd = gross;
         event.pricing_profile_version = facts.profile.name.clone();
         let cache_label = match cache_observation {
             CacheObservation::Hit => ";cache_hit",
@@ -1724,12 +1719,13 @@ impl Stream for Tee {
 mod tests {
     use super::{
         BackgroundResponseExpectation, OpenAiRoute, SseParser, background_response_success,
-        estimated_request_cost_micro_usd, estimates, forward_headers,
-        native_openai_compaction_envelope, openai_route, upstream_client, upstream_target,
+        estimates, forward_headers, native_openai_compaction_envelope, openai_route,
+        upstream_client, upstream_target,
     };
     use crate::{
+        checkpoint::estimated_gross_savings_from_usage,
         config::Config,
-        model::{ProviderKind, RequestFacts},
+        model::{ProviderKind, RequestFacts, Usage, UsagePricingSemantics},
         provider::{adapter, model_profile},
     };
     use axum::{Router, http::header::HOST, routing::post};
@@ -1889,19 +1885,41 @@ mod tests {
         };
         let compact = estimates(&facts, &serde_json::json!({"input":"summary"}));
         assert!(compact.original > compact.forwarded);
-        assert!(compact.gross > 0);
+        assert_eq!(
+            estimated_gross_savings_from_usage(
+                &facts,
+                &Usage::default(),
+                compact.original,
+                compact.forwarded
+            ),
+            0,
+            "before provider usage completes, gross savings must remain unknown"
+        );
         let unchanged = estimates(&facts, &facts.canonical);
         assert_eq!(unchanged.original, unchanged.forwarded);
-        assert_eq!(unchanged.gross, 0);
+        assert_eq!(
+            estimated_gross_savings_from_usage(
+                &facts,
+                &Usage {
+                    input_tokens: 300_000,
+                    cache_read_reported: true,
+                    pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+                    ..Usage::default()
+                },
+                unchanged.original,
+                unchanged.forwarded,
+            ),
+            0
+        );
     }
 
     #[test]
-    fn request_savings_estimate_prices_only_observed_cache_reads() {
+    fn completed_usage_prices_miss_hit_and_missing_bins_conservatively() {
         let mut profile =
             model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
         profile.input_micro_usd_per_million_tokens = 1_000_000;
         profile.cache_read_micro_usd_per_million_tokens = 100_000;
-        let mut facts = RequestFacts {
+        let facts = RequestFacts {
             provider: ProviderKind::OpenAiResponses,
             model: "gpt-5.6-terra".into(),
             session_id: "cache-estimate".into(),
@@ -1925,16 +1943,61 @@ mod tests {
         };
         let forwarded = serde_json::json!({"input":"summary"});
         let estimate = estimates(&facts, &forwarded);
-        let expected = estimated_request_cost_micro_usd(&facts, estimate.original, true)
-            .and_then(|full| {
-                estimated_request_cost_micro_usd(&facts, estimate.forwarded, false)
-                    .and_then(|sent| full.checked_sub(sent))
-            })
-            .unwrap();
-        assert_eq!(estimate.gross, expected);
-        facts.observed_cache_read_tokens = None;
-        let uncached = estimates(&facts, &forwarded);
-        assert!(estimate.gross < uncached.gross);
+        let miss = estimated_gross_savings_from_usage(
+            &facts,
+            &Usage {
+                input_tokens: 300_000,
+                cache_read_tokens: 0,
+                cache_read_reported: true,
+                pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+                ..Usage::default()
+            },
+            estimate.original,
+            estimate.forwarded,
+        );
+        let hit = estimated_gross_savings_from_usage(
+            &facts,
+            &Usage {
+                input_tokens: 300_000,
+                cache_read_tokens: 200_000,
+                cache_read_reported: true,
+                pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+                ..Usage::default()
+            },
+            estimate.original,
+            estimate.forwarded,
+        );
+        assert!(miss > hit && hit > 0);
+        assert_eq!(
+            estimated_gross_savings_from_usage(
+                &facts,
+                &Usage {
+                    input_tokens: 300_000,
+                    pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+                    ..Usage::default()
+                },
+                estimate.original,
+                estimate.forwarded,
+            ),
+            0,
+            "missing cache-read telemetry fails closed"
+        );
+        assert_eq!(
+            estimated_gross_savings_from_usage(
+                &facts,
+                &Usage {
+                    input_tokens: 10,
+                    cache_read_tokens: 11,
+                    cache_read_reported: true,
+                    pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+                    ..Usage::default()
+                },
+                estimate.original,
+                estimate.forwarded,
+            ),
+            0,
+            "inconsistent provider bins fail closed"
+        );
     }
 
     #[tokio::test]
