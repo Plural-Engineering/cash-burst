@@ -233,6 +233,47 @@ class BrowserGymProofTests(unittest.TestCase):
         self.assertTrue(proof["complete"])
         self.assertEqual(proof["official_turn_started_count"], LONG_HORIZON_TOTAL_STEPS)
 
+    def test_run_adapter_uses_canonical_plan_turn_count_for_timeout(self) -> None:
+        prereg, source_lock = campaign.load_registration()
+        plan = campaign.build_plan(prereg, "adaptive", source_lock)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(
+                campaign.campaign,
+                "command",
+                return_value={"returncode": 0},
+            ) as command:
+                result, execution = campaign.campaign.run_adapter(
+                    plan,
+                    endpoint="https://example.invalid",
+                    artifact_dir=root / "artifacts",
+                    runtime_dir=root / "runtime" / "session",
+                    preregistration=prereg,
+                    control_url="http://127.0.0.1:1",
+                    control_secret="test-secret",
+                )
+
+        self.assertEqual(result["status"], "incomplete_missing_adapter_result")
+        self.assertEqual(execution["returncode"], 0)
+        self.assertEqual(command.call_args.kwargs["timeout"], 2960)
+
+    def test_run_adapter_rejects_missing_or_invalid_plan_turn_count(self) -> None:
+        prereg, source_lock = campaign.load_registration()
+        plan = campaign.build_plan(prereg, "none", source_lock)
+        plan["expected_turn_count"] = None
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(ValueError, "expected_turn_count"):
+                campaign.campaign.run_adapter(
+                    plan,
+                    endpoint="https://example.invalid",
+                    artifact_dir=root / "artifacts",
+                    runtime_dir=root / "runtime" / "session",
+                    preregistration=prereg,
+                    control_url="http://127.0.0.1:1",
+                    control_secret="test-secret",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

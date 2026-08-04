@@ -972,7 +972,22 @@ def run_adapter(
         "browsergym_miniwob_long_horizon",
     }:
         mechanism = preregistration["idle_mechanism"]
-        expected_turns = int(preregistration["expected_turn_count"])
+        # The adapter timeout is derived from the immutable registered plan,
+        # not a suite-specific preregistration field.  BrowserGym registers
+        # its action count as ``expected_action_turn_count`` while its
+        # canonical plan exposes the shared ``expected_turn_count`` key.
+        # Reject malformed plans before starting an arm so a bad registration
+        # cannot silently produce an under/over-sized timeout.
+        expected_turns_value = plan.get("expected_turn_count")
+        if (
+            isinstance(expected_turns_value, bool)
+            or not isinstance(expected_turns_value, int)
+            or expected_turns_value <= 0
+        ):
+            raise ValueError(
+                "registered plan must contain a positive integer expected_turn_count"
+            )
+        expected_turns = expected_turns_value
         registered_idle = float(mechanism["idle_seconds"])
         settle = float(mechanism["background_settle_seconds"])
         idle_horizon = max(0, expected_turns - 1) * (registered_idle + settle)
