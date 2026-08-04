@@ -6,7 +6,7 @@ use crate::{
     },
     config::{CompactionPolicy, Config},
     model::{Checkpoint, RequestFacts, Usage},
-    provider::{NativeCompactionRequest, adapter, kind_for_path},
+    provider::{NativeCompactionRequest, adapter, contains_sensitive_state, kind_for_path},
     scheduler::Scheduler,
     sessions::{CacheObservation, SessionRegistry},
     store::{CheckpointRecoveryRequest, Store, metrics::MetricEvent},
@@ -225,6 +225,8 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    let sensitive_state = matches!(state.config.compaction_policy, CompactionPolicy::Adaptive)
+        && contains_sensitive_state(&json);
     let configured_ttl = if matches!(
         facts.provider,
         crate::model::ProviderKind::AnthropicMessages
@@ -261,6 +263,24 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
                 .into_response();
         }
     }
+    if sensitive_state
+        && state
+            .store
+            .invalidate_checkpoint(
+                &facts.session_id,
+                &format!("{:?}", facts.provider),
+                &facts.model,
+            )
+            .await
+            .is_err()
+    {
+        state.persistence_healthy.store(false, Ordering::Release);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sensitive state recovery required",
+        )
+            .into_response();
+    }
     let recovered = match state.store.recover_checkpoint(CheckpointRecoveryRequest {
         session_id: facts.session_id.clone(),
         provider: format!("{:?}", facts.provider),
@@ -280,24 +300,32 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     // The no-compaction control must be full-context: it may observe traffic
     // for provider accounting but never activates or rewrites from a saved
     // checkpoint.
-    let recovered = if matches!(state.config.compaction_policy, CompactionPolicy::None) {
-        None
-    } else {
-        recovered
-    };
+    let recovered =
+        if sensitive_state || matches!(state.config.compaction_policy, CompactionPolicy::None) {
+            None
+        } else {
+            recovered
+        };
     let mut guard = match state
         .sessions
-        .begin(
+        .begin_with_sensitivity(
             facts.session_id.clone(),
             facts.clone(),
             checkpoint_headers(&headers),
             recovered,
+            sensitive_state,
         )
         .await
     {
         Ok(guard) => guard,
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "session unavailable").into_response(),
     };
+    if sensitive_state {
+        // This is a local zero-provider-work outcome.  The original request
+        // remains byte-for-byte eligible for forwarding below; only Adaptive
+        // checkpoint/native-compaction work is suppressed.
+        record_background(&state, &facts, "checkpoint", "sensitive_state_skip", None).await;
+    }
     let mut upstream_json = match guard.active_checkpoint() {
         Some(checkpoint) => match provider.rewrite_request(
             &facts,
@@ -624,6 +652,12 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     let Some((facts, headers)) = state.sessions.idle_snapshot(&id, generation).await else {
         return;
     };
+    if state.sessions.sensitive_state(&id, generation).await {
+        // The admission metric is recorded when the sensitive foreground
+        // request begins.  Do not make a provider call or emit a second row
+        // while the scheduler observes this blocked generation.
+        return;
+    }
     let observed_post_idle_reuses =
         if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
             // Reaching the authenticated idle boundary is itself evidence for a

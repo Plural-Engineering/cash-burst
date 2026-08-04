@@ -92,6 +92,12 @@ type ExistingCheckpoint = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
 enum Command {
     Record(Box<MetricEvent>, mpsc::Sender<Result<(), String>>),
     Activate(Box<ActivationCommand>),
+    InvalidateCheckpoint {
+        session_hash: Hash,
+        provider: String,
+        model: String,
+        reply: mpsc::Sender<Result<usize, String>>,
+    },
     Prune(i64, mpsc::Sender<Result<usize, String>>),
     Probe(mpsc::Sender<Result<(), String>>),
     Close(mpsc::Sender<()>),
@@ -258,6 +264,48 @@ impl Store {
         })
         .await
         .map_err(|_| "persistence writer closed")?
+    }
+
+    /// Remove a checkpoint after a sensitive request has extended or replaced
+    /// its source transcript.  This is a durable safety boundary: clearing
+    /// only volatile session state would allow the old opaque checkpoint to
+    /// reappear after a daemon restart.
+    pub async fn invalidate_checkpoint(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<usize, String> {
+        if session_id.is_empty() || provider.is_empty() || model.is_empty() {
+            return Err("invalid checkpoint invalidation request".into());
+        }
+        let store = self.clone();
+        let session_id = session_id.to_owned();
+        let provider = provider.to_owned();
+        let model = model.to_owned();
+        tokio::task::spawn_blocking(move || {
+            store.invalidate_checkpoint_sync(&session_id, &provider, &model)
+        })
+        .await
+        .map_err(|_| "persistence writer closed")?
+    }
+
+    pub fn invalidate_checkpoint_sync(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: &str,
+    ) -> Result<usize, String> {
+        if session_id.is_empty() || provider.is_empty() || model.is_empty() {
+            return Err("invalid checkpoint invalidation request".into());
+        }
+        let session_hash = self.hash(session_id);
+        self.call(|reply| Command::InvalidateCheckpoint {
+            session_hash,
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            reply,
+        })
     }
 
     pub fn activate_checkpoint_without_event_sync(
@@ -488,6 +536,18 @@ fn writer_loop(
                     write_activation(&mut conn, activation, event, hash, bytes, checkpoint_hash)
                 });
             }
+            Command::InvalidateCheckpoint {
+                session_hash,
+                provider,
+                model,
+                reply,
+            } => {
+                let _ = reply.send(if injected_failure {
+                    Err("injected persistence failure".into())
+                } else {
+                    invalidate_checkpoint(&mut conn, &session_hash, &provider, &model)
+                });
+            }
             Command::Prune(now, reply) => {
                 let cutoff = now.saturating_sub(retention_days.saturating_mul(86_400));
                 let _ = reply.send(prune_events(&mut conn, cutoff, now));
@@ -511,6 +571,25 @@ fn writer_loop(
             }
         }
     }
+}
+
+fn invalidate_checkpoint(
+    conn: &mut Connection,
+    session_hash: &Hash,
+    provider: &str,
+    model: &str,
+) -> Result<usize, String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| "checkpoint invalidation failed")?;
+    let changed = tx
+        .execute(
+            "DELETE FROM checkpoints WHERE session_hash=?1 AND provider=?2 AND model=?3",
+            params![session_hash.as_bytes(), provider, model],
+        )
+        .map_err(|_| "checkpoint invalidation failed")?;
+    tx.commit().map_err(|_| "checkpoint invalidation failed")?;
+    Ok(changed)
 }
 
 fn prune_events(conn: &mut Connection, cutoff: i64, now: i64) -> Result<usize, String> {

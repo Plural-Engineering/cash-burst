@@ -9,10 +9,12 @@ use axum::{
 };
 use cash_burst::{
     config::{CompactionPolicy, Config},
+    model::{Checkpoint, ProviderKind},
+    provider::source_lineage,
     proxy::{ProxyState, router},
     scheduler::Scheduler,
     sessions::SessionRegistry,
-    store::{Store, metrics::StatsFilter},
+    store::{CheckpointActivation, CheckpointRecoveryRequest, Store, metrics::StatsFilter},
 };
 use futures_util::{StreamExt, stream};
 use std::{
@@ -3056,4 +3058,208 @@ fn native_tool_items_survive_provider_rewrites() {
             .and_then(serde_json::Value::as_str)
             == Some("tool_result")
     }));
+}
+
+#[tokio::test]
+async fn adaptive_sensitive_tool_schemas_skip_compaction_for_openai_and_anthropic() {
+    let openai_body = serde_json::to_vec(&serde_json::json!({
+        "model": "gpt-5.6-terra",
+        "store": false,
+        "input": [{"role": "user", "content": "create a ticket"}],
+        "tools": [{
+            "type": "function",
+            "name": "create_ticket",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "password": {"type": "string"}
+                }
+            }
+        }]
+    }))
+    .unwrap();
+    let openai_store = Store::memory_with_key([43; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        short_ttl_config(),
+        openai_store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![
+                br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#
+                    .to_vec(),
+            ],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let response = post(
+        &proxy,
+        "/v1/responses",
+        "sensitive-openai",
+        openai_body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.unwrap();
+    eventually_seen(&upstream, 1).await;
+    eventually_events(&openai_store, 2).await;
+    checkpoint_never_activates_within(
+        &sessions,
+        &upstream,
+        "sensitive-openai",
+        Duration::from_millis(1_100),
+    )
+    .await;
+    assert_eq!(upstream.seen.lock().await[0], openai_body);
+    assert!(
+        openai_store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .background_outcomes
+            .iter()
+            .any(|outcome| outcome.outcome == "sensitive_state_skip")
+    );
+
+    let anthropic_body = serde_json::to_vec(&serde_json::json!({
+        "model": "claude-sonnet-4-20250514",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "create a ticket"}],
+        "tools": [{
+            "name": "create_ticket",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "password": {"type": "string"}
+                }
+            }
+        }]
+    }))
+    .unwrap();
+    let anthropic_store = Store::memory_with_key([44; 32]);
+    let mut anthropic_config = Config::default();
+    anthropic_config.compaction_policy = CompactionPolicy::Adaptive;
+    let (proxy, upstream, _sessions) = pipeline_with(
+        anthropic_config,
+        anthropic_store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![
+                br#"{"type":"message","content":[],"usage":{"input_tokens":100,"output_tokens":1}}"#
+                    .to_vec(),
+            ],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let response = post(
+        &proxy,
+        "/v1/messages",
+        "sensitive-anthropic",
+        anthropic_body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.unwrap();
+    eventually_seen(&upstream, 1).await;
+    eventually_events(&anthropic_store, 2).await;
+    assert_eq!(upstream.seen.lock().await[0], anthropic_body);
+    assert!(
+        anthropic_store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .background_outcomes
+            .iter()
+            .any(|outcome| outcome.outcome == "sensitive_state_skip")
+    );
+}
+
+#[tokio::test]
+async fn adaptive_sensitive_suffix_cannot_recover_or_rewrite_checkpoint() {
+    let base = serde_json::json!({
+        "model": "gpt-5.6-terra",
+        "store": false,
+        "input": [{"role": "user", "content": "safe prefix"}]
+    });
+    let sensitive = serde_json::json!({
+        "model": "gpt-5.6-terra",
+        "store": false,
+        "input": [
+            {"role": "user", "content": "safe prefix"},
+            {"role": "user", "content": "password=do-not-summarize"}
+        ]
+    });
+    let source = source_lineage(ProviderKind::OpenAiResponses, &base).unwrap();
+    let durable_store = Store::memory_with_key([45; 32]);
+    durable_store
+        .activate_checkpoint_without_event_sync(CheckpointActivation {
+            session_id: "sensitive-suffix".into(),
+            provider: format!("{:?}", ProviderKind::OpenAiResponses),
+            model: "gpt-5.6-terra".into(),
+            generation: 1,
+            created_at: 0,
+            expires_at: i64::MAX,
+            checkpoint: Checkpoint {
+                facts: vec!["safe summary".into()],
+                decisions: Vec::new(),
+                constraints: Vec::new(),
+                open_tasks: Vec::new(),
+                artifacts: Vec::new(),
+                recent_context: "safe".into(),
+                provider_native_output: Vec::new(),
+            },
+            source_lineage: source,
+            provenance: "test:sensitive".into(),
+        })
+        .unwrap();
+    let sensitive_body = serde_json::to_vec(&sensitive).unwrap();
+    let (proxy, upstream, sessions) = pipeline_with(
+        short_ttl_config(),
+        durable_store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![
+                br#"{"output":[],"usage":{"input_tokens":100,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#
+                    .to_vec(),
+            ],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let response = post(
+        &proxy,
+        "/v1/responses",
+        "sensitive-suffix",
+        sensitive_body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.unwrap();
+    eventually_seen(&upstream, 1).await;
+    eventually_events(&durable_store, 2).await;
+    assert_eq!(upstream.seen.lock().await[0], sensitive_body);
+    assert!(sessions.checkpoint("sensitive-suffix").await.is_none());
+    assert!(
+        durable_store
+            .recover_checkpoint(CheckpointRecoveryRequest {
+                session_id: "sensitive-suffix".into(),
+                provider: format!("{:?}", ProviderKind::OpenAiResponses),
+                model: "gpt-5.6-terra".into(),
+                now: i64::MAX - 1,
+            })
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        durable_store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .background_outcomes
+            .iter()
+            .any(|outcome| outcome.outcome == "sensitive_state_skip")
+    );
 }

@@ -244,6 +244,86 @@ pub fn request_extends_checkpoint(facts: &RequestFacts, checkpoint: &SourceLinea
         && source_lineage_at(facts.provider, &facts.canonical, checkpoint.item_count)
             .is_ok_and(|candidate| candidate.digest == checkpoint.digest)
 }
+
+/// Returns whether a provider request contains credential- or secret-bearing
+/// state.  This deliberately operates on the already parsed request only:
+/// no value is copied into metrics, logs, or a provider request by the scan.
+///
+/// The same structural walk is used for OpenAI `input`/`tools`, OpenAI Chat
+/// `messages`/`tools`, and Anthropic `messages`/`tools`, keeping the policy
+/// provider agnostic while remaining conservative around tool schemas.
+pub fn contains_sensitive_state(value: &Value) -> bool {
+    fn normalize_key(key: &str) -> String {
+        key.chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    fn sensitive_key(key: &str) -> bool {
+        let key = normalize_key(key);
+        const EXACT: &[&str] = &[
+            "password",
+            "passwd",
+            "passphrase",
+            "secret",
+            "credential",
+            "credentials",
+            "apikey",
+            "accesskey",
+            "accesstoken",
+            "refreshtoken",
+            "idtoken",
+            "authtoken",
+            "apitoken",
+            "bearertoken",
+            "sessiontoken",
+            "oauthtoken",
+            "privatekey",
+            "sshkey",
+            "username",
+        ];
+        EXACT.iter().any(|term| key == *term || key.contains(term))
+            || key == "token"
+            || key.ends_with("token")
+    }
+
+    fn sensitive_text(text: &str) -> bool {
+        let text = text.to_ascii_lowercase();
+        [
+            "password",
+            "passwd",
+            "passphrase",
+            "secret",
+            "credential",
+            "username",
+            "api key",
+            "api_key",
+            "access token",
+            "access_token",
+            "refresh token",
+            "refresh_token",
+            "client secret",
+            "client_secret",
+            "private key",
+            "private_key",
+            "bearer ",
+            "authorization:",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
+    }
+
+    match value {
+        Value::Object(object) => object
+            .iter()
+            .any(|(key, value)| sensitive_key(key) || contains_sensitive_state(value)),
+        Value::Array(values) => values.iter().any(contains_sensitive_state),
+        Value::String(text) => sensitive_text(text),
+        Value::Bool(_) | Value::Number(_) | Value::Null => false,
+    }
+}
+
 pub fn model_profile(
     kind: ProviderKind,
     model: &str,
@@ -547,7 +627,10 @@ pub(crate) fn explicit_header(h: &HeaderMap) -> Result<Option<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{model_profile, request_extends_checkpoint, source_lineage, ttl_seconds};
+    use super::{
+        contains_sensitive_state, model_profile, request_extends_checkpoint, source_lineage,
+        ttl_seconds,
+    };
     use crate::{
         model::{ProviderKind, RequestFacts},
         provider::openai::OpenAi,
@@ -713,5 +796,44 @@ mod tests {
         ] {
             assert!(!request_extends_checkpoint(&facts(stale), &checkpoint));
         }
+    }
+
+    #[test]
+    fn sensitivity_scan_rejects_credential_bearing_tool_schemas() {
+        assert!(contains_sensitive_state(&json!({
+            "tools": [{
+                "type": "function",
+                "name": "create_ticket",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "username": {"type": "string"},
+                        "password": {"type": "string"}
+                    }
+                }
+            }]
+        })));
+        assert!(contains_sensitive_state(&json!({
+            "messages": [{"role": "user", "content": "use the bearer token"}]
+        })));
+    }
+
+    #[test]
+    fn sensitivity_scan_keeps_normal_tool_schema_and_controls_eligible() {
+        assert!(!contains_sensitive_state(&json!({
+            "model": "gpt-5.6-terra",
+            "max_tokens": 1024,
+            "tools": [{
+                "type": "function",
+                "name": "create_ticket",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "priority": {"type": "integer"}
+                    }
+                }
+            }]
+        })));
     }
 }

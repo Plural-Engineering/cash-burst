@@ -55,6 +55,11 @@ struct Session {
     /// foreground native path. The lineage is retained so a branch or replay
     /// cannot consume the admission.
     background_compaction_lineage: Option<SourceLineage>,
+    /// Adaptive compaction is disabled for a generation whose exact request
+    /// contains credential- or secret-bearing state.  The flag is volatile
+    /// and replaced on every new request; the durable checkpoint is deleted
+    /// by the proxy before the request is forwarded.
+    sensitive_state: bool,
     /// A checkpoint write owns this generation until the durable transaction
     /// commits or fails.  New requests wait rather than racing a durable CAS.
     activation_lease: Option<u64>,
@@ -119,9 +124,25 @@ impl SessionRegistry {
     pub async fn begin(
         &self,
         id: String,
+        facts: RequestFacts,
+        headers: HeaderMap,
+        recovered: Option<ActiveCheckpoint>,
+    ) -> Result<GenerationGuard, String> {
+        self.begin_with_sensitivity(id, facts, headers, recovered, false)
+            .await
+    }
+
+    /// Begins a generation while optionally marking the exact request as
+    /// sensitive.  The public `begin` wrapper keeps existing callers and
+    /// explicit evaluation controls unchanged; production Adaptive uses this
+    /// entry point to clear volatile checkpoint state before any rewrite.
+    pub async fn begin_with_sensitivity(
+        &self,
+        id: String,
         mut facts: RequestFacts,
         headers: HeaderMap,
         recovered: Option<ActiveCheckpoint>,
+        sensitive_state: bool,
     ) -> Result<GenerationGuard, String> {
         if retained_bytes(&facts, &headers)? > self.max_session_bytes {
             return Err("session state exceeds configured memory limit".into());
@@ -178,6 +199,24 @@ impl SessionRegistry {
             guard.native_compaction_pending = false;
             guard.native_compaction_lineage = None;
             guard.background_compaction_lineage = None;
+            guard.sensitive_state = false;
+        }
+        guard.sensitive_state = sensitive_state;
+        if sensitive_state {
+            // A sensitive suffix must never be sent with an earlier
+            // checkpoint, nor leave stale cache-burst evidence armed for a
+            // later turn in this session.
+            guard.checkpoint = None;
+            guard.observed_post_idle_reuses = 0;
+            guard.observed_cache_read_max = None;
+            guard.observed_cache_write_max = None;
+            guard.idle_boundary_generation = None;
+            guard.verified_cache_hit_lineage = None;
+            guard.native_compaction_pending = false;
+            guard.native_compaction_lineage = None;
+            guard.background_compaction_lineage = None;
+            facts.observed_cache_read_tokens = None;
+            facts.observed_cache_write_tokens = None;
         }
         if let Some(maximum) = guard.observed_cache_read_max {
             facts.observed_cache_read_tokens = Some(
@@ -236,9 +275,12 @@ impl SessionRegistry {
             facts.observed_cache_write_tokens = None;
             guard.idle_boundary_generation = None;
         }
-        let recovered = recovered.filter(|checkpoint| {
-            crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
-        });
+        let recovered = (!sensitive_state)
+            .then_some(recovered)
+            .flatten()
+            .filter(|checkpoint| {
+                crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
+            });
         if guard.checkpoint.is_none() {
             if let Some(recovered) = recovered {
                 guard.generation = recovered
@@ -278,6 +320,16 @@ impl SessionRegistry {
     pub async fn current(&self, id: &str) -> Option<u64> {
         let cell = self.sessions.lock().ok()?.get(id)?.clone();
         Some(cell.lock().await.generation)
+    }
+
+    /// Reports whether this exact idle generation is blocked from Adaptive
+    /// compaction because its request contained sensitive state.
+    pub async fn sensitive_state(&self, id: &str, generation: u64) -> bool {
+        let Some(cell) = self.sessions.lock().ok().and_then(|m| m.get(id).cloned()) else {
+            return false;
+        };
+        let state = cell.lock().await;
+        state.generation == generation && state.sensitive_state
     }
 
     pub async fn idle_at(&self, id: &str, generation: u64) -> bool {
@@ -559,6 +611,9 @@ impl GenerationGuard {
     pub fn active_checkpoint(&self) -> Option<&ActiveCheckpoint> {
         self.guard.checkpoint.as_ref()
     }
+    pub fn sensitive_state(&self) -> bool {
+        self.guard.sensitive_state
+    }
     pub fn set_forwarded_facts(&mut self, facts: RequestFacts) -> Result<(), String> {
         let current = self
             .guard
@@ -594,6 +649,12 @@ impl GenerationGuard {
         self.post_idle_cache_evidence = false;
         self.post_idle_cache_read_tokens = None;
         self.post_idle_cache_write_tokens = None;
+        if self.guard.sensitive_state {
+            // Keep provider usage available to the ordinary request ledger,
+            // but never turn a sensitive generation into cache-burst or
+            // post-idle reuse evidence for a future compaction.
+            return false;
+        }
         let Some(facts) = self.guard.facts.as_ref() else {
             return false;
         };
@@ -717,6 +778,11 @@ impl GenerationGuard {
     /// request only for an explicit zero read after a prior verified hit on
     /// the same authenticated transcript lineage.
     pub fn observe_cache_usage(&mut self, usage: &Usage) -> CacheObservation {
+        if self.guard.sensitive_state {
+            // Provider cache observations from a credential-bearing request
+            // must never arm a later compaction admission.
+            return CacheObservation::None;
+        }
         let Some(facts) = self.guard.facts.as_ref() else {
             return CacheObservation::None;
         };
@@ -780,7 +846,10 @@ impl GenerationGuard {
         }
     }
     pub fn activate(&mut self, checkpoint: ActiveCheckpoint) -> Result<(), String> {
-        if checkpoint.generation != self.generation || !self.guard.active {
+        if checkpoint.generation != self.generation
+            || !self.guard.active
+            || self.guard.sensitive_state
+        {
             return Err("stale checkpoint activation".into());
         }
         self.guard.checkpoint = Some(checkpoint);
@@ -962,6 +1031,43 @@ mod tests {
             guard.complete();
         }
         assert!(sessions.checkpoint("lineage").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn sensitive_generation_drops_recovered_checkpoint_and_admission_evidence() {
+        let base = serde_json::json!({
+            "model":"gpt-5.6-terra",
+            "store":false,
+            "input":[{"role":"user","content":"base fact"}]
+        });
+        let lineage = source_lineage(ProviderKind::OpenAiResponses, &base).unwrap();
+        let extension = serde_json::json!({
+            "model":"gpt-5.6-terra",
+            "store":false,
+            "input":[
+                {"role":"user","content":"base fact"},
+                {"role":"user","content":{"password":"do-not-forward-to-summary"}}
+            ]
+        });
+        let sessions = SessionRegistry::default();
+        let mut guard = sessions
+            .begin_with_sensitivity(
+                "sensitive".into(),
+                facts_for(extension),
+                HeaderMap::new(),
+                Some(recovered(lineage)),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(guard.sensitive_state());
+        assert!(guard.active_checkpoint().is_none());
+        assert_eq!(
+            guard.observe_cache_usage(&openai_usage(4)),
+            CacheObservation::None
+        );
+        let generation = guard.complete().generation;
+        assert!(sessions.sensitive_state("sensitive", generation).await);
     }
 
     #[tokio::test]

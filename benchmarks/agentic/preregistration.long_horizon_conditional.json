@@ -1,0 +1,171 @@
+{
+  "schema_version": 5,
+  "supersedes": "preregistration.long_horizon_repeated.v2.json",
+  "supersedes_sha256": "c49f5b7126dec434b003ecbffd0c788fc53e41f385f48934a13a3db2ac8dde21",
+  "registered_before_outcomes": true,
+  "primary_question": "Across preregistered BFCL agentic scenarios, does adaptive compaction save cost and raw tokens only when the conversation is safe to compact, while automatically abstaining on credential-bearing state without changing the official result?",
+  "hypothesis": {
+    "safe": "Adaptive performs at least one provider-observed standalone compaction, preserves the exact official score vector, and reduces charged cost and raw input-plus-output tokens versus none in every selected safe pair.",
+    "sensitive": "Adaptive records sensitive_state_skip before any provider compaction, preserves the exact baseline score vector, and incurs no adaptive checkpoint charge on credential-bearing task 110.",
+    "aggregate": "Every selected pair has exact score-vector parity and no adaptive regression; aggregate adaptive charged cost and raw tokens are no worse than none, with strictly positive savings from the safe pairs."
+  },
+  "model": "gpt-5.6-terra",
+  "policies": ["none", "adaptive"],
+  "conditions": ["forced_cache_burst", "sensitive_state_guard"],
+  "scenario_labels": ["safe", "sensitive"],
+  "safe_task_selectors": [
+    "multi_turn_long_context/multi_turn_long_context_109",
+    "multi_turn_base/multi_turn_base_131"
+  ],
+  "sensitive_task_selectors": [
+    "multi_turn_long_context/multi_turn_long_context_110"
+  ],
+  "blocks": [
+    {
+      "block_id": "safe-01",
+      "scenario": "safe",
+      "task_selectors": [
+        "multi_turn_long_context/multi_turn_long_context_109",
+        "multi_turn_base/multi_turn_base_131"
+      ],
+      "arm_order": ["none", "adaptive"],
+      "seed_label": "safe-01",
+      "seed_wired": false
+    },
+    {
+      "block_id": "safe-02",
+      "scenario": "safe",
+      "task_selectors": [
+        "multi_turn_base/multi_turn_base_131",
+        "multi_turn_long_context/multi_turn_long_context_109"
+      ],
+      "arm_order": ["adaptive", "none"],
+      "seed_label": "safe-02",
+      "seed_wired": false
+    },
+    {
+      "block_id": "safe-03",
+      "scenario": "safe",
+      "task_selectors": [
+        "multi_turn_long_context/multi_turn_long_context_109",
+        "multi_turn_base/multi_turn_base_131"
+      ],
+      "arm_order": ["none", "adaptive"],
+      "seed_label": "safe-03",
+      "seed_wired": false
+    },
+    {
+      "block_id": "safe-04",
+      "scenario": "safe",
+      "task_selectors": [
+        "multi_turn_base/multi_turn_base_131",
+        "multi_turn_long_context/multi_turn_long_context_109"
+      ],
+      "arm_order": ["adaptive", "none"],
+      "seed_label": "safe-04",
+      "seed_wired": false
+    },
+    {
+      "block_id": "sensitive-01",
+      "scenario": "sensitive",
+      "task_selectors": [
+        "multi_turn_long_context/multi_turn_long_context_110"
+      ],
+      "arm_order": ["none", "adaptive"],
+      "seed_label": "sensitive-01",
+      "seed_wired": false
+    },
+    {
+      "block_id": "sensitive-02",
+      "scenario": "sensitive",
+      "task_selectors": [
+        "multi_turn_long_context/multi_turn_long_context_110"
+      ],
+      "arm_order": ["adaptive", "none"],
+      "seed_label": "sensitive-02",
+      "seed_wired": false
+    }
+  ],
+  "max_paired_attempts_per_block": 3,
+  "retry_rule": {
+    "unit": "whole_paired_attempt",
+    "selection": "first_complete_paired_attempt_only",
+    "eligible_only_when": [
+      "both arms have official_success absent",
+      "both adapter_result.status values are exactly incomplete_infrastructure",
+      "both cleanup.complete values are true",
+      "both process_isolation.complete values are true",
+      "neither arm reports an explicit source, accounting, quality, economics, cleanup, process-isolation, safety, or ambiguous failure"
+    ],
+    "never_retry_or_discard": [
+      "official quality outcome",
+      "sensitive_state_skip outcome",
+      "economics outcome",
+      "cleanup failure",
+      "process isolation failure",
+      "source failure",
+      "accounting failure",
+      "safety failure",
+      "ambiguous failure"
+    ],
+    "exhaustion": "retain every attempt and mark the block incomplete; no attempt is selected"
+  },
+  "registered_block_count": 6,
+  "registered_pair_attempt_count": 18,
+  "registered_trajectory_count": 36,
+  "minimum_complete_blocks": 6,
+  "required_complete_blocks": 6,
+  "max_blocks": 6,
+  "idle_mechanism": {
+    "cash_burst_ttl_seconds": 3,
+    "cash_burst_safety_margin_seconds": 1,
+    "idle_seconds": 5,
+    "background_settle_seconds": 15,
+    "arm_timeout_seconds": 1800,
+    "upstream_timeout_seconds": 180,
+    "natural_provider_ttl_claimed": false,
+    "note": "This is a driver-controlled logical idle boundary, not a claim about a provider's natural cache retention."
+  },
+  "official": {
+    "repository": "https://github.com/ShishirPatil/gorilla.git",
+    "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+    "release": "bfcl-eval 2026.3.23",
+    "scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+    "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a"
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true
+    }
+  },
+  "analysis": {
+    "cost_metric": "provider_metrics.charged_cost_nano_usd",
+    "raw_token_metric": "provider_metrics.raw_total_input_plus_output_tokens",
+    "safe_requirements": [
+      "provider_observed_standalone_compaction",
+      "exact_official_score_vector_equal",
+      "adaptive_charged_cost_lower",
+      "adaptive_raw_tokens_lower"
+    ],
+    "sensitive_requirements": [
+      "adaptive_sensitive_state_skip",
+      "no_provider_compaction",
+      "exact_baseline_score_vector_equal",
+      "zero_adaptive_checkpoint_charge"
+    ],
+    "aggregate_requirements": [
+      "all_selected_pairs_quality_non_regressing",
+      "aggregate_adaptive_charged_cost_no_worse",
+      "aggregate_adaptive_raw_tokens_no_worse",
+      "safe_pairs_have_positive_savings"
+    ],
+    "inference": "Descriptive paired ratios are reported by scenario; support is conditional and fail-closed, not a claim that sensitive workflows should compact.",
+    "confidence_level": 0.9,
+    "alternative": "safe adaptive/none ratios < 1; sensitive adaptive abstention = true",
+    "support_rule": "Support requires all six selected paired blocks, every safe pair to satisfy its standalone-compaction and strict savings gates, every sensitive pair to satisfy sensitive_state_skip with no provider compaction or checkpoint charge, exact score-vector parity in every pair, and aggregate adaptive cost/raw tokens no worse with positive safe savings."
+  }
+}
