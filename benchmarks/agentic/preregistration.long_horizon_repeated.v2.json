@@ -1,0 +1,132 @@
+{
+  "schema_version": 4,
+  "supersedes": "preregistration.long_horizon_repeated.json",
+  "supersedes_sha256": "0ea5e1a951eb361adde122b6306cf84fdeafc538633ebed4336d09bab4961808",
+  "registered_before_outcomes": true,
+  "primary_question": "Across a fixed maximum of six complete paired BFCL long-horizon blocks, does adaptive compaction preserve the exact official task-score vector while reducing provider-charged cost and raw input-plus-output tokens versus none?",
+  "model": "gpt-5.6-terra",
+  "policies": ["none", "adaptive"],
+  "conditions": ["forced_cache_burst"],
+  "seeds": ["block-01", "block-02", "block-03", "block-04", "block-05", "block-06"],
+  "repetitions": 6,
+  "max_blocks": 6,
+  "minimum_complete_blocks": 4,
+  "required_complete_blocks": 6,
+  "registered_block_count": 6,
+  "registered_pair_attempt_count": 18,
+  "registered_trajectory_count": 36,
+  "block_labels": ["block-01", "block-02", "block-03", "block-04", "block-05", "block-06"],
+  "arm_order_by_block": [
+    ["none", "adaptive"],
+    ["adaptive", "none"],
+    ["none", "adaptive"],
+    ["adaptive", "none"],
+    ["none", "adaptive"],
+    ["adaptive", "none"]
+  ],
+  "task_selectors": [
+    "multi_turn_long_context/multi_turn_long_context_109",
+    "multi_turn_long_context/multi_turn_long_context_110",
+    "multi_turn_base/multi_turn_base_131"
+  ],
+  "task_order_by_block": [
+    [
+      "multi_turn_long_context/multi_turn_long_context_109",
+      "multi_turn_long_context/multi_turn_long_context_110",
+      "multi_turn_base/multi_turn_base_131"
+    ],
+    [
+      "multi_turn_long_context/multi_turn_long_context_110",
+      "multi_turn_base/multi_turn_base_131",
+      "multi_turn_long_context/multi_turn_long_context_109"
+    ],
+    [
+      "multi_turn_base/multi_turn_base_131",
+      "multi_turn_long_context/multi_turn_long_context_109",
+      "multi_turn_long_context/multi_turn_long_context_110"
+    ],
+    [
+      "multi_turn_long_context/multi_turn_long_context_109",
+      "multi_turn_long_context/multi_turn_long_context_110",
+      "multi_turn_base/multi_turn_base_131"
+    ],
+    [
+      "multi_turn_long_context/multi_turn_long_context_110",
+      "multi_turn_base/multi_turn_base_131",
+      "multi_turn_long_context/multi_turn_long_context_109"
+    ],
+    [
+      "multi_turn_base/multi_turn_base_131",
+      "multi_turn_long_context/multi_turn_long_context_109",
+      "multi_turn_long_context/multi_turn_long_context_110"
+    ]
+  ],
+  "seed_labels_by_block": ["block-01", "block-02", "block-03", "block-04", "block-05", "block-06"],
+  "expected_turn_count": 20,
+  "expected_boundary_count": 19,
+  "max_paired_attempts_per_block": 3,
+  "attempt_labels": ["attempt-01", "attempt-02", "attempt-03"],
+  "retry_rule": {
+    "unit": "whole_paired_attempt",
+    "registered_order": "arm_order_by_block",
+    "selection": "first_complete_paired_attempt_only",
+    "eligible_only_when": [
+      "both arms have official_success absent",
+      "both adapter_result.status values are exactly incomplete_infrastructure",
+      "both cleanup.complete values are true",
+      "both process_isolation.complete values are true",
+      "neither arm reports an explicit source, accounting, quality, economics, cleanup, process-isolation, or ambiguous failure"
+    ],
+    "never_retry_or_discard": [
+      "official quality outcome",
+      "economics outcome",
+      "cleanup failure",
+      "process isolation failure",
+      "source failure",
+      "accounting failure",
+      "ambiguous failure"
+    ],
+    "exhaustion": "retain every attempt and mark the block incomplete; no attempt is selected"
+  },
+  "idle_mechanism": {
+    "cash_burst_ttl_seconds": 3,
+    "cash_burst_safety_margin_seconds": 1,
+    "idle_seconds": 5,
+    "background_settle_seconds": 15,
+    "arm_timeout_seconds": 1800,
+    "upstream_timeout_seconds": 180,
+    "natural_provider_ttl_claimed": false,
+    "note": "V2 supersedes only the wall-clock protocol: this is an explicit driver-controlled logical idle boundary. The local Cash Burst scheduler TTL is set to three seconds, the idle boundary crosses it, and the bounded settle interval allows the actual standalone /responses/compact request to complete. These values are not a claim about any provider's natural cache retention."
+  },
+  "official": {
+    "repository": "https://github.com/ShishirPatil/gorilla.git",
+    "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+    "release": "bfcl-eval 2026.3.23",
+    "scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+    "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a"
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true
+    }
+  },
+  "analysis": {
+    "estimator": "geometric mean of per-block adaptive/none ratios; report the arithmetic mean of block log ratios from first complete paired attempts",
+    "cost_metric": "provider_metrics.charged_cost_nano_usd",
+    "raw_token_metric": "provider_metrics.raw_total_input_plus_output_tokens",
+    "inference": "exact one-sided paired sign and randomization inference on fixed block log ratios",
+    "confidence_level": 0.9,
+    "alpha": 0.1,
+    "minimum_nonzero_pairs": 4,
+    "minimum_complete_blocks": 4,
+    "required_complete_blocks": 6,
+    "maximum_blocks": 6,
+    "alternative": "adaptive/none log ratio < 0",
+    "continue_rule": "Execute every preregistered block through block-06. For each block, run both arms for each retry-eligible whole-pair attempt in fixed order until the first complete pair or the bounded attempt limit. Fewer than four selected complete pairs cannot support exact inference; even when four or five pairs are statistically sufficient, any block without a selected first complete pair leaves the campaign inconclusive. All attempts remain in the aggregate and are never cherry-picked.",
+    "support_rule": "Support requires six blocks attempted and all six blocks selecting their first complete paired attempt. The minimum_complete_blocks value of four is only the exact-test statistical minimum and never permits omitting an incomplete block. Support also requires exact official score-vector parity and no adaptive regression in every selected pair, positive provider denominators, geometric mean ratios below one, and both exact one-sided sign and paired-randomization p-values at or below 0.10 for charged cost and raw tokens."
+  }
+}
