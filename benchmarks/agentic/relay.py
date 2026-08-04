@@ -217,6 +217,8 @@ class Classification:
     foreground_digest: bytes | None = None
     foreground_marker: str | None = None
     boundary_sequence: int | None = None
+    # Structural-only observation; opaque provider bytes are never retained.
+    native_compaction_items: int = 0
 
 
 def _top_level_string_span(text: str, wanted: str) -> tuple[int, int, str]:
@@ -401,6 +403,25 @@ class Classifier:
     def _new_marker() -> str:
         return secrets.token_hex(24)
 
+    @staticmethod
+    def _native_compaction_items(value: Any) -> int:
+        """Count opaque native compaction items without retaining their bytes."""
+
+        def walk(node: Any) -> int:
+            if isinstance(node, list):
+                return sum(walk(item) for item in node)
+            if not isinstance(node, dict):
+                return 0
+            own = int(
+                node.get("type")
+                in {"compaction", "compaction_summary", "context_compaction"}
+                and isinstance(node.get("encrypted_content"), str)
+                and bool(node["encrypted_content"])
+            )
+            return own + sum(walk(item) for item in node.values())
+
+        return walk(value)
+
     def complete(
         self,
         result: Classification,
@@ -490,6 +511,7 @@ class Classifier:
         private_key = hashlib.sha256(self._salt + prompt_key.encode()).digest()
         session_tag = private_key.hex()[:16]
         digest = _canonical_digest(value)
+        native_compaction_items = self._native_compaction_items(value)
         with self._completed:
             state = self._states.get(private_key)
             if state is None:
@@ -512,6 +534,7 @@ class Classifier:
                     1,
                     digest,
                     marker,
+                    native_compaction_items=native_compaction_items,
                 )
             self._wait_for_prior_foreground(state)
             elapsed = max(0.0, clock - state.last_foreground_at)
@@ -525,6 +548,7 @@ class Classifier:
                     True,
                     private_key,
                     None,
+                    native_compaction_items=native_compaction_items,
                 )
             if (
                 self.policy == "keep_warm"
@@ -539,6 +563,7 @@ class Classifier:
                     True,
                     private_key,
                     None,
+                    native_compaction_items=native_compaction_items,
                 )
 
             after_idle = state.pending_boundary_sequence is not None
@@ -568,6 +593,7 @@ class Classifier:
                 digest,
                 marker,
                 boundary_sequence,
+                native_compaction_items,
             )
 
 
@@ -598,7 +624,13 @@ class Ledger:
         }
         self._flush()
 
-    def begin(self, result: Classification, body_size: int) -> int:
+    def begin(
+        self,
+        result: Classification,
+        body_size: int,
+        *,
+        upstream_path: str = "/responses",
+    ) -> int:
         event = {
             "sequence": 0,
             "at_seconds": round(time.monotonic() - self.started, 6),
@@ -614,6 +646,8 @@ class Ledger:
             "boundary_sequence": result.boundary_sequence,
             "request_bytes": body_size,
             "forwarded_request_bytes": len(result.forwarded_body),
+            "upstream_path": upstream_path,
+            "native_compaction_items_in_request": result.native_compaction_items,
             "upstream_status": None,
             "complete": False,
         }
@@ -798,7 +832,9 @@ class Handler(BaseHTTPRequestHandler):
         upstream: http.client.HTTPSConnection | None = None
         successful_foreground = False
         try:
-            index = self.runtime.ledger.begin(classified, len(body))
+            index = self.runtime.ledger.begin(
+                classified, len(body), upstream_path=self.path
+            )
             upstream = http.client.HTTPSConnection(
                 self.runtime.host,
                 self.runtime.port,
@@ -955,7 +991,7 @@ def main() -> int:
         args.ledger,
         policy=args.policy,
         idle_seconds=args.idle_seconds,
-        upstream_origin="https://chatgpt.com",
+        upstream_origin="https://chatgpt.com/backend-api/codex",
     )
     runtime = RelayRuntime(
         classifier=classifier,

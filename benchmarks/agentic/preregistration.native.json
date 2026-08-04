@@ -1,0 +1,123 @@
+{
+  "schema_version": 9,
+  "registered_before_outcomes": true,
+  "registration_note": "Provider-native foreground compaction proof. This plan is separate from schema 8: it does not reinterpret any earlier outcome and must be evaluated only after the current Adaptive implementation is built.",
+  "claim_boundary": "This plan can support only the exact authenticated ChatGPT OAuth Codex route named below. It makes no claim about the OpenAI Platform API, other OpenAI models, Anthropic, natural provider TTLs, or workloads outside the pinned BFCL task.",
+  "route": {
+    "label": "codex_app_server -> cash_burst -> chatgpt_oauth_responses",
+    "client": "Codex app-server launched by the pinned BFCL adapter",
+    "proxy": "Cash Burst HTTP proxy",
+    "provider": "ChatGPT OAuth backend",
+    "upstream_origin": "https://chatgpt.com/backend-api/codex",
+    "wire_api": "responses",
+    "request_path": "/responses",
+    "authentication": "host Codex OAuth CODEX_HOME; credentials are never copied into artifacts",
+    "platform_api_generalization": false
+  },
+  "policies": ["none", "adaptive"],
+  "condition": "forced_cache_burst",
+  "smoke": {
+    "repeat": 0,
+    "trajectory_count": 2,
+    "selection": ["none", "adaptive"],
+    "command": "python3 benchmarks/agentic/native_foreground_campaign.py --smoke --execute --run-id <run-id>",
+    "extension_rule": "Do not start the extension unless this pair validator returns valid=true. A failing or credential-blocked smoke is not evidence."
+  },
+  "extension": {
+    "repetitions": 3,
+    "repeat_indices": [0, 1, 2],
+    "trajectory_count": 6,
+    "command": "python3 benchmarks/agentic/native_foreground_campaign.py --extend --smoke-run benchmarks/agentic/results/<passing-smoke-run> --execute --run-id <run-id>",
+    "required_pairs": 3,
+    "minimum_lower_cost_pairs": 2
+  },
+  "forced_cache_burst": {
+    "mechanism": "pinned BFCL driver authenticates each outer user-turn boundary after its registered idle and settle interval; the no-log relay changes one same-size inert instructions marker on the next foreground request",
+    "is_fault_injection": true,
+    "natural_ttl_claim": false,
+    "expected_boundary_count": 6,
+    "expected_boundary_sequences": [1, 2, 3, 4, 5, 6],
+    "cache_read_gate": "each post-boundary resume must have provider-reported cache_read_tokens equal to zero relative to that session's initial floor",
+    "relay_privacy": "request and response bodies, headers, OAuth values, and opaque compaction bytes are never written; only structural counts and hashes are retained"
+  },
+  "native_foreground_gates": {
+    "provider_kind": "OpenAiResponses",
+    "wire_field": "context_management=[{type:compaction,compact_threshold:<last provider input>}]",
+    "request_admission": "Adaptive may inject the native field only on the next real foreground request after a provider-reported cache hit followed by an authenticated provider-reported zero-read burst",
+    "successful_outcome_counts_as_request": true,
+    "observed_outcome_required": true,
+    "requested_only_rejected": true,
+    "max_successful_native_compactions_per_trajectory": 1,
+    "max_native_compaction_requests_per_trajectory": 1,
+    "background_requests_forbidden": true,
+    "forbidden_paths": ["/responses/compact"],
+    "opaque_item": {
+      "required": true,
+      "shape": "provider output item type compaction/compaction_summary/context_compaction with non-empty encrypted_content",
+      "next_request_proof": "a later /responses request must structurally contain the opaque item; bytes are counted but never retained",
+      "provider_state_reuse_alternative": "not admissible on this stateless BFCL route; a future stateful route must add an explicit provider receipt before it can use this alternative"
+    }
+  },
+  "accounting": {
+    "primary_source": "provider-reported usage counters and registered provider price table only",
+    "raw_tokens": "sum input_tokens + output_tokens over every successful provider request",
+    "charged_cost": "deterministic integer cost from provider input/output/cache-read/cache-write counters; local byte estimates are not an outcome or savings source",
+    "all_events_required": true,
+    "background_event_count": 0,
+    "unknown_usage_rejected": true,
+    "provider_counter_alignment_required": true
+  },
+  "comparison_gates": {
+    "official_score_parity": "none and adaptive exact official BFCL boolean and numeric score must match",
+    "equal_provider_request_count": true,
+    "native_subsequent_input": "sum adaptive provider input_tokens after the observed native compaction event must be strictly lower than the matched none suffix",
+    "total_raw_tokens": "adaptive raw provider tokens must be strictly lower than matched none",
+    "total_charged_cost": "adaptive provider-charged cost must be strictly lower than matched none",
+    "extension_decision": "support only if all three pairs pass every fail-closed gate, exact score parity holds in all pairs, aggregate adaptive raw tokens and charged cost are lower, and at least two individual pairs are lower"
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true,
+      "source_version": "openai-gpt-5.6-2026-07-29"
+    }
+  },
+  "suite": {
+    "name": "bfcl_v4_multi_turn_long_context",
+    "source_suite": "bfcl_v4_multi_turn",
+    "official_repository": "https://github.com/ShishirPatil/gorilla.git",
+    "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+    "release": "bfcl-eval 2026.3.23",
+    "task_category": "multi_turn_long_context",
+    "task_selector": "multi_turn_long_context/multi_turn_long_context_109",
+    "expected_turn_count": 7,
+    "ground_truth_call_count": 7,
+    "expected_boundary_count": 6,
+    "long_context": true,
+    "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+    "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a",
+    "dataset": {
+      "path": "bfcl_eval/data/BFCL_v4_multi_turn_long_context.json",
+      "sha256": "78c3268c5cc8e97c0f4ec6c811b3b9a2bba14323b1830b7a874b06d822749324"
+    },
+    "ground_truth": {
+      "path": "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_long_context.json",
+      "sha256": "e82aa0e839c39d23c64a05834f7ae024d7c9738ec21738ecee78dc876e3d0d18"
+    },
+    "task_canonical_sha256": "d7d66016af3e62698cce6d276e54f2b4c577d270e6bd7116b7075badb1f5ce62",
+    "ground_truth_canonical_sha256": "6b0271f0d5b9a26011d19bd5118ac209c91e190a5bdeca4fd531eae21f713a38",
+    "function_docs": {
+      "posting_api.json": "87f9fc404a06e4107d7c366f1399c596440e84c16cb119faf374b2f532d86e8b",
+      "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d"
+    },
+    "executor_semantics": {
+      "function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call",
+      "argument": "long_context",
+      "value": true,
+      "state_scope": "initial_config is deep-copied on first instance and reused across official turns"
+    }
+  }
+}
