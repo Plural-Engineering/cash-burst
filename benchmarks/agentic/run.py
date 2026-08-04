@@ -38,6 +38,8 @@ POLICIES = ("none", "adaptive")
 CONDITIONS = ("forced_cache_burst",)
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 PROCESS_SNAPSHOT_UNAVAILABLE = "process snapshot unavailable"
+BINARY_FRESHNESS_REMEDIATION = "cargo build --bin cash-burst"
+RUST_BUILD_INPUT_NAMES = frozenset(("Cargo.toml", "Cargo.lock", "build.rs"))
 
 
 def dump(path: Path, value: object) -> None:
@@ -63,6 +65,126 @@ def executable_identity(path: Path) -> dict[str, Any]:
         "version": version["stdout"].strip(),
         "version_returncode": version["returncode"],
     }
+
+
+def tracked_rust_build_inputs(repo: Path) -> list[Path]:
+    """Return tracked Rust inputs in deterministic repository-relative order.
+
+    The index is authoritative for the "tracked" boundary.  Every tracked
+    Cargo manifest/lockfile, build script, and Rust source is included.  The
+    source superset is deliberate: a build script can include a sibling Rust
+    module, so limiting the check to ``src/**/*.rs`` can allow a stale binary.
+    """
+
+    try:
+        completed = subprocess.run(
+            ["git", "ls-files", "--cached", "-z"],
+            cwd=repo,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(
+            f"unable to enumerate tracked Rust build inputs: {error}"
+        ) from error
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            "unable to enumerate tracked Rust build inputs"
+            + (f": {detail}" if detail else "")
+        )
+
+    relative_paths: set[str] = set()
+    for raw_path in completed.stdout.split(b"\0"):
+        if not raw_path:
+            continue
+        relative = Path(os.fsdecode(raw_path))
+        if relative.is_absolute() or ".." in relative.parts:
+            raise RuntimeError("git returned an unsafe Rust build input path")
+        if relative.name in RUST_BUILD_INPUT_NAMES or relative.suffix == ".rs":
+            relative_paths.add(relative.as_posix())
+    if not relative_paths:
+        raise RuntimeError("no tracked Rust build inputs found")
+    return [repo / relative for relative in sorted(relative_paths)]
+
+
+def binary_freshness(
+    repo: Path,
+    binary: Path,
+    *,
+    build_inputs: Sequence[Path] | None = None,
+) -> dict[str, Any]:
+    """Check that the executable is at least as new as every tracked input."""
+
+    repo_resolved = repo.resolve()
+    binary_resolved = binary.resolve()
+    remediation = f"cd {repo_resolved} && {BINARY_FRESHNESS_REMEDIATION}"
+    evidence: dict[str, Any] = {
+        "checked": False,
+        "fresh": False,
+        "binary": str(binary_resolved),
+        "remediation": remediation,
+        "build_inputs": [],
+    }
+    if not binary_resolved.is_file():
+        evidence["blocker"] = "cash-burst executable is missing"
+        return evidence
+    try:
+        binary_mtime_ns = binary_resolved.stat().st_mtime_ns
+    except OSError as error:
+        evidence["blocker"] = f"cash-burst executable cannot be stat'ed: {error}"
+        return evidence
+    evidence["binary_mtime_ns"] = binary_mtime_ns
+
+    try:
+        inputs = list(
+            tracked_rust_build_inputs(repo_resolved)
+            if build_inputs is None
+            else build_inputs
+        )
+    except RuntimeError as error:
+        evidence["blocker"] = str(error)
+        return evidence
+    if not inputs:
+        evidence["blocker"] = "tracked Rust build input set is empty"
+        return evidence
+
+    newest: dict[str, Any] | None = None
+    for input_path in sorted(
+        (Path(path) for path in inputs), key=lambda path: path.as_posix()
+    ):
+        resolved = input_path.resolve()
+        try:
+            stat = resolved.stat()
+        except OSError as error:
+            evidence["blocker"] = (
+                f"tracked Rust build input cannot be stat'ed: {error}"
+            )
+            evidence["missing_input"] = str(resolved)
+            return evidence
+        if not resolved.is_file():
+            evidence["blocker"] = (
+                f"tracked Rust build input is not a regular file: {resolved}"
+            )
+            return evidence
+        try:
+            relative = resolved.relative_to(repo_resolved).as_posix()
+        except ValueError:
+            relative = str(resolved)
+        item = {"path": relative, "mtime_ns": stat.st_mtime_ns}
+        evidence["build_inputs"].append(item)
+        if newest is None or stat.st_mtime_ns > newest["mtime_ns"]:
+            newest = item
+    evidence["newest_build_input"] = newest
+    evidence["checked"] = True
+    evidence["fresh"] = bool(newest is not None and binary_mtime_ns >= newest["mtime_ns"])
+    if not evidence["fresh"]:
+        evidence["blocker"] = (
+            "cash-burst executable is older than a tracked Rust build input"
+        )
+    return evidence
 
 
 def scrub(text: str) -> str:
@@ -1893,24 +2015,26 @@ def main() -> int:
     output = ROOT / "results" / args.run_id
     if output.exists():
         raise SystemExit(f"refusing to overwrite {output}")
+    binary_freshness_evidence = binary_freshness(REPO, BIN)
     if args.execute:
-        for dependency in (BIN, CODEX_BIN):
-            if not dependency.is_file():
-                raise SystemExit(f"required executable is missing: {dependency}")
-        if not HOST_CODEX_HOME.is_dir():
-            raise SystemExit("authenticated host CODEX_HOME is unavailable")
-        tracked_status = command(
-            ["git", "status", "--short", "--untracked-files=no"],
-            cwd=REPO,
-            timeout=30,
-        )
-        if tracked_status["returncode"] != 0:
-            raise SystemExit("unable to establish tracked repository state")
-        if tracked_status["stdout"].strip() and not args.smoke:
-            raise SystemExit(
-                "evidentiary execution requires a clean tracked worktree; "
-                "use --smoke only for non-evidentiary diagnostics"
+        if binary_freshness_evidence["fresh"]:
+            for dependency in (BIN, CODEX_BIN):
+                if not dependency.is_file():
+                    raise SystemExit(f"required executable is missing: {dependency}")
+            if not HOST_CODEX_HOME.is_dir():
+                raise SystemExit("authenticated host CODEX_HOME is unavailable")
+            tracked_status = command(
+                ["git", "status", "--short", "--untracked-files=no"],
+                cwd=REPO,
+                timeout=30,
             )
+            if tracked_status["returncode"] != 0:
+                raise SystemExit("unable to establish tracked repository state")
+            if tracked_status["stdout"].strip() and not args.smoke:
+                raise SystemExit(
+                    "evidentiary execution requires a clean tracked worktree; "
+                    "use --smoke only for non-evidentiary diagnostics"
+                )
 
     provenance = {
         "schema_version": 3,
@@ -1929,6 +2053,7 @@ def main() -> int:
             ["git", "status", "--short"], cwd=REPO, timeout=30
         )["stdout"].splitlines(),
         "cash_burst_binary": executable_identity(BIN),
+        "cash_burst_binary_freshness": binary_freshness_evidence,
         "codex_binary": executable_identity(CODEX_BIN),
         "python": {
             "executable": sys.executable,
@@ -1942,6 +2067,14 @@ def main() -> int:
         "processes_before": process_snapshot(),
     }
     dump(output / "provenance.json", provenance)
+    if args.execute and not binary_freshness_evidence["fresh"]:
+        blocker = binary_freshness_evidence.get(
+            "blocker", "binary freshness could not be established"
+        )
+        raise SystemExit(
+            "cash-burst binary freshness preflight failed: "
+            f"{blocker}. Remediation: {binary_freshness_evidence['remediation']}"
+        )
     records: list[dict[str, Any]] = []
     interrupted = False
     try:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import http.client
+import os
 import re
 import sqlite3
 import sys
@@ -1074,6 +1075,69 @@ class ProcessIsolationTests(unittest.TestCase):
         self.assertEqual(
             evidence["blocker"], "matching Cash Burst campaign process already exists"
         )
+
+
+class BinaryFreshnessTests(unittest.TestCase):
+    def _fixture(self) -> tuple[tempfile.TemporaryDirectory[str], Path, Path, Path]:
+        temporary = tempfile.TemporaryDirectory()
+        repo = Path(temporary.name)
+        source = repo / "src" / "main.rs"
+        binary = repo / "target" / "debug" / "cash-burst"
+        source.parent.mkdir(parents=True)
+        binary.parent.mkdir(parents=True)
+        source.write_text("fn main() {}\n")
+        binary.write_bytes(b"binary")
+        return temporary, repo, source, binary
+
+    def test_stale_binary_is_rejected_with_remediation(self):
+        temporary, repo, source, binary = self._fixture()
+        try:
+            os.utime(source, ns=(2_000_000_000, 2_000_000_000))
+            os.utime(binary, ns=(1_000_000_000, 1_000_000_000))
+            evidence = campaign.binary_freshness(
+                repo, binary, build_inputs=[source]
+            )
+        finally:
+            temporary.cleanup()
+        self.assertTrue(evidence["checked"])
+        self.assertFalse(evidence["fresh"])
+        self.assertIn("older than", evidence["blocker"])
+        self.assertIn("cargo build --bin cash-burst", evidence["remediation"])
+
+    def test_tracked_input_discovery_is_deterministic_and_repo_relative(self):
+        result = campaign.subprocess.CompletedProcess(
+            ["git", "ls-files"],
+            0,
+            stdout=(
+                b"src/z.rs\0Cargo.toml\0build.rs\0Cargo.lock\0src/a.rs\0"
+            ),
+            stderr=b"",
+        )
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            campaign.subprocess, "run", return_value=result
+        ):
+            repo = Path(temporary)
+            paths = campaign.tracked_rust_build_inputs(repo)
+        self.assertEqual(
+            [path.relative_to(repo).as_posix() for path in paths],
+            ["Cargo.lock", "Cargo.toml", "build.rs", "src/a.rs", "src/z.rs"],
+        )
+
+    def test_current_binary_passes_without_touching_real_artifacts(self):
+        temporary, repo, source, binary = self._fixture()
+        try:
+            os.utime(source, ns=(1_000_000_000, 1_000_000_000))
+            os.utime(binary, ns=(2_000_000_000, 2_000_000_000))
+            before = (source.stat().st_mtime_ns, binary.stat().st_mtime_ns)
+            evidence = campaign.binary_freshness(
+                repo, binary, build_inputs=[source]
+            )
+            after = (source.stat().st_mtime_ns, binary.stat().st_mtime_ns)
+        finally:
+            temporary.cleanup()
+        self.assertTrue(evidence["checked"])
+        self.assertTrue(evidence["fresh"])
+        self.assertEqual(before, after)
 
 
 class LifecycleTests(unittest.TestCase):
