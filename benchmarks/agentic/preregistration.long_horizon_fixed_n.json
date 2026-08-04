@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "registered_before_outcomes": true,
+  "primary_question": "In a fixed-N provider-backed trial, does safe adaptive compaction reduce exact charged nanoUSD and raw input-plus-output tokens without changing official agentic outcomes, while sensitive BFCL and persistent BrowserGym guards remain non-regressing?",
+  "hypothesis": {
+    "safe": "Across twelve complete paired BFCL 109+131 blocks, adaptive has provider-observed standalone compaction and later strict shrink, exact official parity, and a negative mean paired log ratio for both charged cost and raw tokens.",
+    "sensitive": "Across six complete paired BFCL 110 blocks, adaptive emits sensitive_state_skip before any provider compaction, preserves the exact official vector, and charges zero checkpoint traffic.",
+    "browsergym": "Across six complete persistent-session BrowserGym pairs, adaptive has exact official reward parity or no regression; BrowserGym compaction is optional and never counted as a compaction win.",
+    "support": "Support is fail-closed and requires the fixed schedule, exact score gates, provider/source/traffic/accounting/cleanup/isolation gates, safe compaction proof, sensitive guard, BrowserGym guard, one-sided bootstrap upper confidence bounds below zero for both safe metrics, and safe ratio-of-sums below one for both metrics."
+  },
+  "model": "gpt-5.6-terra",
+  "policies": ["none", "adaptive"],
+  "conditions": ["forced_cache_burst", "sensitive_state_guard", "browsergym_persistent_thread_guard"],
+  "strata": ["safe", "sensitive", "browsergym"],
+  "safe_block_count": 12,
+  "sensitive_block_count": 6,
+  "browsergym_block_count": 6,
+  "registered_block_count": 24,
+  "required_complete_block_count": 24,
+  "registered_pair_attempt_count": 72,
+  "registered_trajectory_count": 144,
+  "max_paired_attempts_per_block": 3,
+  "seed_wired": false,
+  "randomization": {
+    "balanced": true,
+    "algorithm": "sealed arm_order values are a balanced deterministic randomization generated before outcomes; labels are metadata only",
+    "seed": 20260804,
+    "provider_seed_wired": false
+  },
+  "bootstrap": {
+    "estimand": "mean per-pair log(adaptive/none)",
+    "metrics": ["charged_cost_nano_usd", "raw_total_input_plus_output_tokens"],
+    "replicates": 20000,
+    "seed": 8675309,
+    "confidence": 0.95,
+    "interval": "one-sided upper percentile at ceil(0.95 * 20000)"
+  },
+  "supersedes": {
+    "conditional": "preregistration.long_horizon_conditional.json",
+    "conditional_sha256": "ec7e0aa012290bb0bfea2d39015e547127ffac265fa3b02b77d33fe4f649dfd0",
+    "browsergym": "preregistration.browsergym.long_horizon.json",
+    "browsergym_sha256": "4d7a41c3aace2ff72648547b97ea9fbfd64cd041fc9bc025017da6df124957e4"
+  },
+  "safe_task_selectors": [
+    "multi_turn_long_context/multi_turn_long_context_109",
+    "multi_turn_base/multi_turn_base_131"
+  ],
+  "sensitive_task_selectors": [
+    "multi_turn_long_context/multi_turn_long_context_110"
+  ],
+  "browsergym_tasks": [
+    "miniwob.click-button-sequence",
+    "miniwob.click-checkboxes-large",
+    "miniwob.click-menu-2"
+  ],
+  "official_bfcl": {
+    "repository": "https://github.com/ShishirPatil/gorilla.git",
+    "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+    "release": "bfcl-eval 2026.3.23",
+    "scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+    "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a"
+  },
+  "official_browsergym": {
+    "repository": "https://github.com/ServiceNow/BrowserGym.git",
+    "revision": "eac373ce1434a317d640e730fe4222eb2082e13c",
+    "miniwob_revision": "7fd85d71a4b60325c6585396ec4f48377d049838",
+    "release": "v0.9.0",
+    "scorer": "BrowserGym MiniWoB++ environment reward"
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true
+    }
+  },
+  "idle_mechanism": {
+    "cash_burst_ttl_seconds": 3,
+    "cash_burst_safety_margin_seconds": 1,
+    "idle_seconds": 5,
+    "background_settle_seconds": 15,
+    "arm_timeout_seconds": 3600,
+    "upstream_timeout_seconds": 180,
+    "natural_provider_ttl_claimed": false,
+    "note": "Driver-controlled authenticated idle boundaries are a local mechanism fault, not a provider cache-retention claim. No keepalive or throwaway message is sent."
+  },
+  "retry_rule": {
+    "unit": "whole paired block",
+    "max_attempts": 3,
+    "eligible_only_when": [
+      "both arms have official_success absent",
+      "both adapter_result.status values are exactly incomplete_infrastructure",
+      "both cleanup.complete values are true",
+      "both process_isolation.complete values are true",
+      "neither arm reports source, accounting, quality, economics, cleanup, process-isolation, safety, or ambiguous failure"
+    ],
+    "retain_all_attempts": true,
+    "selection": "first complete paired attempt only",
+    "exhaustion": "halt fail-closed and preserve every attempt; no optional extension"
+  },
+  "resume_rule": "A run may resume only from sealed completed block.json artifacts with the same registration and source hashes. Existing attempts and sealed aggregate files are never overwritten; an unsealed in-progress block halts fail-closed.",
+  "blocks": [
+    {"block_id": "safe-01", "stratum": "safe", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_109", "multi_turn_base/multi_turn_base_131"], "arm_order": ["none", "adaptive"], "seed_label": "safe-01", "seed_wired": false},
+    {"block_id": "safe-02", "stratum": "safe", "task_selectors": ["multi_turn_base/multi_turn_base_131", "multi_turn_long_context/multi_turn_long_context_109"], "arm_order": ["none", "adaptive"], "seed_label": "safe-02", "seed_wired": false},
+    {"block_id": "safe-03", "stratum": "safe", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_109", "multi_turn_base/multi_turn_base_131"], "arm_order": ["none", "adaptive"], "seed_label": "safe-03", "seed_wired": false},
+    {"block_id": "safe-04", "stratum": "safe", "task_selectors": ["multi_turn_base/multi_turn_base_131", "multi_turn_long_context/multi_turn_long_context_109"], "arm_order": ["adaptive", "none"], "seed_label": "safe-04", "seed_wired": false},
+    {"block_id": "safe-05", "stratum": "safe", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_109", "multi_turn_base/multi_turn_base_131"], "arm_order": ["adaptive", "none"], "seed_label": "safe-05", "seed_wired": false},
+    {"block_id": "safe-06", "stratum": "safe", "task_selectors": ["multi_turn_base/multi_turn_base_131", "multi_turn_long_context/multi_turn_long_context_109"], "arm_order": ["none", "adaptive"], "seed_label": "safe-06", "seed_wired": false},
+    {"block_id": "safe-07", "stratum": "safe", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_109", "multi_turn_base/multi_turn_base_131"], "arm_order": ["none", "adaptive"], "seed_label": "safe-07", "seed_wired": false},
+    {"block_id": "safe-08", "stratum": "safe", "task_selectors": ["multi_turn_base/multi_turn_base_131", "multi_turn_long_context/multi_turn_long_context_109"], "arm_order": ["adaptive", "none"], "seed_label": "safe-08", "seed_wired": false},
+    {"block_id": "safe-09", "stratum": "safe", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_109", "multi_turn_base/multi_turn_base_131"], "arm_order": ["adaptive", "none"], "seed_label": "safe-09", "seed_wired": false},
+    {"block_id": "safe-10", "stratum": "safe", "task_selectors": ["multi_turn_base/multi_turn_base_131", "multi_turn_long_context/multi_turn_long_context_109"], "arm_order": ["adaptive", "none"], "seed_label": "safe-10", "seed_wired": false},
+    {"block_id": "safe-11", "stratum": "safe", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_109", "multi_turn_base/multi_turn_base_131"], "arm_order": ["none", "adaptive"], "seed_label": "safe-11", "seed_wired": false},
+    {"block_id": "safe-12", "stratum": "safe", "task_selectors": ["multi_turn_base/multi_turn_base_131", "multi_turn_long_context/multi_turn_long_context_109"], "arm_order": ["adaptive", "none"], "seed_label": "safe-12", "seed_wired": false},
+    {"block_id": "sensitive-01", "stratum": "sensitive", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_110"], "arm_order": ["none", "adaptive"], "seed_label": "sensitive-01", "seed_wired": false},
+    {"block_id": "sensitive-02", "stratum": "sensitive", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_110"], "arm_order": ["adaptive", "none"], "seed_label": "sensitive-02", "seed_wired": false},
+    {"block_id": "sensitive-03", "stratum": "sensitive", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_110"], "arm_order": ["adaptive", "none"], "seed_label": "sensitive-03", "seed_wired": false},
+    {"block_id": "sensitive-04", "stratum": "sensitive", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_110"], "arm_order": ["none", "adaptive"], "seed_label": "sensitive-04", "seed_wired": false},
+    {"block_id": "sensitive-05", "stratum": "sensitive", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_110"], "arm_order": ["adaptive", "none"], "seed_label": "sensitive-05", "seed_wired": false},
+    {"block_id": "sensitive-06", "stratum": "sensitive", "task_selectors": ["multi_turn_long_context/multi_turn_long_context_110"], "arm_order": ["none", "adaptive"], "seed_label": "sensitive-06", "seed_wired": false},
+    {"block_id": "browsergym-01", "stratum": "browsergym", "task_selectors": ["miniwob.click-button-sequence", "miniwob.click-checkboxes-large", "miniwob.click-menu-2"], "arm_order": ["none", "adaptive"], "seed_label": "browsergym-01", "seed_wired": false},
+    {"block_id": "browsergym-02", "stratum": "browsergym", "task_selectors": ["miniwob.click-button-sequence", "miniwob.click-checkboxes-large", "miniwob.click-menu-2"], "arm_order": ["adaptive", "none"], "seed_label": "browsergym-02", "seed_wired": false},
+    {"block_id": "browsergym-03", "stratum": "browsergym", "task_selectors": ["miniwob.click-button-sequence", "miniwob.click-checkboxes-large", "miniwob.click-menu-2"], "arm_order": ["adaptive", "none"], "seed_label": "browsergym-03", "seed_wired": false},
+    {"block_id": "browsergym-04", "stratum": "browsergym", "task_selectors": ["miniwob.click-button-sequence", "miniwob.click-checkboxes-large", "miniwob.click-menu-2"], "arm_order": ["none", "adaptive"], "seed_label": "browsergym-04", "seed_wired": false},
+    {"block_id": "browsergym-05", "stratum": "browsergym", "task_selectors": ["miniwob.click-button-sequence", "miniwob.click-checkboxes-large", "miniwob.click-menu-2"], "arm_order": ["none", "adaptive"], "seed_label": "browsergym-05", "seed_wired": false},
+    {"block_id": "browsergym-06", "stratum": "browsergym", "task_selectors": ["miniwob.click-button-sequence", "miniwob.click-checkboxes-large", "miniwob.click-menu-2"], "arm_order": ["adaptive", "none"], "seed_label": "browsergym-06", "seed_wired": false}
+  ]
+}
