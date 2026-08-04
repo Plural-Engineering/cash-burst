@@ -479,6 +479,47 @@ def install_environment(root: Path) -> dict[str, str]:
     return env
 
 
+def campaign_config_path(root: Path, preregistration: dict[str, Any]) -> Path:
+    """Materialize only the registered model economics for an isolated arm."""
+
+    model = preregistration["model"]
+    prices = preregistration["prices_nano_usd_per_token"][f"openai:{model}"]
+    mechanism = preregistration["idle_mechanism"]
+
+    def micro_per_million(name: str) -> int:
+        # The preregistration uses nano-USD/token; the Rust config uses
+        # integer micro-USD/million tokens.
+        return int(prices[name]) * 1000
+
+    lines = [
+        f"openai_ttl_secs = {int(mechanism['cash_burst_ttl_seconds'])}",
+        f"safety_margin_openai_secs = {int(mechanism['cash_burst_safety_margin_seconds'])}",
+        "upstream_request_timeout_secs = 180",
+        "upstream_connect_timeout_secs = 180",
+        "upstream_stream_idle_timeout_secs = 180",
+        "",
+        "[[model_economics]]",
+        'provider = "openai"',
+        f'model = "{model}"',
+        f"input_micro_usd_per_million_tokens = {micro_per_million('input')}",
+        f"output_micro_usd_per_million_tokens = {micro_per_million('output')}",
+        f"cache_read_micro_usd_per_million_tokens = {micro_per_million('cache_read')}",
+        f"cache_write_micro_usd_per_million_tokens = {micro_per_million('cache_write')}",
+        "minimum_cacheable_tokens = 1024",
+        "estimated_checkpoint_uncached_input_tokens = 256",
+        "estimated_checkpoint_cache_write_tokens = 256",
+        "expected_output_tokens = 1",
+        "estimated_compacted_input_tokens = 2048",
+        "expected_resume_cache_reads = 4",
+        "required_savings_micro_usd = 0",
+        "safety_margin_micro_usd = 0",
+        "",
+    ]
+    path = root / "cash-burst.toml"
+    path.write_text("\n".join(lines))
+    return path
+
+
 def daemon_environment(
     root: Path,
     *,
@@ -488,9 +529,11 @@ def daemon_environment(
     relay_port: int | None,
 ) -> dict[str, str]:
     env = install_environment(root)
+    config_path = campaign_config_path(root, preregistration)
     mechanism = preregistration["idle_mechanism"]
     env.update(
         {
+            "CASH_BURST_CONFIG_PATH": str(config_path),
             "CASH_BURST_LISTEN": f"127.0.0.1:{port}",
             "CASH_BURST_COMPACTION_POLICY": policy,
             "CASH_BURST_OPENAI_TTL_SECS": str(mechanism["cash_burst_ttl_seconds"]),
@@ -811,7 +854,19 @@ def provider_metrics(db: Path, preregistration: dict[str, Any]) -> dict[str, Any
         events = [dict(zip(fields, row, strict=True)) for row in rows]
         failures: list[str] = []
         total_cost = 0
-        allowed_without_provider_call = {("checkpoint", "economic_reject")}
+        # These outcomes are deliberate, provider-accounted protocol states:
+        # a cache hit/burst is a valid foreground request outcome, while the
+        # two checkpoint states are local admission decisions with no provider
+        # call.  Treating them as failures made complete trajectories look
+        # unaccountable even though the provider ledger was intact.
+        allowed_outcomes = {
+            ("request", "success"),
+            ("request", "cache_hit"),
+            ("request", "verified_cache_burst"),
+            ("checkpoint", "success"),
+            ("checkpoint", "economic_reject"),
+            ("checkpoint", "active_checkpoint_skip"),
+        }
         for event in events:
             try:
                 event["charged_cost_nano_usd"] = event_cost_nano_usd(
@@ -820,14 +875,7 @@ def provider_metrics(db: Path, preregistration: dict[str, Any]) -> dict[str, Any
                 total_cost += event["charged_cost_nano_usd"]
             except ValueError as error:
                 failures.append(str(error))
-            if (
-                event["outcome"] != "success"
-                and (
-                    event["event_kind"],
-                    event["outcome"],
-                )
-                not in allowed_without_provider_call
-            ):
+            if (event["event_kind"], event["outcome"]) not in allowed_outcomes:
                 failures.append(f"{event['event_kind']} ended with {event['outcome']}")
         raw_tokens = sum(
             int(event["input_tokens"]) + int(event["output_tokens"]) for event in events
@@ -910,6 +958,25 @@ def run_adapter(
                 "CASH_BURST_EVAL_BOUNDARY_SECRET": control_secret,
             }
         )
+    # The long-horizon protocol deliberately waits through the registered
+    # local scheduler TTL and bounded settle interval at every outer-turn
+    # boundary.  Keep a finite arm deadline so a stalled provider cannot make
+    # the parent wait indefinitely; the driver still enforces its per-turn
+    # app-server deadline.
+    adapter_timeout = 2_100
+    if suite == "bfcl_v4_multi_turn_long_horizon":
+        mechanism = preregistration["idle_mechanism"]
+        expected_turns = int(preregistration["expected_turn_count"])
+        registered_idle = float(mechanism["idle_seconds"])
+        settle = float(mechanism["background_settle_seconds"])
+        idle_horizon = max(0, expected_turns - 1) * (registered_idle + settle)
+        provider_allowance = expected_turns * 120
+        computed_timeout = int(idle_horizon + provider_allowance + 600)
+        registered_arm_timeout = int(mechanism.get("arm_timeout_seconds", 1800))
+        adapter_timeout = min(
+            max(adapter_timeout, computed_timeout),
+            registered_arm_timeout,
+        )
     if suite == "tau2_mock":
         execution = command(
             [
@@ -952,6 +1019,7 @@ def run_adapter(
         "terminal_bench_harbor",
         "browsergym_miniwob",
         "bfcl_v4_multi_turn_long_context",
+        "bfcl_v4_multi_turn_long_horizon",
     }:
         control_dir = runtime_dir.parent / "adapter-control"
         control_dir.mkdir(parents=True, exist_ok=True)
@@ -986,6 +1054,7 @@ def run_adapter(
                 "model": preregistration["model"],
                 "seed": plan["seed"],
                 "task_selector": plan["task_selector"],
+                "task_selectors": plan.get("task_selectors"),
             },
         )
         execution = command(
@@ -1001,7 +1070,7 @@ def run_adapter(
             ],
             cwd=REPO,
             env=adapter_env,
-            timeout=2_100,
+            timeout=adapter_timeout,
             process_group=True,
         )
         result = (
@@ -1052,6 +1121,64 @@ def source_proof(
                         and miniwob["commit"]
                         == "7fd85d71a4b60325c6585396ec4f48377d049838"
                         and miniwob["dirty"] is False
+                    ),
+                }
+            )
+        elif suite == "bfcl_v4_multi_turn_long_horizon":
+            provenance = json.loads((artifact_dir / "provenance.json").read_text())
+            task_scores = provenance.get("task_scores")
+            task_provenance = provenance.get("task_provenance")
+            expected_selectors = plan.get("task_selectors")
+            expected_task_locks = plan.get("task_locks", {})
+
+            def task_proof_matches(item: dict[str, Any]) -> bool:
+                selector = item.get("task_selector")
+                lock = expected_task_locks.get(selector)
+                source = item.get("source", {})
+                installed = item.get("installed", {})
+                if not isinstance(lock, dict) or not isinstance(source, dict):
+                    return False
+                dataset = lock.get("dataset", {})
+                truth = lock.get("ground_truth", {})
+                source_hashes = source.get("file_hashes", {})
+                installed_hashes = installed.get("file_hashes", {})
+                return (
+                    source.get("revision") == expected
+                    and source_hashes.get("dataset") == dataset.get("sha256")
+                    and source_hashes.get("ground_truth") == truth.get("sha256")
+                    and installed_hashes == source_hashes
+                    and item.get("task_canonical_sha256")
+                    == lock.get("task_canonical_sha256")
+                    and item.get("ground_truth_canonical_sha256")
+                    == lock.get("ground_truth_canonical_sha256")
+                    and item.get("function_doc_hashes") == lock.get("function_docs")
+                    and item.get("turn_count") == lock.get("turn_count")
+                    and item.get("ground_truth_call_count")
+                    == lock.get("ground_truth_call_count")
+                )
+
+            proof.update(
+                {
+                    "resolved_revision": provenance.get("source", {}).get("revision"),
+                    "task_scores": task_scores,
+                    "matches": (
+                        provenance.get("source", {}).get("revision") == expected
+                        and provenance.get("official_scorer") == plan["official_scorer"]
+                        and provenance.get("task_selectors") == expected_selectors
+                        and provenance.get("persistent_thread") is True
+                        and provenance.get("registered_turn_count")
+                        == plan["expected_turn_count"]
+                        and provenance.get("registered_boundary_count")
+                        == plan["expected_boundary_count"]
+                        and provenance.get("boundary_signal_count")
+                        == plan["expected_boundary_count"]
+                        and isinstance(task_scores, list)
+                        and len(task_scores) == len(expected_selectors)
+                        and all(isinstance(item.get("official_success"), bool) for item in task_scores)
+                        and isinstance(task_provenance, list)
+                        and [item.get("task_selector") for item in task_provenance]
+                        == expected_selectors
+                        and all(task_proof_matches(item) for item in task_provenance)
                     ),
                 }
             )
@@ -1133,6 +1260,7 @@ def expected_provider_sessions(
         "terminal_bench_harbor",
         "browsergym_miniwob",
         "bfcl_v4_multi_turn_long_context",
+        "bfcl_v4_multi_turn_long_horizon",
     }:
         return 1 if isinstance(result.get("official_success"), bool) else None
     if suite == "tau2_mock":

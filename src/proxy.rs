@@ -1,6 +1,9 @@
 //! Loopback reverse proxy. Streaming bodies are forwarded byte-for-byte.
 use crate::{
-    checkpoint::{checkpoint_cost_micro_usd, request_economic_decision, validate},
+    checkpoint::{
+        checkpoint_cost_micro_usd, observed_reuse_economic_decision, request_economic_decision,
+        validate,
+    },
     config::{CompactionPolicy, Config},
     model::{Checkpoint, RequestFacts, Usage},
     provider::{NativeCompactionRequest, adapter, kind_for_path},
@@ -330,18 +333,20 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
                 guard.consume_native_compaction();
                 native_compaction_requested = true;
             }
-            Ok(NativeCompactionRequest::CallerConfigured) | Err(_) => {
+            Ok(NativeCompactionRequest::CallerConfigured)
+            | Ok(NativeCompactionRequest::Unsupported)
+            | Err(_) => {
                 // Caller-owned or malformed negotiation is not ours to
                 // override. Drop the one-shot admission so a later branch
                 // cannot inherit stale cache evidence.
                 guard.consume_native_compaction();
             }
-            Ok(NativeCompactionRequest::Unsupported) => {
-                // Some authenticated provider routes expose a real
-                // compaction endpoint but not foreground native negotiation.
-                // Fall back to that endpoint after this verified hit ->
-                // explicit zero-read burst; never emit a synthetic keepalive.
-                if guard.arm_background_compaction() {
+            Ok(NativeCompactionRequest::StandaloneOnly) => {
+                // This route has a first-class standalone endpoint but no
+                // foreground native response contract. Select it directly
+                // after the verified hit -> explicit zero-read burst; never
+                // emit a synthetic keepalive or requested-only turn.
+                if guard.select_background_compaction() {
                     guard.consume_native_compaction();
                 }
             }
@@ -499,7 +504,7 @@ async fn complete_success(
         // endpoint immediately from the same verified burst, then consume the
         // one-shot foreground admission so a later user turn is never spent
         // on a requested-only negotiation.
-        if guard.arm_background_compaction() {
+        if guard.select_background_compaction() {
             guard.consume_native_compaction();
         }
     }
@@ -623,20 +628,35 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     let Some((facts, headers)) = state.sessions.idle_snapshot(&id, generation).await else {
         return;
     };
-    if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
-        // Adaptive only reaches this endpoint after a provider-reported hit
-        // followed by an authenticated, explicit zero-read burst. Consume the
-        // one-shot admission atomically with the idle check; no cache warmup
-        // request is sent when the evidence is absent or stale.
-        if !state
-            .sessions
-            .take_background_compaction(&id, generation)
-            .await
-        {
-            return;
-        }
-        let _ = state.sessions.mark_idle_boundary(&id, generation).await;
-    }
+    let observed_post_idle_reuses =
+        if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
+            // Reaching the authenticated idle boundary is itself evidence for a
+            // future resume, even when no burst admission is pending. A later
+            // completed foreground turn is what increments the exact-session
+            // provider-accounted reuse count.
+            let _ = state.sessions.mark_idle_boundary(&id, generation).await;
+            if !state
+                .sessions
+                .background_compaction_ready(&id, generation)
+                .await
+            {
+                return;
+            }
+            let Some(adaptive_state) = state
+                .sessions
+                .adaptive_checkpoint_state(&id, generation)
+                .await
+            else {
+                return;
+            };
+            let crate::sessions::AdaptiveCheckpointState::ObservedReuse(reuses) = adaptive_state
+            else {
+                return;
+            };
+            reuses
+        } else {
+            0
+        };
     if matches!(state.config.compaction_policy, CompactionPolicy::KeepWarm) {
         if !facts.keep_warm_safe {
             record_background(&state, &facts, "keep_warm", "unsafe_stateful_skip", None).await;
@@ -653,17 +673,41 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         return;
     }
     let profile = &facts.profile;
-    let economic_estimate = request_economic_decision(&facts);
-    if matches!(
-        state.config.compaction_policy,
-        CompactionPolicy::Always | CompactionPolicy::Adaptive
-    ) && !economic_estimate
-        .as_ref()
-        .is_some_and(|decision| decision.accepted)
+    let economic_estimate = if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive)
     {
-        record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
-        return;
-    }
+        let decision = observed_reuse_economic_decision(&facts, observed_post_idle_reuses);
+        if !decision.as_ref().is_some_and(|decision| decision.accepted) {
+            record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
+            return;
+        }
+        if !state
+            .sessions
+            .take_background_compaction(&id, generation)
+            .await
+        {
+            return;
+        }
+        decision
+    } else {
+        let decision = request_economic_decision(&facts);
+        if matches!(state.config.compaction_policy, CompactionPolicy::Always) {
+            // Always is the explicit control: with no configured hurdle it
+            // must still exercise the provider path even when the observed
+            // request is below Adaptive's minimum. A positive configured
+            // hurdle remains an opt-in safety rail and rejects conservatively
+            // when the request cannot prove it.
+            let enforce_hurdle = decision
+                .as_ref()
+                .is_some_and(|decision| decision.required_savings_micro_usd > 0);
+            if decision.is_none()
+                || (enforce_hurdle && !decision.as_ref().is_some_and(|d| d.accepted))
+            {
+                record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
+                return;
+            }
+        }
+        decision
+    };
     let provider = adapter(facts.provider, state.codex_identity);
     let request = match provider.checkpoint_request(&facts) {
         Ok(v) => v,

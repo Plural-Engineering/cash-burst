@@ -16,6 +16,10 @@ pub struct EconomicDecision {
     pub per_resume_savings_micro_usd: i64,
     pub expected_resume_cache_reads: i64,
     pub total_savings_micro_usd: i64,
+    /// Conservative raw input+output tokens saved across the observed
+    /// resumes, after paying the standalone checkpoint request once.
+    pub total_raw_tokens_saved: i64,
+    pub per_resume_raw_tokens_saved: i64,
     pub required_savings_micro_usd: i64,
     pub safety_margin_micro_usd: i64,
     pub accepted: bool,
@@ -101,6 +105,14 @@ fn economic_decision_for_requests(
         .max(0);
     let total_savings_micro_usd =
         per_resume_savings_micro_usd.checked_mul(profile.expected_resume_cache_reads)?;
+    let checkpoint_raw_tokens =
+        checkpoint_uncached_input_tokens.checked_add(profile.expected_output_tokens)?;
+    let per_resume_raw_tokens_saved = uncompacted_input_tokens
+        .checked_sub(compacted_input_tokens)?
+        .max(0);
+    let total_raw_tokens_saved = per_resume_raw_tokens_saved
+        .checked_mul(profile.expected_resume_cache_reads)?
+        .checked_sub(checkpoint_raw_tokens)?;
     let hurdle = checkpoint_cost
         .checked_add(profile.required_savings_micro_usd)?
         .checked_add(profile.safety_margin_micro_usd)?;
@@ -121,13 +133,16 @@ fn economic_decision_for_requests(
         per_resume_savings_micro_usd,
         expected_resume_cache_reads: profile.expected_resume_cache_reads,
         total_savings_micro_usd,
+        total_raw_tokens_saved,
+        per_resume_raw_tokens_saved,
         required_savings_micro_usd: profile.required_savings_micro_usd,
         safety_margin_micro_usd: profile.safety_margin_micro_usd,
         // A zero (or negative, after clamping) per-resume saving must never
         // admit paid background work, even when a caller supplied no hurdle.
         accepted: cacheable_prefix_tokens >= profile.minimum_cacheable_tokens
             && per_resume_savings_micro_usd > 0
-            && total_savings_micro_usd > hurdle,
+            && total_savings_micro_usd > hurdle
+            && total_raw_tokens_saved > 0,
     })
 }
 
@@ -200,6 +215,15 @@ pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<Economic
         .max(0);
     let total_savings_micro_usd =
         per_resume_savings_micro_usd.checked_mul(profile.expected_resume_cache_reads)?;
+    let checkpoint_raw_tokens = profile
+        .estimated_checkpoint_uncached_input_tokens
+        .checked_add(profile.expected_output_tokens)?;
+    let per_resume_raw_tokens_saved = prefix
+        .checked_sub(profile.estimated_compacted_input_tokens)?
+        .max(0);
+    let total_raw_tokens_saved = per_resume_raw_tokens_saved
+        .checked_mul(profile.expected_resume_cache_reads)?
+        .checked_sub(checkpoint_raw_tokens)?;
     let hurdle = checkpoint_cost
         .checked_add(profile.required_savings_micro_usd)?
         .checked_add(profile.safety_margin_micro_usd)?;
@@ -217,9 +241,13 @@ pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<Economic
         per_resume_savings_micro_usd,
         expected_resume_cache_reads: profile.expected_resume_cache_reads,
         total_savings_micro_usd,
+        total_raw_tokens_saved,
+        per_resume_raw_tokens_saved,
         required_savings_micro_usd: profile.required_savings_micro_usd,
         safety_margin_micro_usd: profile.safety_margin_micro_usd,
-        accepted: prefix >= profile.minimum_cacheable_tokens && total_savings_micro_usd > hurdle,
+        accepted: prefix >= profile.minimum_cacheable_tokens
+            && total_savings_micro_usd > hurdle
+            && total_raw_tokens_saved > 0,
     })
 }
 

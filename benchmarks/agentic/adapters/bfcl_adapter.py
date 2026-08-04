@@ -362,7 +362,7 @@ def _invoke(
     artifacts.mkdir(parents=True, exist_ok=True)
     try:
         marker = prepare_runtime(root)
-        if mode == "run":
+        if mode in {"run", "long_run"}:
             config["endpoint"] = validate_endpoint(config["endpoint"])
             config["idle_seconds"] = validate_idle_seconds(config["idle_seconds"])
         request = artifacts / "request.json"
@@ -379,7 +379,7 @@ def _invoke(
             str(root / "gorilla" / SOURCE_SUBDIR),
         ]
         driver_env = os.environ.copy()
-        if mode == "run":
+        if mode in {"run", "long_run"}:
             codex_home = Path(config["codex_home"]).resolve()
             if not codex_home.is_dir():
                 raise AdapterError("host Codex authentication home is unavailable")
@@ -457,6 +457,45 @@ def run_official(
     )
 
 
+def run_long_horizon_official(
+    *,
+    runtime_dir: str | Path,
+    artifact_dir: str | Path,
+    endpoint: str,
+    codex_home: str | Path,
+    codex_bin: str | Path = "/opt/homebrew/bin/codex",
+    model: str = "gpt-5.6-terra",
+    seed: int = 42,
+    idle_seconds: float = 18.0,
+    max_steps_per_turn: int = 6,
+    checkpoint_settle_seconds: float = 0.0,
+    task_selectors: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run tasks 109, 110, and 131 in one persistent official BFCL session."""
+    selectors = task_selectors or [
+        "multi_turn_long_context/multi_turn_long_context_109",
+        "multi_turn_long_context/multi_turn_long_context_110",
+        "multi_turn_base/multi_turn_base_131",
+    ]
+    return _invoke(
+        mode="long_run",
+        runtime_dir=runtime_dir,
+        artifact_dir=artifact_dir,
+        config={
+            "endpoint": str(Path(endpoint).resolve()) if endpoint.startswith("/") else endpoint,
+            "codex_home": str(Path(codex_home).resolve()),
+            "codex_bin": str(codex_bin),
+            "model": model,
+            "seed": seed,
+            "idle_seconds": idle_seconds,
+            "max_steps_per_turn": max_steps_per_turn,
+            "checkpoint_settle_seconds": checkpoint_settle_seconds,
+            "task_selectors": selectors,
+        },
+        timeout=3600,
+    )
+
+
 def smoke_official(
     *,
     runtime_dir: str | Path,
@@ -478,7 +517,7 @@ def _main(argv: list[str]) -> int:
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("prepare", "smoke", "run"))
+    parser.add_argument("mode", choices=("prepare", "smoke", "run", "long_run"))
     parser.add_argument("--runtime", required=True)
     parser.add_argument("--artifacts")
     parser.add_argument("--endpoint")
@@ -503,16 +542,30 @@ def _main(argv: list[str]) -> int:
     else:
         if not args.endpoint or not args.codex_home:
             parser.error("--endpoint and --codex-home are required for run")
-        result = run_official(
-            runtime_dir=args.runtime,
-            artifact_dir=args.artifacts,
-            endpoint=args.endpoint,
-            codex_home=args.codex_home,
-            codex_bin=args.codex_bin,
-            model=args.model,
-            seed=args.seed,
-            idle_seconds=args.idle_seconds,
-            max_steps_per_turn=args.max_steps_per_turn,
+        result = (
+            run_long_horizon_official(
+                runtime_dir=args.runtime,
+                artifact_dir=args.artifacts,
+                endpoint=args.endpoint,
+                codex_home=args.codex_home,
+                codex_bin=args.codex_bin,
+                model=args.model,
+                seed=args.seed,
+                idle_seconds=args.idle_seconds,
+                max_steps_per_turn=args.max_steps_per_turn,
+            )
+            if args.mode == "long_run"
+            else run_official(
+                runtime_dir=args.runtime,
+                artifact_dir=args.artifacts,
+                endpoint=args.endpoint,
+                codex_home=args.codex_home,
+                codex_bin=args.codex_bin,
+                model=args.model,
+                seed=args.seed,
+                idle_seconds=args.idle_seconds,
+                max_steps_per_turn=args.max_steps_per_turn,
+            )
         )
     print(json.dumps(result, sort_keys=True))
     return 0 if result.get("official_success") is not None else 2

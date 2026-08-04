@@ -475,7 +475,14 @@ struct FileConfig {
 impl Config {
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
         let mut c = Self::default();
-        if let Some(path) = path.filter(|p| p.exists()) {
+        // A supervised isolated daemon can provide an explicit config file
+        // without mutating the user's default home. The direct argument
+        // remains authoritative for library callers; the environment path is
+        // only consulted by the CLI's normal `Config::load(None)` route.
+        let configured_path = path
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("CASH_BURST_CONFIG_PATH").map(PathBuf::from));
+        if let Some(path) = configured_path.filter(|p| p.exists()) {
             let raw = std::fs::read_to_string(path).map_err(|_| "unable to read config")?;
             let f: FileConfig = toml::from_str(&raw).map_err(|_| "invalid configuration TOML")?;
             if let Some(v) = f.listen {

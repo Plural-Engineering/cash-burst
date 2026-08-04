@@ -137,6 +137,23 @@ TASK_SPECS = {
             "state_scope": "initial_config is deep-copied on first instance and reused across official turns",
         },
     },
+    "multi_turn_long_context/multi_turn_long_context_110": {
+        "task_id": "multi_turn_long_context_110",
+        "category": "multi_turn_long_context",
+        "long_context": True,
+        "turn_count": 6,
+        "ground_truth_call_count": 8,
+        "classes": ("TradingBot", "TicketAPI"),
+        "task_sha256": "7ada8f90b17df0aa3a23c2e4a074cb53f9ded1de48ed55606997182a28237283",
+        "ground_truth_sha256": "fa7f5bbd1393a6bd4bc0fe0e4cf7f5e71626d40f1123f79a58b714347242c51a",
+        "dataset_sha256": "78c3268c5cc8e97c0f4ec6c811b3b9a2bba14323b1830b7a874b06d822749324",
+        "ground_truth_path": "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_long_context.json",
+        "source_files": _LONG_CONTEXT_TASK_FILES,
+        "function_docs": {
+            "ticket_api.json": "31324e0380782664fe82ba05bd23517808ad55692b45a5fe7c3d4d395fe4f0f8",
+            "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d",
+        },
+    },
 }
 
 ACTION_SCHEMA = {

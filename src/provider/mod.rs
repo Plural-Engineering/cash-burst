@@ -13,9 +13,17 @@ pub mod openai;
 /// context-management policy.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NativeCompactionRequest {
+    /// This authenticated route has a first-class standalone compaction
+    /// endpoint, but its foreground transport cannot return a native item.
+    /// Select the standalone endpoint directly after the cache-burst gate;
+    /// never spend a client turn on a requested-only negotiation.
+    StandaloneOnly,
     Unsupported,
     CallerConfigured,
-    Injected { body: Value, headers: HeaderMap },
+    Injected {
+        body: Value,
+        headers: HeaderMap,
+    },
 }
 
 pub fn validate_session_id(id: &str) -> Result<(), String> {

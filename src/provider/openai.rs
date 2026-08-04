@@ -521,7 +521,7 @@ impl ProviderAdapter for OpenAi {
         // The account-id header is the explicit route discriminator already
         // required by `openai_route`; it never contains a credential value.
         if headers.contains_key("chatgpt-account-id") {
-            return Ok(NativeCompactionRequest::Unsupported);
+            return Ok(NativeCompactionRequest::StandaloneOnly);
         }
         // Native foreground compaction is stateless only. A provider-owned
         // ancestor/conversation cannot be cryptographically associated with
@@ -806,7 +806,7 @@ mod tests {
             adapter
                 .prepare_native_compaction(&facts, &route_headers)
                 .unwrap(),
-            NativeCompactionRequest::Unsupported
+            NativeCompactionRequest::StandaloneOnly
         );
     }
 

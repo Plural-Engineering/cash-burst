@@ -42,10 +42,10 @@ struct Session {
     native_compaction_lineage: Option<SourceLineage>,
     /// A provider-native foreground request may be unavailable on an
     /// authenticated route (for example the ChatGPT Responses-lite backend).
-    /// In that case Adaptive can fall back to one real provider compaction
-    /// request, but only after the same hit -> explicit zero-read evidence
-    /// used by the foreground native path.  The lineage is retained so a
-    /// branch or replay cannot consume the admission.
+    /// In that case Adaptive can select one real provider compaction request,
+    /// but only after the same hit -> explicit zero-read evidence used by the
+    /// foreground native path. The lineage is retained so a branch or replay
+    /// cannot consume the admission.
     background_compaction_lineage: Option<SourceLineage>,
     /// A checkpoint write owns this generation until the durable transaction
     /// commits or fails.  New requests wait rather than racing a durable CAS.
@@ -295,6 +295,27 @@ impl SessionRegistry {
         eligible
     }
 
+    /// Read-only form of the one-shot standalone compaction admission. The
+    /// caller must still consume it with `take_background_compaction` after
+    /// all economic checks pass.
+    pub async fn background_compaction_ready(&self, id: &str, generation: u64) -> bool {
+        let Some(cell) = self.sessions.lock().ok().and_then(|m| m.get(id).cloned()) else {
+            return false;
+        };
+        let state = cell.lock().await;
+        if state.generation != generation || state.active {
+            return false;
+        }
+        state
+            .facts
+            .as_ref()
+            .zip(state.background_compaction_lineage.as_ref())
+            .is_some_and(|(facts, lineage)| {
+                facts.source_lineage == *lineage
+                    || crate::provider::request_extends_checkpoint(facts, lineage)
+            })
+    }
+
     /// Records that the scheduler reached the provider-cache idle boundary
     /// while this generation was inactive. A later successful request is the
     /// only event that can turn this into reuse evidence.
@@ -489,8 +510,8 @@ impl GenerationGuard {
     }
     /// The explicit ChatGPT OAuth route discriminator.  This is metadata, not
     /// a credential value; it lets Adaptive choose the real `/responses/compact`
-    /// fallback immediately after a burst instead of wasting a later user turn
-    /// on a foreground negotiation the route cannot honor.
+    /// standalone endpoint immediately after a burst instead of wasting a
+    /// later user turn on a foreground negotiation the route cannot honor.
     pub fn chatgpt_oauth_route(&self) -> bool {
         self.guard.headers.contains_key("chatgpt-account-id")
     }
@@ -535,11 +556,11 @@ impl GenerationGuard {
         self.guard.native_compaction_lineage = None;
         true
     }
-    /// Arm a single real provider compaction fallback for this lineage.  The
-    /// caller must have already observed a verified cache burst and determined
-    /// that foreground native negotiation is unsupported.  This method does
-    /// not send a request or retain transcript/auth data.
-    pub fn arm_background_compaction(&mut self) -> bool {
+    /// Select a single real standalone provider compaction request for this
+    /// lineage. The caller must have already observed a verified cache burst
+    /// and determined that foreground native negotiation is unavailable. This
+    /// method does not send a request or retain transcript/auth data.
+    pub fn select_background_compaction(&mut self) -> bool {
         let Some(lineage) = self.guard.native_compaction_lineage.clone() else {
             return false;
         };

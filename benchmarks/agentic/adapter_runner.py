@@ -31,6 +31,7 @@ def main() -> int:
             "terminal_bench_harbor",
             "browsergym_miniwob",
             "bfcl_v4_multi_turn_long_context",
+            "bfcl_v4_multi_turn_long_horizon",
         ),
     )
     parser.add_argument("--request", required=True, type=Path)
@@ -61,7 +62,7 @@ def main() -> int:
             idle_seconds=request["idle_seconds"],
             checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
         )
-    else:
+    elif args.suite == "bfcl_v4_multi_turn_long_context":
         adapter = importlib.import_module("adapters.bfcl_adapter")
         result = adapter.run_official(
             runtime_dir=request["runtime_dir"],
@@ -75,6 +76,21 @@ def main() -> int:
             max_steps_per_turn=6,
             checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
             task_selector=request["task_selector"],
+        )
+    else:
+        adapter = importlib.import_module("adapters.bfcl_adapter")
+        result = adapter.run_long_horizon_official(
+            runtime_dir=request["runtime_dir"],
+            artifact_dir=request["artifact_dir"],
+            endpoint=request["endpoint"],
+            codex_home=request["codex_home"],
+            codex_bin=request["codex_bin"],
+            model=request["model"],
+            seed=request["seed"],
+            idle_seconds=request["idle_seconds"],
+            max_steps_per_turn=request.get("max_steps_per_turn", 6),
+            checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
+            task_selectors=request["task_selectors"],
         )
     args.result.parent.mkdir(parents=True, exist_ok=True)
     args.result.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

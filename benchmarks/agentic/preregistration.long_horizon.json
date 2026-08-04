@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "registered_before_outcomes": true,
+  "primary_question": "Across one persistent real session containing the official BFCL tasks 109, 110, and 131 (20 genuine user turns), does adaptive compaction preserve every unchanged official score while lowering provider-accounted cost and raw input-plus-output tokens versus none?",
+  "model": "gpt-5.6-terra",
+  "policies": ["none", "adaptive"],
+  "conditions": ["forced_cache_burst"],
+  "repetitions": 1,
+  "seeds": [42],
+  "registered_trajectory_count": 2,
+  "task_selectors": [
+    "multi_turn_long_context/multi_turn_long_context_109",
+    "multi_turn_long_context/multi_turn_long_context_110",
+    "multi_turn_base/multi_turn_base_131"
+  ],
+  "expected_turn_count": 20,
+  "expected_boundary_count": 19,
+  "idle_mechanism": {
+    "idle_seconds": 61,
+    "cash_burst_ttl_seconds": 60,
+    "cash_burst_safety_margin_seconds": 1,
+    "background_settle_seconds": 60,
+    "upstream_timeout_seconds": 180,
+    "note": "The relay boundary is an explicit registered user-idle control; elapsed relay time is not user intent."
+  },
+  "official": {
+    "repository": "https://github.com/ShishirPatil/gorilla.git",
+    "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+    "release": "bfcl-eval 2026.3.23",
+    "scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+    "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a"
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true
+    }
+  },
+  "analysis": {
+    "quality_gate": "all three task scores are unchanged official booleans and no worse than none",
+    "economics_gate": "adaptive total charged cost and total raw input-plus-output tokens are each strictly lower than none",
+    "traffic_gate": "every foreground and background provider event is present in the local ledger and no arm exits before all 20 turns",
+    "compaction_gate": "adaptive has a provider-observed standalone compaction item installed and a later foreground rewrite that is strictly smaller",
+    "identity_gate": "source, configuration, executable freshness, and task/runtime hashes match between arms",
+    "failure_rule": "missing provider counters, score, traffic, cleanup, process, or identity proof is inconclusive, never a pass"
+  }
+}

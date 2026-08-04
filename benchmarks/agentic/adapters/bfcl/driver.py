@@ -44,6 +44,84 @@ class DriverError(RuntimeError):
     """The official BFCL task or Codex bridge failed closed."""
 
 
+class ProgressHeartbeat:
+    """Flush a privacy-safe progress stream for long provider calls.
+
+    The long-horizon arm can spend several minutes in one persistent session.
+    A small append-only heartbeat is the liveness proof: it records every
+    registered official turn and emits periodic events while a provider call
+    is outstanding.  It contains no prompts, model output, credentials, or
+    provider response bytes.
+    """
+
+    def __init__(self, path: Path, *, interval_seconds: float = 5.0):
+        if interval_seconds <= 0:
+            raise ValueError("heartbeat interval must be positive")
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._handle = self.path.open("a", encoding="utf-8")
+        self._lock = threading.Lock()
+        self._active: dict[str, Any] | None = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._interval_seconds = interval_seconds
+        self._thread.start()
+
+    def emit(self, event: str, **fields: Any) -> None:
+        payload = {
+            "at_unix_seconds": round(time.time(), 3),
+            "event": event,
+            **fields,
+        }
+        line = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        with self._lock:
+            self._handle.write(line + "\n")
+            self._handle.flush()
+        # Keep a line-oriented stream available to the outer campaign runner.
+        print(f"cash-burst-heartbeat {line}", file=sys.stderr, flush=True)
+
+    def start_provider_call(self, *, task_selector: str, global_turn: int, step: int) -> None:
+        self._active = {
+            "task_selector": task_selector,
+            "global_turn": global_turn,
+            "step": step,
+        }
+        self.emit("provider_call_started", **self._active)
+
+    def finish_provider_call(
+        self,
+        *,
+        task_selector: str,
+        global_turn: int,
+        step: int,
+        outcome: str,
+        elapsed_seconds: float | None = None,
+    ) -> None:
+        self._active = None
+        fields: dict[str, Any] = {
+            "task_selector": task_selector,
+            "global_turn": global_turn,
+            "step": step,
+            "outcome": outcome,
+        }
+        if elapsed_seconds is not None:
+            fields["elapsed_seconds"] = round(elapsed_seconds, 3)
+        self.emit("provider_call_finished", **fields)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval_seconds):
+            active = self._active
+            if active is not None:
+                self.emit("provider_call_outstanding", **active)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=max(1.0, self._interval_seconds + 1.0))
+        with self._lock:
+            self._handle.flush()
+            self._handle.close()
+
+
 def _signal_idle_boundary(sequence: int) -> bool:
     """Signal the relay only after an official outer user-turn boundary."""
 
@@ -814,9 +892,338 @@ def run_agent(
             bridge.close()
 
 
+def run_long_horizon_agent(
+    artifacts: Path,
+    source: Path,
+    request: dict[str, Any],
+) -> dict[str, Any]:
+    """Run the registered 109/110/131 BFCL tasks in one persistent thread.
+
+    Each task keeps its own official executor state and score, while the
+    Codex app-server thread, Cash Burst session, and provider route remain
+    continuous across all twenty genuine user turns. No synthetic turns are
+    inserted; the only waits are the registered outer user-idle boundaries.
+    """
+    endpoint = validate_endpoint(request.get("endpoint"))
+    idle_seconds = validate_idle_seconds(request.get("idle_seconds"))
+    checkpoint_settle_seconds = request.get("checkpoint_settle_seconds", 0)
+    if (
+        not isinstance(checkpoint_settle_seconds, (int, float))
+        or isinstance(checkpoint_settle_seconds, bool)
+        or checkpoint_settle_seconds < 0
+        or checkpoint_settle_seconds > 120
+    ):
+        raise ProtocolError("checkpoint_settle_seconds must be between 0 and 120")
+    codex_bin = Path(request["codex_bin"]).resolve()
+    codex_home = Path(request["codex_home"]).resolve()
+    if not codex_bin.is_file() or not codex_home.is_dir():
+        raise DriverError("Codex executable or authentication home is unavailable")
+    max_steps = request.get("max_steps_per_turn")
+    if (
+        not isinstance(max_steps, int)
+        or isinstance(max_steps, bool)
+        or not 1 <= max_steps <= 20
+    ):
+        raise ProtocolError("max_steps_per_turn must be an integer from 1 to 20")
+    selectors = request.get("task_selectors")
+    if not isinstance(selectors, list) or not selectors:
+        raise ProtocolError("task_selectors must be a non-empty list")
+    if len(selectors) != len(set(selectors)):
+        raise ProtocolError("task_selectors must not repeat a task")
+
+    loaded: list[tuple[str, dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any]]] = []
+    all_docs: dict[str, dict[str, Any]] = {}
+    for task_selector in selectors:
+        if not isinstance(task_selector, str):
+            raise ProtocolError("task selectors must be strings")
+        _installed, task, truth, docs, provenance, spec = _load_official(
+            source, task_selector
+        )
+        loaded.append((task_selector, task, truth, docs, provenance, spec))
+        for doc in docs:
+            name = doc.get("name")
+            if not isinstance(name, str):
+                raise ProtocolError("official function documentation lacks a name")
+            prior = all_docs.get(name)
+            if prior is not None and prior != doc:
+                raise ProtocolError(f"function documentation conflicts across tasks: {name}")
+            all_docs[name] = doc
+    expected_turns = sum(spec["turn_count"] for *_prefix, spec in loaded)
+    expected_boundaries = max(0, expected_turns - 1)
+    raw_output = artifacts / "raw_model_output.jsonl"
+    trajectory = artifacts / "trajectory.jsonl"
+    raw_output.write_text("")
+    trajectory.write_text("")
+    bridge: AppServer | None = None
+    task_scores: list[dict[str, Any]] = []
+    task_provenance: list[dict[str, Any]] = []
+    task_turns: dict[str, Any] = {}
+    idle_observations: list[float] = []
+    total_provider_turns = 0
+    boundary_signal_count = 0
+    global_turn = 0
+    heartbeat = ProgressHeartbeat(artifacts / "progress.ndjson")
+    try:
+        bridge = AppServer(
+            codex_bin=codex_bin,
+            endpoint=endpoint,
+            model=request["model"],
+            cwd=source,
+            log_path=artifacts / "codex_app_server.stderr.log",
+            tool_docs=[all_docs[name] for name in sorted(all_docs)],
+            task_id="cash-burst-bfcl-long-horizon-109-110-131",
+        )
+        fingerprint = bridge.session_fingerprint()
+        for task_selector, task, truth, docs, provenance, spec in loaded:
+            task_provenance.append(
+                {
+                    "task_selector": task_selector,
+                    "source": provenance["source"],
+                    "installed": provenance["installed"],
+                    "task_canonical_sha256": provenance["task_canonical_sha256"],
+                    "ground_truth_canonical_sha256": provenance[
+                        "ground_truth_canonical_sha256"
+                    ],
+                    "function_doc_hashes": provenance["function_doc_hashes"],
+                    "turn_count": provenance["turn_count"],
+                    "ground_truth_call_count": provenance["ground_truth_call_count"],
+                    "category": provenance["category"],
+                    "long_context": provenance["long_context"],
+                }
+            )
+            task_artifacts = artifacts / "tasks" / spec["task_id"]
+            _write_official_inputs(
+                task_artifacts,
+                task=task,
+                truth=truth,
+                docs=docs,
+                task_selector=task_selector,
+            )
+            decoded_turns: list[list[list[str]]] = []
+            native_result_turns: list[list[list[dict[str, str]]]] = []
+            task_idle: list[float] = []
+            task_config = copy.deepcopy(task["initial_config"])
+            for turn_index, messages in enumerate(task["question"]):
+                observed_idle = 0.0
+                if global_turn:
+                    idle_started = time.monotonic()
+                    time.sleep(idle_seconds)
+                    if checkpoint_settle_seconds:
+                        time.sleep(float(checkpoint_settle_seconds))
+                    observed_idle = time.monotonic() - idle_started
+                    boundary_sequence = global_turn
+                    boundary_signal_count += int(_signal_idle_boundary(boundary_sequence))
+                idle_observations.append(observed_idle)
+                task_idle.append(observed_idle)
+                prompt = _user_turn_prompt(turn_index, messages)
+                prompt = (
+                    f"This is official BFCL task {spec['task_id']} in a persistent "
+                    f"multi-task session. Complete only its user turn {turn_index + 1}.\n"
+                    + prompt
+                )
+                heartbeat.emit(
+                    "official_turn_started",
+                    task_selector=task_selector,
+                    task_id=spec["task_id"],
+                    task_turn=turn_index,
+                    global_turn=global_turn,
+                )
+                decoded_steps: list[list[str]] = []
+                native_steps: list[list[dict[str, str]]] = []
+                completed = False
+                for step_index in range(max_steps):
+                    call_started = time.monotonic()
+                    heartbeat.start_provider_call(
+                        task_selector=task_selector,
+                        global_turn=global_turn,
+                        step=step_index,
+                    )
+                    try:
+                        response = bridge.turn(prompt)
+                    except Exception:
+                        heartbeat.finish_provider_call(
+                            task_selector=task_selector,
+                            global_turn=global_turn,
+                            step=step_index,
+                            outcome="error",
+                            elapsed_seconds=time.monotonic() - call_started,
+                        )
+                        raise
+                    heartbeat.finish_provider_call(
+                        task_selector=task_selector,
+                        global_turn=global_turn,
+                        step=step_index,
+                        outcome="success",
+                        elapsed_seconds=time.monotonic() - call_started,
+                    )
+                    total_provider_turns += 1
+                    action = validate_action(response["parsed"], all_docs)
+                    _append_jsonl(
+                        raw_output,
+                        {
+                            "task_selector": task_selector,
+                            "turn": turn_index,
+                            "global_turn": global_turn,
+                            "step": step_index,
+                            "raw_final_model_output": response["raw"],
+                            "parsed_action": action,
+                            "elapsed_seconds": response["elapsed_seconds"],
+                        },
+                    )
+                    if action["kind"] == "done":
+                        completed = True
+                        _append_jsonl(
+                            trajectory,
+                            {
+                                "kind": "turn_complete",
+                                "task_selector": task_selector,
+                                "turn": turn_index,
+                                "global_turn": global_turn,
+                                "step": step_index,
+                                "observed_idle_seconds": round(observed_idle, 6),
+                            },
+                        )
+                        break
+                    call = action_to_official_call(action)
+                    from bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils import (
+                        execute_multi_turn_func_call,
+                    )
+
+                    execution_results, _instances = execute_multi_turn_func_call(
+                        [call],
+                        task_config,
+                        task["involved_classes"],
+                        f"cash_burst_codex_{spec['task_id']}",
+                        spec["task_id"],
+                        long_context=bool(spec["long_context"]),
+                        is_evaL_run=False,
+                    )
+                    if not isinstance(execution_results, list) or len(execution_results) != 1:
+                        raise DriverError("official BFCL executor returned malformed output")
+                    decoded_steps.append([call])
+                    native_steps.append([{action["tool_name"]: action["arguments_json"]}])
+                    _append_jsonl(
+                        trajectory,
+                        {
+                            "kind": "official_tool_step",
+                            "task_selector": task_selector,
+                            "turn": turn_index,
+                            "global_turn": global_turn,
+                            "step": step_index,
+                            "call": call,
+                            "execution_results": execution_results,
+                            "observed_idle_seconds": round(observed_idle, 6),
+                        },
+                    )
+                    prompt = _tool_result_prompt(
+                        turn_index=turn_index,
+                        call=call,
+                        execution_results=execution_results,
+                    )
+                if not completed:
+                    raise ProtocolError(
+                        f"Codex did not complete BFCL task {spec['task_id']} "
+                        f"user turn {turn_index + 1} within {max_steps} steps"
+                    )
+                decoded_turns.append(decoded_steps)
+                native_result_turns.append(native_steps)
+                heartbeat.emit(
+                    "official_turn_completed",
+                    task_selector=task_selector,
+                    task_id=spec["task_id"],
+                    task_turn=turn_index,
+                    global_turn=global_turn,
+                )
+                global_turn += 1
+            score = _score(
+                decoded_turns=decoded_turns,
+                task=task,
+                truth=truth,
+                model_name=f"cash_burst_codex_{spec['task_id']}",
+                spec=spec,
+            )
+            _dump(
+                task_artifacts / "official_score.json",
+                {
+                    "unchanged_scorer_result": _json_safe(score),
+                    "decoded_calls": decoded_turns,
+                    "native_model_result": {
+                        "id": spec["task_id"],
+                        "result": native_result_turns,
+                    },
+                },
+            )
+            task_scores.append(
+                {
+                    "task_selector": task_selector,
+                    "task_id": spec["task_id"],
+                    "official_success": bool(score["valid"]),
+                    "official_score": float(score["valid"]),
+                    "turn_count": spec["turn_count"],
+                    "ground_truth_call_count": spec["ground_truth_call_count"],
+                }
+            )
+            task_turns[task_selector] = {
+                "turn_count": len(decoded_turns),
+                "idle_seconds": [round(value, 6) for value in task_idle],
+            }
+        if global_turn != expected_turns:
+            raise ProtocolError("persistent BFCL session exited before all registered turns")
+        if boundary_signal_count not in {0, expected_boundaries}:
+            raise ProtocolError("BFCL boundary signal count does not match the registered horizon")
+        all_success = all(item["official_success"] for item in task_scores)
+        base_provenance = loaded[0][4]
+        base_provenance.update(
+            {
+                "mode": "live_cash_burst_long_horizon",
+                "model": request["model"],
+                "endpoint": endpoint,
+                "session_fingerprint": fingerprint,
+                "seed": request["seed"],
+                "requested_idle_seconds": idle_seconds,
+                "checkpoint_settle_seconds": checkpoint_settle_seconds,
+                "task_selectors": list(selectors),
+                "task_scores": task_scores,
+                "task_provenance": task_provenance,
+                "task_turns": task_turns,
+                "registered_turn_count": expected_turns,
+                "registered_boundary_count": expected_boundaries,
+                "observed_idle_seconds": [round(value, 6) for value in idle_observations],
+                "provider_turn_count": total_provider_turns,
+                "boundary_signal_count": boundary_signal_count,
+                "all_model_traffic_route": "cash_burst",
+                "persistent_thread": True,
+                "codex_tools_enabled": False,
+            }
+        )
+        _dump(artifacts / "provenance.json", base_provenance)
+        return {
+            "status": "complete_official_long_horizon",
+            "official_success": all_success,
+            "official_reward": float(all_success),
+            "score_source": OFFICIAL_SCORER,
+            "task_selectors": list(selectors),
+            "task_scores": task_scores,
+            "registered_turn_count": expected_turns,
+            "registered_boundary_count": expected_boundaries,
+            "provider_turn_count": total_provider_turns,
+            "boundary_signal_count": boundary_signal_count,
+            "model": request["model"],
+            "session_fingerprint": fingerprint,
+            "persistent_thread": True,
+            "model_traffic": True,
+            "all_model_traffic_route": "cash_burst",
+            "source": base_provenance["source"],
+        }
+    finally:
+        heartbeat.close()
+        if bridge is not None:
+            bridge.close()
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("smoke", "run"))
+    parser.add_argument("mode", choices=("smoke", "run", "long_run"))
     parser.add_argument("--request", required=True)
     parser.add_argument("--artifacts", required=True)
     parser.add_argument("--source", required=True)
@@ -825,16 +1232,27 @@ def main(argv: list[str]) -> int:
     source = Path(args.source).resolve()
     request = json.loads(Path(args.request).read_text())
     try:
-        task_selector = request.get("task_selector")
-        if not isinstance(task_selector, str):
-            raise ProtocolError("request lacks BFCL task selector")
         from protocol import task_spec
-        task_spec(task_selector)
-        result = (
-            run_smoke(artifacts, source, request)
-            if args.mode == "smoke"
-            else run_agent(artifacts, source, request)
-        )
+
+        if args.mode == "long_run":
+            selectors = request.get("task_selectors")
+            if not isinstance(selectors, list):
+                raise ProtocolError("long_run request lacks task selectors")
+            for task_selector in selectors:
+                if not isinstance(task_selector, str):
+                    raise ProtocolError("long_run task selectors must be strings")
+                task_spec(task_selector)
+            result = run_long_horizon_agent(artifacts, source, request)
+        else:
+            task_selector = request.get("task_selector")
+            if not isinstance(task_selector, str):
+                raise ProtocolError("request lacks BFCL task selector")
+            task_spec(task_selector)
+            result = (
+                run_smoke(artifacts, source, request)
+                if args.mode == "smoke"
+                else run_agent(artifacts, source, request)
+            )
         _dump(artifacts / "adapter_result.json", result)
         return 0
     except Exception as exc:

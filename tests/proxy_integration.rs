@@ -297,8 +297,11 @@ fn long_responses_request() -> Vec<u8> {
 }
 
 fn extended_long_responses_request(label: &str) -> Vec<u8> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&long_responses_request()).expect("valid fixture");
+    append_responses_turn(&long_responses_request(), label)
+}
+
+fn append_responses_turn(bytes: &[u8], label: &str) -> Vec<u8> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes).expect("valid fixture");
     value["input"]
         .as_array_mut()
         .expect("Responses input")
@@ -1012,7 +1015,7 @@ async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground
 }
 
 #[tokio::test]
-async fn adaptive_uses_real_compaction_endpoint_when_chatgpt_native_is_unsupported() {
+async fn adaptive_selects_standalone_compaction_after_observed_reuse() {
     let store = Store::memory_with_key([123; 32]);
     let (proxy, upstream, sessions) = pipeline_with(
         short_ttl_config(),
@@ -1023,6 +1026,22 @@ async fn adaptive_uses_real_compaction_endpoint_when_chatgpt_native_is_unsupport
                 headers: vec![],
                 chunks: vec![
                     br#"{"output":[],"usage":{"input_tokens":5000,"output_tokens":1,"input_tokens_details":{"cached_tokens":2000}}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":5200,"output_tokens":1,"input_tokens_details":{"cached_tokens":2000}}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":5200,"output_tokens":1,"input_tokens_details":{"cached_tokens":2000}}}"#.to_vec(),
                 ],
                 delay: Duration::ZERO,
             },
@@ -1045,24 +1064,56 @@ async fn adaptive_uses_real_compaction_endpoint_when_chatgpt_native_is_unsupport
         ],
     )
     .await;
-    for body in [
-        long_responses_request(),
-        extended_long_responses_request("chatgpt cache burst"),
-    ] {
+    let mut current = long_responses_request();
+    assert_eq!(
+        post_chatgpt(
+            &proxy,
+            "/v1/responses",
+            "chatgpt-standalone",
+            current.clone(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    // The adaptive admission is deliberately conservative: two completed
+    // provider-accounted resumes after an authenticated idle boundary are
+    // required before a paid standalone compaction can be selected.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    for label in ["observed reuse one", "observed reuse two"] {
+        current = append_responses_turn(&current, label);
         assert_eq!(
-            post_chatgpt(&proxy, "/v1/responses", "chatgpt-fallback", body)
-                .await
-                .status(),
+            post_chatgpt(
+                &proxy,
+                "/v1/responses",
+                "chatgpt-standalone",
+                current.clone(),
+            )
+            .await
+            .status(),
             StatusCode::OK
         );
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
     }
-    eventually_seen(&upstream, 3).await;
-    eventually_events(&store, 3).await;
-    eventually_checkpoint(&sessions, "chatgpt-fallback").await;
+    current = append_responses_turn(&current, "chatgpt cache burst");
+    assert_eq!(
+        post_chatgpt(&proxy, "/v1/responses", "chatgpt-standalone", current,)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    // Let the scheduler's authenticated idle boundary select the one-shot
+    // standalone route after the verified hit -> explicit zero-read burst.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    eventually_seen(&upstream, 5).await;
+    eventually_events(&store, 5).await;
+    eventually_checkpoint(&sessions, "chatgpt-standalone").await;
     let paths = upstream.paths.lock().await.clone();
     assert_eq!(
         paths,
         vec![
+            "/responses".to_owned(),
+            "/responses".to_owned(),
             "/responses".to_owned(),
             "/responses".to_owned(),
             "/responses/compact".to_owned()
@@ -1074,6 +1125,54 @@ async fn adaptive_uses_real_compaction_endpoint_when_chatgpt_native_is_unsupport
             .background_outcomes
             .iter()
             .any(|outcome| outcome.event_kind == "checkpoint" && outcome.outcome == "success")
+    );
+}
+
+#[tokio::test]
+async fn adaptive_standalone_requires_observed_reuse() {
+    let store = Store::memory_with_key([124; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":5000,"output_tokens":1,"input_tokens_details":{"cached_tokens":2000}}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":5200,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    for body in [
+        long_responses_request(),
+        extended_long_responses_request("burst without reuse"),
+    ] {
+        assert_eq!(
+            post_chatgpt(&proxy, "/v1/responses", "chatgpt-no-reuse", body)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    eventually_seen(&upstream, 2).await;
+    eventually_events(&store, 3).await;
+    assert!(sessions.checkpoint("chatgpt-no-reuse").await.is_none());
+    assert_eq!(upstream.paths.lock().await.len(), 2);
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert!(
+        report
+            .background_outcomes
+            .iter()
+            .any(|outcome| outcome.event_kind == "checkpoint"
+                && outcome.outcome == "economic_reject")
     );
 }
 
@@ -1619,7 +1718,7 @@ data: {"response":{"usage":{"input_tokens":99,"output_tokens":1,"input_tokens_de
     assert_eq!(report.provider_reported_cache_read_tokens, 88);
     assert_eq!(report.provider_reported_cache_write_tokens, 3);
 
-    let mut always = rejected_hurdle_config();
+    let mut always = short_ttl_config();
     always.compaction_policy = CompactionPolicy::Always;
     let always_store = Store::memory_with_key([103; 32]);
     let (proxy, upstream, sessions) = pipeline_with(
@@ -1860,7 +1959,7 @@ data: {"type":"response.failed","response":{"status":"failed","usage":{"input_to
 
 #[tokio::test]
 async fn checkpoint_sse_terminal_without_structured_output_is_schema_error() {
-    let mut config = rejected_hurdle_config();
+    let mut config = short_ttl_config();
     config.compaction_policy = CompactionPolicy::Always;
     let store = Store::memory_with_key([109; 32]);
     let (proxy, upstream, sessions) = pipeline_with(

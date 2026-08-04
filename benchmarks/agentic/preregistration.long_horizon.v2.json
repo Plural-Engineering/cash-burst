@@ -1,0 +1,54 @@
+{
+  "schema_version": 2,
+  "supersedes": "preregistration.long_horizon.json",
+  "supersedes_sha256": "79376451d48ed9aebcfa57c85fa2998d68e7112b2794160a0146e7d8c52bee85",
+  "registered_before_outcomes": true,
+  "primary_question": "Across one persistent real session containing the official BFCL tasks 109, 110, and 131 (20 genuine user turns), does adaptive compaction preserve every unchanged official score while lowering provider-accounted cost and raw input-plus-output tokens versus none?",
+  "model": "gpt-5.6-terra",
+  "policies": ["none", "adaptive"],
+  "conditions": ["forced_cache_burst"],
+  "repetitions": 1,
+  "seeds": [42],
+  "registered_trajectory_count": 2,
+  "task_selectors": [
+    "multi_turn_long_context/multi_turn_long_context_109",
+    "multi_turn_long_context/multi_turn_long_context_110",
+    "multi_turn_base/multi_turn_base_131"
+  ],
+  "expected_turn_count": 20,
+  "expected_boundary_count": 19,
+  "idle_mechanism": {
+    "cash_burst_ttl_seconds": 3,
+    "cash_burst_safety_margin_seconds": 1,
+    "idle_seconds": 5,
+    "background_settle_seconds": 15,
+    "arm_timeout_seconds": 1800,
+    "upstream_timeout_seconds": 180,
+    "natural_provider_ttl_claimed": false,
+    "note": "V2 supersedes only the wall-clock protocol: this is an explicit driver-controlled logical idle boundary. The local Cash Burst scheduler TTL is set to three seconds, the idle boundary crosses it, and the bounded settle interval allows the actual standalone /responses/compact request to complete. These values are not a claim about any provider's natural cache retention."
+  },
+  "official": {
+    "repository": "https://github.com/ShishirPatil/gorilla.git",
+    "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+    "release": "bfcl-eval 2026.3.23",
+    "scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+    "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a"
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true
+    }
+  },
+  "analysis": {
+    "quality_gate": "all three task scores are unchanged official booleans and no worse than none",
+    "economics_gate": "adaptive total charged cost and total raw input-plus-output tokens are each strictly lower than none",
+    "traffic_gate": "every foreground and background provider event is present in the local ledger and no arm exits before all 20 turns",
+    "compaction_gate": "adaptive has a provider-observed standalone compaction item installed and a later foreground rewrite that is strictly smaller",
+    "identity_gate": "source, configuration, executable freshness, and task/runtime hashes match between arms",
+    "failure_rule": "missing provider counters, score, traffic, cleanup, process, or identity proof is inconclusive, never a pass"
+  }
+}
