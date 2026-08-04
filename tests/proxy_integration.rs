@@ -1205,6 +1205,143 @@ async fn adaptive_native_compaction_preserves_caller_context_management() {
 }
 
 #[tokio::test]
+async fn adaptive_native_compaction_installs_opaque_state_for_next_stateless_request() {
+    let store = Store::memory_with_key([122; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1,"input_tokens_details":{"cached_tokens":7}}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2100,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[{"type":"compaction","encrypted_content":"opaque-native"},{"type":"message","content":"reply"}],"usage":{"input_tokens":2200,"output_tokens":2}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![br#"{"output":[],"usage":{"input_tokens":240,"output_tokens":1}}"#.to_vec()],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+
+    let first = long_responses_request();
+    let second = extended_long_responses_request("cache burst");
+    let mut third_value: serde_json::Value = serde_json::from_slice(&second).unwrap();
+    third_value["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role":"user","content":"trigger native"}));
+    let third = serde_json::to_vec(&third_value).unwrap();
+
+    assert_eq!(
+        post(&proxy, "/v1/responses", "adaptive-install", first)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&proxy, "/v1/responses", "adaptive-install", second)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let third_response = post(&proxy, "/v1/responses", "adaptive-install", third.clone()).await;
+    assert_eq!(third_response.status(), StatusCode::OK);
+    let third_bytes = third_response.bytes().await.unwrap();
+    assert_eq!(
+        third_bytes.as_ref(),
+        br#"{"output":[{"type":"compaction","encrypted_content":"opaque-native"},{"type":"message","content":"reply"}],"usage":{"input_tokens":2200,"output_tokens":2}}"#,
+        "the native response must reach the client unchanged"
+    );
+    eventually_seen(&upstream, 3).await;
+    eventually_events(&store, 3).await;
+    eventually_checkpoint(&sessions, "adaptive-install").await;
+
+    let checkpoint = sessions
+        .checkpoint("adaptive-install")
+        .await
+        .expect("native checkpoint installed");
+    assert_eq!(
+        checkpoint.value.provider_native_output,
+        vec![serde_json::json!({
+            "type":"compaction",
+            "encrypted_content":"opaque-native"
+        })],
+        "only the validated opaque native item may be persisted"
+    );
+
+    // A stateless client may append the provider output to its local input.
+    // The proxy must bind the source prefix, install the opaque item once, and
+    // retain only the new client-owned suffix.
+    let mut fourth_value = third_value;
+    fourth_value["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "type":"compaction",
+            "encrypted_content":"opaque-native"
+        }));
+    fourth_value["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role":"user","content":"after compact"}));
+    let fourth = serde_json::to_vec(&fourth_value).unwrap();
+    assert_eq!(
+        post(&proxy, "/v1/responses", "adaptive-install", fourth)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    eventually_seen(&upstream, 4).await;
+    eventually_events(&store, 4).await;
+    let seen = upstream.seen.lock().await.clone();
+    let rewritten: serde_json::Value = serde_json::from_slice(&seen[3]).unwrap();
+    assert_eq!(
+        rewritten["input"],
+        serde_json::json!([
+            {"type":"compaction","encrypted_content":"opaque-native"},
+            {"role":"user","content":"after compact"}
+        ])
+    );
+    assert!(
+        seen[3].len() < seen[2].len() / 2,
+        "compacted request is materially smaller"
+    );
+    assert!(
+        upstream
+            .paths
+            .lock()
+            .await
+            .iter()
+            .all(|path| path == "/v1/responses")
+    );
+    assert!(
+        store
+            .stats(StatsFilter::default())
+            .unwrap()
+            .background_outcomes
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn rewritten_generation_checkpoints_the_exact_forwarded_canonical_prefix() {
     let mut config = short_ttl_config();
     config.compaction_policy = CompactionPolicy::Always;
@@ -2244,8 +2381,13 @@ async fn offline_evaluation_preserves_restart_accounting_and_hurdle_rejection() 
     resumed.close(&resumed_store).await;
 
     let rejected_store = Store::memory_with_key([96; 32]);
+    let mut rejected_config = rejected_hurdle_config();
+    // This branch proves the configured economic hurdle for the explicit
+    // Always control. Adaptive is foreground/native and intentionally has no
+    // background economic-reject event to assert here.
+    rejected_config.compaction_policy = CompactionPolicy::Always;
     let (proxy, upstream, sessions) = pipeline_with(
-        rejected_hurdle_config(),
+        rejected_config,
         rejected_store.clone(),
         vec![Fixture {
             status: StatusCode::OK,
@@ -2263,7 +2405,7 @@ async fn offline_evaluation_preserves_restart_accounting_and_hurdle_rejection() 
             .status(),
         StatusCode::OK
     );
-    eventually_events(&rejected_store, 1).await;
+    eventually_events(&rejected_store, 2).await;
     checkpoint_never_activates_within(
         &sessions,
         &upstream,

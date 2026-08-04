@@ -1,6 +1,6 @@
 use super::{
-    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, source_lineage,
-    ttl_seconds, unconfigured_profile, validate_session_id,
+    NativeCompactionRequest, ProviderAdapter, estimated_tokens, explicit_header, model_profile,
+    number, source_lineage, ttl_seconds, unconfigured_profile, validate_session_id,
 };
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage, UsagePricingSemantics};
 use http::HeaderMap;
@@ -16,6 +16,44 @@ fn is_native_compaction_item(item: &Value) -> bool {
         .get("encrypted_content")
         .and_then(Value::as_str)
         .is_some_and(|content| !content.is_empty())
+}
+
+fn native_compaction_kind(value: &Value) -> bool {
+    matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("compaction" | "compaction_summary" | "context_compaction")
+    )
+}
+
+fn responses_output(body: &Value) -> Option<&[Value]> {
+    body.get("output")
+        .and_then(Value::as_array)
+        .or_else(|| body.pointer("/response/output").and_then(Value::as_array))
+        .map(Vec::as_slice)
+}
+
+/// Extract only opaque native items from the provider's output list. The
+/// caller narrows envelopes to `output` (or an SSE `item`) first; deliberately
+/// do not recurse through arbitrary transcript fields.
+fn collect_native_compaction_items(body: &Value) -> Result<Vec<Value>, String> {
+    let mut output = Vec::new();
+    let candidates: Vec<&Value> = match body {
+        Value::Array(values) => values.iter().collect(),
+        Value::Object(_) => vec![body],
+        _ => return Ok(output),
+    };
+    for item in candidates {
+        if !native_compaction_kind(item) {
+            continue;
+        }
+        if !is_native_compaction_item(item) {
+            return Err("native compaction item is missing opaque encrypted_content".into());
+        }
+        if !output.iter().any(|existing| existing == item) {
+            output.push(item.clone());
+        }
+    }
+    Ok(output)
 }
 
 fn checkpoint_schema() -> Value {
@@ -251,6 +289,11 @@ impl ProviderAdapter for OpenAi {
         let u = body
             .get("usage")
             .or_else(|| body.pointer("/response/usage"))?;
+        let cached = u.pointer(if self.chat {
+            "/prompt_tokens_details/cached_tokens"
+        } else {
+            "/input_tokens_details/cached_tokens"
+        });
         Some(Usage {
             input_tokens: number(if self.chat {
                 u.get("prompt_tokens")
@@ -263,15 +306,12 @@ impl ProviderAdapter for OpenAi {
                 u.get("output_tokens")
             })
             .unwrap_or(0),
-            cache_read_tokens: number(u.pointer(if self.chat {
-                "/prompt_tokens_details/cached_tokens"
-            } else {
-                "/input_tokens_details/cached_tokens"
-            }))
-            .unwrap_or(0),
+            cache_read_tokens: number(cached).unwrap_or(0),
             cache_write_tokens: number(u.get("cache_write_tokens"))
                 .or_else(|| number(u.pointer("/input_tokens_details/cache_write_tokens")))
                 .unwrap_or(0),
+            cache_read_reported: cached.is_some(),
+            iteration_count: 1,
             pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
         })
     }
@@ -393,7 +433,15 @@ impl ProviderAdapter for OpenAi {
             let suffix = turns.split_off(checkpoint_source_items);
             turns.clear();
             turns.extend(c.provider_native_output.iter().cloned());
-            turns.extend(suffix);
+            // A conforming stateless client may already have appended the
+            // provider response (including the compaction item) to its local
+            // input. Do not send that opaque item twice; preserve every other
+            // client-owned suffix item verbatim.
+            turns.extend(
+                suffix
+                    .into_iter()
+                    .filter(|item| !c.provider_native_output.iter().any(|native| native == item)),
+            );
             return Ok(v);
         }
         if turns.len() <= f.recent_turns {
@@ -453,6 +501,85 @@ impl ProviderAdapter for OpenAi {
             .and_then(Value::as_str)
             .ok_or("checkpoint response missing structured output")?;
         serde_json::from_str(value).map_err(|_| "checkpoint response schema invalid".into())
+    }
+    fn prepare_native_compaction(
+        &self,
+        facts: &RequestFacts,
+        headers: &HeaderMap,
+    ) -> Result<NativeCompactionRequest, String> {
+        // Native context management is a Responses API feature. Chat
+        // Completions has no equivalent wire contract, so it fails closed.
+        if self.chat || !matches!(facts.provider, ProviderKind::OpenAiResponses) {
+            return Ok(NativeCompactionRequest::Unsupported);
+        }
+        // Native foreground compaction is stateless only. A provider-owned
+        // ancestor/conversation cannot be cryptographically associated with
+        // the local transcript, so leave stateful requests byte-for-byte
+        // untouched rather than guessing how to install a compacted item.
+        if facts.canonical.get("previous_response_id").is_some()
+            || facts.canonical.get("conversation").is_some()
+        {
+            return Ok(NativeCompactionRequest::Unsupported);
+        }
+        let mut body = facts
+            .canonical
+            .clone()
+            .as_object()
+            .cloned()
+            .map(Value::Object)
+            .ok_or_else(|| "Responses request must be an object".to_string())?;
+        if body.get("context_management").is_some() {
+            return Ok(NativeCompactionRequest::CallerConfigured);
+        }
+        // The threshold is intentionally tied to the last provider-observed
+        // context size. The next appended foreground turn crosses it in the
+        // normal transcript flow; this is only an admission hint and never a
+        // promise about provider cache retention.
+        let threshold = facts
+            .observed_total_input_tokens
+            .unwrap_or(facts.whole_request_tokens)
+            .max(1);
+        body["context_management"] = json!([{
+            "type": "compaction",
+            "compact_threshold": threshold
+        }]);
+        Ok(NativeCompactionRequest::Injected {
+            body,
+            headers: headers.clone(),
+        })
+    }
+    fn native_compaction_observed(&self, body: &Value) -> bool {
+        fn walk(value: &Value) -> bool {
+            match value {
+                Value::Array(values) => values.iter().any(walk),
+                Value::Object(map) => {
+                    let native = matches!(
+                        map.get("type").and_then(Value::as_str),
+                        Some("compaction" | "compaction_summary" | "context_compaction")
+                    );
+                    native || map.values().any(walk)
+                }
+                _ => false,
+            }
+        }
+        !self.chat && walk(body)
+    }
+    fn native_compaction_items(&self, body: &Value) -> Result<Option<Vec<Value>>, String> {
+        if self.chat {
+            return Ok(None);
+        }
+        // Only Responses payloads have this contract.  Chat Completions and
+        // arbitrary nested client content must never be persisted as native
+        // state merely because a string happens to contain "compaction".
+        let source = if let Some(output) = responses_output(body) {
+            Value::Array(output.to_vec())
+        } else if body.get("item").is_some_and(native_compaction_kind) {
+            body.get("item").cloned().unwrap_or(Value::Null)
+        } else {
+            return Ok(None);
+        };
+        let items = collect_native_compaction_items(&source)?;
+        Ok((!items.is_empty()).then_some(items))
     }
     fn keep_warm_safe(&self, body: &Value) -> bool {
         if body.get("store").and_then(Value::as_bool) != Some(false)
@@ -541,6 +668,76 @@ mod tests {
                 .ttl_secs,
             300
         );
+    }
+
+    #[test]
+    fn responses_native_compaction_is_injected_without_overwriting_callers() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let request = json!({
+            "model":"gpt-5.6-terra",
+            "input":[{"role":"user","content":"history"}],
+            "stream":true
+        });
+        let mut facts = adapter.inspect_request(&request, &headers()).unwrap();
+        facts.observed_total_input_tokens = Some(12_345);
+        let NativeCompactionRequest::Injected {
+            body,
+            headers: forwarded_headers,
+        } = adapter
+            .prepare_native_compaction(&facts, &HeaderMap::new())
+            .unwrap()
+        else {
+            panic!("Responses should support native compaction");
+        };
+        assert_eq!(
+            body["context_management"],
+            json!([{
+                "type":"compaction",
+                "compact_threshold":12_345
+            }])
+        );
+        assert!(forwarded_headers.is_empty());
+
+        let caller = json!({
+            "model":"gpt-5.6-terra",
+            "input":[],
+            "context_management":{"mode":"caller-owned"}
+        });
+        let caller_facts = adapter.inspect_request(&caller, &headers()).unwrap();
+        assert_eq!(
+            adapter
+                .prepare_native_compaction(&caller_facts, &HeaderMap::new())
+                .unwrap(),
+            NativeCompactionRequest::CallerConfigured
+        );
+        assert_eq!(
+            OpenAi {
+                chat: true,
+                allow_prompt_cache_key: false
+            }
+            .prepare_native_compaction(&facts, &HeaderMap::new())
+            .unwrap(),
+            NativeCompactionRequest::Unsupported
+        );
+    }
+
+    #[test]
+    fn responses_native_compaction_observation_is_read_only() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        assert!(adapter.native_compaction_observed(&json!({
+            "type":"response.completed",
+            "output":[{"type":"compaction","encrypted_content":"opaque"}]
+        })));
+        assert!(!adapter.native_compaction_observed(&json!({
+            "type":"response.completed",
+            "output":[{"type":"message","content":"normal"}]
+        })));
     }
 
     #[test]
@@ -688,6 +885,43 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn foreground_native_extraction_drops_response_transcript_and_rejects_bad_items() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let items = adapter
+            .native_compaction_items(&json!({
+                "output":[
+                    {"type":"message","content":"do not persist"},
+                    {"type":"compaction","encrypted_content":"opaque"}
+                ]
+            }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            items,
+            vec![json!({"type":"compaction","encrypted_content":"opaque"})]
+        );
+        assert!(
+            adapter
+                .native_compaction_items(&json!({
+                    "output":[{"type":"compaction","encrypted_content":""}]
+                }))
+                .is_err()
+        );
+        assert!(
+            adapter
+                .native_compaction_items(&json!({
+                    "output":[],
+                    "input":[{"type":"compaction","encrypted_content":"client"}]
+                }))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Per-session serialization and volatile state.  No transcript or auth escapes this module.
-use crate::model::{ActiveCheckpoint, RequestFacts};
+use crate::model::{ActiveCheckpoint, RequestFacts, SourceLineage, Usage};
 use http::HeaderMap;
 use std::{
     collections::HashMap,
@@ -34,6 +34,12 @@ struct Session {
     reuse_provider: Option<crate::model::ProviderKind>,
     reuse_model: Option<String>,
     idle_boundary_generation: Option<u64>,
+    /// Last provider-confirmed cache hit for this authenticated provider
+    /// lineage. A later explicit zero read can arm native compaction, but a
+    /// missing counter never counts as a miss.
+    verified_cache_hit_lineage: Option<SourceLineage>,
+    native_compaction_pending: bool,
+    native_compaction_lineage: Option<SourceLineage>,
     /// A checkpoint write owns this generation until the durable transaction
     /// commits or fails.  New requests wait rather than racing a durable CAS.
     activation_lease: Option<u64>,
@@ -46,6 +52,13 @@ pub struct GenerationGuard {
     generation: u64,
     guard: OwnedMutexGuard<Session>,
     post_idle_resume: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheObservation {
+    None,
+    Hit,
+    VerifiedBurst,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +152,26 @@ impl SessionRegistry {
             guard.reuse_provider = Some(facts.provider);
             guard.reuse_model = Some(facts.model.clone());
             guard.idle_boundary_generation = None;
+            guard.verified_cache_hit_lineage = None;
+            guard.native_compaction_pending = false;
+            guard.native_compaction_lineage = None;
+        }
+        if guard
+            .verified_cache_hit_lineage
+            .as_ref()
+            .is_some_and(|lineage| !crate::provider::request_extends_checkpoint(&facts, lineage))
+        {
+            guard.verified_cache_hit_lineage = None;
+            guard.native_compaction_pending = false;
+            guard.native_compaction_lineage = None;
+        }
+        if guard
+            .native_compaction_lineage
+            .as_ref()
+            .is_some_and(|lineage| !crate::provider::request_extends_checkpoint(&facts, lineage))
+        {
+            guard.native_compaction_pending = false;
+            guard.native_compaction_lineage = None;
         }
         if guard.checkpoint.as_ref().is_some_and(|checkpoint| {
             !crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
@@ -437,6 +470,46 @@ impl GenerationGuard {
             .ok_or("generation facts unavailable")?
             .observed_total_input_tokens = Some(tokens);
         Ok(())
+    }
+    pub fn native_compaction_pending(&self) -> bool {
+        self.guard.native_compaction_pending
+    }
+    pub fn consume_native_compaction(&mut self) -> bool {
+        if !self.guard.native_compaction_pending {
+            return false;
+        }
+        self.guard.native_compaction_pending = false;
+        self.guard.native_compaction_lineage = None;
+        true
+    }
+    /// Record provider cache evidence and arm the next genuine foreground
+    /// request only for an explicit zero read after a prior verified hit on
+    /// the same authenticated transcript lineage.
+    pub fn observe_cache_usage(&mut self, usage: &Usage) -> CacheObservation {
+        let Some(facts) = self.guard.facts.as_ref() else {
+            return CacheObservation::None;
+        };
+        let lineage = facts.source_lineage.clone();
+        if usage.cache_read_reported && usage.cache_read_tokens > 0 {
+            self.guard.verified_cache_hit_lineage = Some(lineage);
+            self.guard.native_compaction_pending = false;
+            self.guard.native_compaction_lineage = None;
+            return CacheObservation::Hit;
+        }
+        if usage.cache_read_reported
+            && usage.cache_read_tokens == 0
+            && self
+                .guard
+                .verified_cache_hit_lineage
+                .as_ref()
+                .is_some_and(|hit| crate::provider::request_extends_checkpoint(facts, hit))
+        {
+            self.guard.verified_cache_hit_lineage = None;
+            self.guard.native_compaction_pending = true;
+            self.guard.native_compaction_lineage = Some(lineage);
+            return CacheObservation::VerifiedBurst;
+        }
+        CacheObservation::None
     }
     /// Counts only a completed post-idle resume with provider usage. Missing
     /// usage must not bootstrap the adaptive policy from a local estimate.

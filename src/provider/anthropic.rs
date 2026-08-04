@@ -1,6 +1,6 @@
 use super::{
-    ProviderAdapter, estimated_tokens, explicit_header, model_profile, number, source_lineage,
-    ttl_seconds, unconfigured_profile,
+    NativeCompactionRequest, ProviderAdapter, estimated_tokens, explicit_header, model_profile,
+    number, source_lineage, ttl_seconds, unconfigured_profile,
 };
 use crate::model::{Checkpoint, ProviderKind, RequestFacts, Usage};
 use http::HeaderMap;
@@ -79,11 +79,39 @@ impl ProviderAdapter for Anthropic {
     }
     fn usage_from_json(&self, b: &Value) -> Option<Usage> {
         let u = b.get("usage").or_else(|| b.pointer("/message/usage"))?;
+        if let Some(iterations) = u.get("iterations").and_then(Value::as_array) {
+            if iterations.is_empty() {
+                return None;
+            }
+            let mut aggregate = Usage {
+                iteration_count: i64::try_from(iterations.len()).ok()?,
+                ..Usage::default()
+            };
+            for iteration in iterations {
+                let input_tokens = number(iteration.get("input_tokens"))?;
+                aggregate.input_tokens = aggregate.input_tokens.checked_add(input_tokens)?;
+                aggregate.output_tokens = aggregate
+                    .output_tokens
+                    .checked_add(number(iteration.get("output_tokens")).unwrap_or(0))?;
+                if let Some(read) = iteration.get("cache_read_input_tokens") {
+                    aggregate.cache_read_reported = true;
+                    aggregate.cache_read_tokens = aggregate
+                        .cache_read_tokens
+                        .checked_add(number(Some(read)).unwrap_or(0))?;
+                }
+                aggregate.cache_write_tokens = aggregate.cache_write_tokens.checked_add(
+                    number(iteration.get("cache_creation_input_tokens")).unwrap_or(0),
+                )?;
+            }
+            return Some(aggregate);
+        }
         Some(Usage {
             input_tokens: number(u.get("input_tokens"))?,
             output_tokens: number(u.get("output_tokens")).unwrap_or(0),
             cache_read_tokens: number(u.get("cache_read_input_tokens")).unwrap_or(0),
             cache_write_tokens: number(u.get("cache_creation_input_tokens")).unwrap_or(0),
+            cache_read_reported: u.get("cache_read_input_tokens").is_some(),
+            iteration_count: 1,
             ..Usage::default()
         })
     }
@@ -130,6 +158,32 @@ impl ProviderAdapter for Anthropic {
             .get_mut("messages")
             .and_then(Value::as_array_mut)
             .ok_or_else(|| "unsupported conversation shape".to_string())?;
+        if !c.provider_native_output.is_empty() {
+            if _checkpoint_source_items == 0 || a.len() <= _checkpoint_source_items {
+                return Err("request does not safely extend checkpoint source".into());
+            }
+            let suffix = a.split_off(_checkpoint_source_items);
+            let native_blocks = c.provider_native_output.clone();
+            a.clear();
+            a.push(json!({"role":"assistant","content":native_blocks}));
+            for mut message in suffix {
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut)
+                    {
+                        content.retain(|block| {
+                            !c.provider_native_output
+                                .iter()
+                                .any(|native| native == block)
+                        });
+                        if content.is_empty() {
+                            continue;
+                        }
+                    }
+                }
+                a.push(message);
+            }
+            return Ok(v);
+        }
         if a.len() <= f.recent_turns {
             return Err("insufficient turns to safely rewrite".into());
         }
@@ -208,6 +262,95 @@ impl ProviderAdapter for Anthropic {
             .and_then(Value::as_str)
             .ok_or("checkpoint response missing structured output")?;
         serde_json::from_str(text).map_err(|_| "checkpoint response schema invalid".into())
+    }
+    fn prepare_native_compaction(
+        &self,
+        facts: &RequestFacts,
+        headers: &HeaderMap,
+    ) -> Result<NativeCompactionRequest, String> {
+        // Anthropic's server-side compaction has a documented 50k minimum
+        // trigger. Short conversations cannot benefit and must pass through
+        // unchanged rather than paying for an avoidable sampling iteration.
+        if facts.whole_request_tokens < 50_000 {
+            return Ok(NativeCompactionRequest::Unsupported);
+        }
+        let mut body = facts.canonical.clone();
+        let object = body
+            .as_object_mut()
+            .ok_or_else(|| "Anthropic request must be an object".to_string())?;
+        if object.get("context_management").is_some() {
+            return Ok(NativeCompactionRequest::CallerConfigured);
+        }
+        object.insert(
+            "context_management".into(),
+            json!({"edits":[{"type":"compact_20260112"}]}),
+        );
+        let mut headers = headers.clone();
+        // Add the documented beta only when the caller did not provide one;
+        // never replace or silently edit caller-supplied beta flags.
+        if !headers.contains_key("anthropic-beta") {
+            headers.insert(
+                "anthropic-beta",
+                http::HeaderValue::from_static("compact-2026-01-12"),
+            );
+        }
+        Ok(NativeCompactionRequest::Injected { body, headers })
+    }
+    fn native_compaction_observed(&self, body: &Value) -> bool {
+        fn walk(value: &Value) -> bool {
+            match value {
+                Value::Array(values) => values.iter().any(walk),
+                Value::Object(map) => {
+                    matches!(
+                        map.get("type").and_then(Value::as_str),
+                        Some("compaction" | "compaction_summary" | "context_compaction")
+                    ) || map.values().any(walk)
+                }
+                _ => false,
+            }
+        }
+        walk(body)
+    }
+    fn native_compaction_items(&self, body: &Value) -> Result<Option<Vec<Value>>, String> {
+        let Some(content) = body.get("content").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let mut items = Vec::new();
+        for block in content {
+            if block.get("type").and_then(Value::as_str) != Some("compaction") {
+                continue;
+            }
+            // Anthropic's compaction block is provider-native state. Require a
+            // non-empty summary string and retain only that block; assistant
+            // text and the rest of the response are never written locally.
+            if block
+                .get("content")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err("Anthropic compaction block has no opaque content".into());
+            }
+            let serialized = serde_json::to_string(block)
+                .map_err(|_| "Anthropic compaction block is not serializable")?
+                .to_ascii_lowercase();
+            if [
+                "bearer ",
+                "api_key=",
+                "api-key=",
+                "-----begin private key",
+                "sk-",
+                "xoxb-",
+            ]
+            .iter()
+            .any(|marker| serialized.contains(marker))
+            {
+                return Err("Anthropic compaction block contains a credential marker".into());
+            }
+            if !items.iter().any(|existing| existing == block) {
+                items.push(block.clone());
+            }
+        }
+        Ok((!items.is_empty()).then_some(items))
     }
     fn keep_warm_safe(&self, body: &Value) -> bool {
         if body
@@ -362,6 +505,112 @@ mod tests {
         )
         .unwrap();
         assert_eq!(profile.cache_write_micro_usd_per_million_tokens, 6_000_000);
+    }
+
+    #[test]
+    fn usage_sums_all_billed_iterations_and_requires_explicit_cache_counter() {
+        let usage = Anthropic
+            .usage_from_json(&json!({
+                "type":"message",
+                "usage":{
+                    "iterations":[
+                        {"input_tokens":100,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":7},
+                        {"input_tokens":50,"output_tokens":3,"cache_read_input_tokens":25,"cache_creation_input_tokens":2}
+                    ]
+                }
+            }))
+            .unwrap();
+        assert_eq!(usage.input_tokens, 150);
+        assert_eq!(usage.output_tokens, 8);
+        assert_eq!(usage.cache_read_tokens, 25);
+        assert_eq!(usage.cache_write_tokens, 9);
+        assert_eq!(usage.iteration_count, 2);
+        assert!(usage.cache_read_reported);
+
+        let without_counter = Anthropic
+            .usage_from_json(&json!({
+                "type":"message",
+                "usage":{"input_tokens":100,"output_tokens":5}
+            }))
+            .unwrap();
+        assert!(!without_counter.cache_read_reported);
+    }
+
+    #[test]
+    fn native_compaction_adds_documented_edit_and_beta_without_overriding_callers() {
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(
+            "x-cash-burst-session-id",
+            HeaderValue::from_static("session"),
+        );
+        let request = json!({
+            "model":"claude-sonnet-4-6",
+            "messages":[{"role":"user","content":"x".repeat(160_000)}]
+        });
+        let facts = Anthropic
+            .inspect_request(&request, &request_headers)
+            .unwrap();
+        let NativeCompactionRequest::Injected { body, headers } = Anthropic
+            .prepare_native_compaction(&facts, &HeaderMap::new())
+            .unwrap()
+        else {
+            panic!("long Anthropic requests should support native compaction");
+        };
+        assert_eq!(
+            body["context_management"],
+            json!({"edits":[{"type":"compact_20260112"}]})
+        );
+        assert_eq!(headers.get("anthropic-beta").unwrap(), "compact-2026-01-12");
+
+        let caller = json!({
+            "model":"claude-sonnet-4-6",
+            "messages":[{"role":"user","content":"x".repeat(160_000)}],
+            "context_management":{"edits":[]}
+        });
+        let caller_facts = Anthropic
+            .inspect_request(&caller, &request_headers)
+            .unwrap();
+        assert_eq!(
+            Anthropic
+                .prepare_native_compaction(&caller_facts, &HeaderMap::new())
+                .unwrap(),
+            NativeCompactionRequest::CallerConfigured
+        );
+        assert!(Anthropic.native_compaction_observed(&json!({
+            "type":"message",
+            "content":[{"type":"compaction","summary":"opaque"}]
+        })));
+    }
+
+    #[test]
+    fn foreground_native_extraction_keeps_only_safe_compaction_block() {
+        let items = Anthropic
+            .native_compaction_items(&json!({
+                "content":[
+                    {"type":"compaction","content":"summary"},
+                    {"type":"text","text":"assistant transcript"}
+                ]
+            }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            items,
+            vec![json!({"type":"compaction","content":"summary"})]
+        );
+        assert!(
+            Anthropic
+                .native_compaction_items(&json!({
+                    "content":[{"type":"compaction","content":"Bearer secret"}]
+                }))
+                .is_err()
+        );
+        assert!(
+            Anthropic
+                .native_compaction_items(&json!({
+                    "content":[{"type":"compaction","content":null}]
+                }))
+                .is_err()
+        );
     }
 
     #[test]

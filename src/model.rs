@@ -14,6 +14,14 @@ pub struct Usage {
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
+    /// Whether the provider explicitly returned a cache-read counter. A
+    /// missing counter is not evidence of a cache miss and must not arm the
+    /// adaptive native-compaction policy.
+    pub cache_read_reported: bool,
+    /// Number of provider billing iterations represented by this aggregate.
+    /// Anthropic compaction can return multiple `usage.iterations`; all token
+    /// bins are summed before this value reaches pricing and metrics.
+    pub iteration_count: i64,
     /// The provider's counter relationship.  This is deliberately carried with
     /// usage rather than inferred from a model name, so cost code cannot turn
     /// raw counters into an accidental double charge.

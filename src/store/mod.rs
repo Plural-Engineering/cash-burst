@@ -99,7 +99,7 @@ enum Command {
 
 struct ActivationCommand {
     activation: CheckpointActivation,
-    event: MetricEvent,
+    event: Option<MetricEvent>,
     bytes: Vec<u8>,
     checkpoint_hash: Hash,
     reply: mpsc::Sender<Result<ActiveCheckpoint, String>>,
@@ -226,7 +226,7 @@ impl Store {
                 checkpoint_integrity(&checkpoint_bytes, &activation.source_lineage);
             Command::Activate(Box::new(ActivationCommand {
                 activation,
-                event,
+                event: Some(event),
                 bytes: checkpoint_bytes.clone(),
                 checkpoint_hash,
                 reply,
@@ -243,6 +243,50 @@ impl Store {
         tokio::task::spawn_blocking(move || store.activate_checkpoint(activation, event))
             .await
             .map_err(|_| "persistence writer closed")?
+    }
+
+    /// Persist a validated checkpoint without creating another usage-ledger
+    /// row. Foreground native compaction is accounted by its ordinary request
+    /// event; a second event would double-count tokens and cost.
+    pub async fn activate_checkpoint_without_event(
+        &self,
+        activation: CheckpointActivation,
+    ) -> Result<ActiveCheckpoint, String> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.activate_checkpoint_without_event_sync(activation)
+        })
+        .await
+        .map_err(|_| "persistence writer closed")?
+    }
+
+    pub fn activate_checkpoint_without_event_sync(
+        &self,
+        activation: CheckpointActivation,
+    ) -> Result<ActiveCheckpoint, String> {
+        if activation.session_id.is_empty()
+            || activation.provider.is_empty()
+            || activation.model.is_empty()
+            || activation.provenance.is_empty()
+            || activation.expires_at < activation.created_at
+            || activation.source_lineage.item_count == 0
+        {
+            return Err("invalid checkpoint activation metadata".into());
+        }
+        let checkpoint_bytes = serde_json::to_vec(&activation.checkpoint)
+            .map_err(|_| "checkpoint serialization failed")?;
+        checkpoint::validate(&checkpoint_bytes, 256 * 1024, 16 * 1024)?;
+        self.call(|reply| {
+            let checkpoint_hash =
+                checkpoint_integrity(&checkpoint_bytes, &activation.source_lineage);
+            Command::Activate(Box::new(ActivationCommand {
+                activation,
+                event: None,
+                bytes: checkpoint_bytes,
+                checkpoint_hash,
+                reply,
+            }))
+        })
     }
 
     pub fn recover_checkpoint(
@@ -514,7 +558,7 @@ fn write_event(conn: &mut Connection, hash: &Hash, event: &MetricEvent) -> Resul
 fn write_activation(
     conn: &mut Connection,
     activation: CheckpointActivation,
-    event: MetricEvent,
+    event: Option<MetricEvent>,
     hash: Hash,
     bytes: Vec<u8>,
     checkpoint_hash: Hash,
@@ -545,7 +589,9 @@ fn write_activation(
         }
         return Err("stale checkpoint activation".into());
     }
-    insert_event_and_rollups(&tx, &hash, &event)?;
+    if let Some(event) = event {
+        insert_event_and_rollups(&tx, &hash, &event)?;
+    }
     tx.commit().map_err(|_| "checkpoint activation failed")?;
     Ok(ActiveCheckpoint {
         generation: activation.generation,

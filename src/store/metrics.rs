@@ -65,6 +65,14 @@ impl MetricEvent {
         if self.provider.is_empty() || self.model.is_empty() {
             return Err("metric provider and model are required".into());
         }
+        // Rewriting controls (including native context-management fields) can
+        // make the forwarded payload a few bytes larger than the original.
+        // Such a request has no gross savings; it must never become a
+        // negative savings ledger row or make normalization fail closed.
+        if self.estimated_gross_savings_micro_usd < 0 {
+            self.estimated_gross_savings_micro_usd = 0;
+            self.estimated_net_savings_micro_usd = 0;
+        }
         if self.event_kind.is_empty() {
             self.event_kind = "request".into();
         }
@@ -78,7 +86,8 @@ impl MetricEvent {
             self.estimated_gross_savings_micro_usd = self
                 .estimated_net_savings_micro_usd
                 .checked_add(self.checkpoint_cost_micro_usd)
-                .ok_or("metric value overflow")?;
+                .ok_or("metric value overflow")?
+                .max(0);
         }
         self.estimated_net_savings_micro_usd = self
             .estimated_gross_savings_micro_usd
@@ -159,4 +168,25 @@ pub struct BackgroundOutcome {
 pub struct SessionStats {
     pub session_hash: String,
     pub event_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_native_injection_gross_savings_are_clamped() {
+        let event = MetricEvent {
+            provider: "OpenAiResponses".into(),
+            model: "gpt-5.6-terra".into(),
+            estimated_gross_savings_micro_usd: -7,
+            checkpoint_cost_micro_usd: 3,
+            ..MetricEvent::default()
+        };
+        let normalized = event
+            .normalized()
+            .expect("negative gross is a valid no-savings row");
+        assert_eq!(normalized.estimated_gross_savings_micro_usd, 0);
+        assert_eq!(normalized.estimated_net_savings_micro_usd, -3);
+    }
 }

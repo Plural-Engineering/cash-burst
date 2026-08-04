@@ -7,6 +7,17 @@ use serde_json::{Map, Value};
 pub mod anthropic;
 pub mod openai;
 
+/// Result of attempting to arm provider-native compaction on a real
+/// foreground request. `CallerConfigured` deliberately leaves the original
+/// payload untouched: a transparent proxy must never overwrite a caller's
+/// context-management policy.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NativeCompactionRequest {
+    Unsupported,
+    CallerConfigured,
+    Injected { body: Value, headers: HeaderMap },
+}
+
 pub fn validate_session_id(id: &str) -> Result<(), String> {
     if id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
         Err("session identity must be nonblank, at most 256 bytes, and contain no control characters".into())
@@ -37,6 +48,48 @@ pub trait ProviderAdapter: Send + Sync {
         checkpoint_source_items: usize,
     ) -> Result<Value, String>;
     fn checkpoint_from_json(&self, body: &Value) -> Result<Checkpoint, String>;
+    /// Prepare the next genuine foreground request for provider-native
+    /// compaction. The default is fail-closed for protocols without a native
+    /// compaction contract.
+    fn prepare_native_compaction(
+        &self,
+        _facts: &RequestFacts,
+        _headers: &HeaderMap,
+    ) -> Result<NativeCompactionRequest, String> {
+        Ok(NativeCompactionRequest::Unsupported)
+    }
+    /// Detect a provider-native compaction item in an unchanged foreground
+    /// response. The proxy only records this observation; response bytes are
+    /// always passed to the client verbatim.
+    fn native_compaction_observed(&self, _body: &Value) -> bool {
+        false
+    }
+    /// Return only validated provider-native compaction blocks from an
+    /// unchanged foreground response.  The proxy persists these blocks as
+    /// opaque provider state; it never stores the surrounding transcript.
+    fn native_compaction_items(&self, _body: &Value) -> Result<Option<Vec<Value>>, String> {
+        Ok(None)
+    }
+    /// Convert a validated native response into the existing checkpoint
+    /// envelope.  Keeping this on the adapter prevents the proxy from
+    /// interpreting provider-specific opaque state.
+    fn native_compaction_checkpoint(&self, body: &Value) -> Result<Option<Checkpoint>, String> {
+        let Some(items) = self.native_compaction_items(body)? else {
+            return Ok(None);
+        };
+        if items.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Checkpoint {
+            facts: Vec::new(),
+            decisions: Vec::new(),
+            constraints: Vec::new(),
+            open_tasks: Vec::new(),
+            artifacts: Vec::new(),
+            recent_context: String::new(),
+            provider_native_output: items,
+        }))
+    }
     fn keep_warm_safe(&self, _body: &Value) -> bool {
         false
     }

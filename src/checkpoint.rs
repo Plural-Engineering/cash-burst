@@ -175,6 +175,7 @@ pub fn economic_decision(prefix: i64, profile: &ModelProfile) -> Option<Economic
             cache_read_tokens: 0,
             cache_write_tokens: profile.estimated_checkpoint_cache_write_tokens,
             pricing_semantics: profile.pricing_semantics,
+            ..Usage::default()
         },
         profile,
     )?;

@@ -1,14 +1,11 @@
 //! Loopback reverse proxy. Streaming bodies are forwarded byte-for-byte.
 use crate::{
-    checkpoint::{
-        checkpoint_cost_micro_usd, observed_reuse_economic_decision, request_economic_decision,
-        validate,
-    },
+    checkpoint::{checkpoint_cost_micro_usd, request_economic_decision, validate},
     config::{CompactionPolicy, Config},
-    model::{RequestFacts, Usage},
-    provider::{adapter, kind_for_path},
+    model::{Checkpoint, RequestFacts, Usage},
+    provider::{NativeCompactionRequest, adapter, kind_for_path},
     scheduler::Scheduler,
-    sessions::{AdaptiveCheckpointState, SessionRegistry},
+    sessions::{CacheObservation, SessionRegistry},
     store::{CheckpointRecoveryRequest, Store, metrics::MetricEvent},
 };
 use axum::{
@@ -298,7 +295,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         Ok(guard) => guard,
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "session unavailable").into_response(),
     };
-    let upstream_json = match guard.active_checkpoint() {
+    let mut upstream_json = match guard.active_checkpoint() {
         Some(checkpoint) => match provider.rewrite_request(
             &facts,
             &checkpoint.value,
@@ -315,6 +312,29 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         },
         None => json,
     };
+    let mut native_compaction_requested = false;
+    // Adaptive policy never schedules a paid background request. Once a
+    // completed foreground usage record proves a cache burst, arm only this
+    // next real client turn through the provider-native wire contract.
+    if guard.active_checkpoint().is_none()
+        && matches!(state.config.compaction_policy, CompactionPolicy::Adaptive)
+        && guard.native_compaction_pending()
+    {
+        match provider.prepare_native_compaction(&facts, &headers) {
+            Ok(NativeCompactionRequest::Injected {
+                body,
+                headers: native_headers,
+            }) => {
+                upstream_json = body;
+                headers = native_headers;
+                guard.consume_native_compaction();
+                native_compaction_requested = true;
+            }
+            Ok(NativeCompactionRequest::CallerConfigured)
+            | Ok(NativeCompactionRequest::Unsupported)
+            | Err(_) => {}
+        }
+    }
     // Parsing is only for inspection.  An unrewritten client request must
     // retain its exact bytes (whitespace, key ordering, and numeric spelling).
     let rewritten = guard.active_checkpoint().is_some();
@@ -331,7 +351,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
                 .into_response();
         }
     }
-    let upstream_body = if !rewritten {
+    let upstream_body = if !rewritten && !native_compaction_requested {
         body
     } else {
         match serde_json::to_vec(&upstream_json) {
@@ -343,7 +363,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     };
     // Rewriting changes the byte length; reqwest must generate a fresh
     // Content-Length rather than forwarding the client's original value.
-    if rewritten {
+    if rewritten || native_compaction_requested {
         headers.remove(http::header::CONTENT_LENGTH);
     }
     let (base, upstream_path) = match upstream_target(kind, &request_headers, &state.config) {
@@ -389,7 +409,28 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
                 if provider.successful_response(&value) {
                     let estimate = estimates(&facts, &upstream_json);
                     let usage = provider.usage_from_json(&value);
-                    complete_success(&state, facts, guard, usage, estimate).await;
+                    let native_checkpoint = if native_compaction_requested {
+                        provider
+                            .native_compaction_checkpoint(&value)
+                            .unwrap_or_default()
+                    } else {
+                        None
+                    };
+                    let native_observed =
+                        native_checkpoint.is_some() || provider.native_compaction_observed(&value);
+                    complete_success(
+                        &state,
+                        facts,
+                        guard,
+                        usage,
+                        estimate,
+                        NativeCompactionResult {
+                            requested: native_compaction_requested,
+                            observed: native_observed,
+                            checkpoint: native_checkpoint,
+                        },
+                    )
+                    .await;
                 }
             }
         }
@@ -410,6 +451,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         guard: Some(guard),
         parser: SseParser::new(facts.provider, state.config.sse_partial_event_limit, false),
         estimate: estimates(&facts, &upstream_json),
+        native_compaction_requested,
         failed: false,
     };
     response(
@@ -431,14 +473,79 @@ async fn complete_success(
     mut guard: crate::sessions::GenerationGuard,
     usage: Option<Usage>,
     estimate: RequestEstimate,
+    native: NativeCompactionResult,
 ) {
+    let cache_observation = usage.as_ref().map_or(CacheObservation::None, |usage| {
+        guard.observe_cache_usage(usage)
+    });
     if let Some(total) = usage.as_ref().and_then(observed_total_input_tokens) {
         let _ = guard.set_observed_total_input_tokens(total);
         guard.record_post_idle_reuse();
     }
-    record(state, &facts, usage, estimate).await;
+    let recorded = record(
+        state,
+        &facts,
+        usage,
+        estimate,
+        cache_observation,
+        native.requested,
+        native.observed,
+    )
+    .await;
+    if recorded {
+        if let Some(checkpoint) = native.checkpoint {
+            let _ = install_native_checkpoint(state, &facts, &mut guard, checkpoint).await;
+        }
+    }
     let completed = guard.complete();
     schedule_checkpoint(state.clone(), facts.session_id, completed.generation).await;
+}
+
+struct NativeCompactionResult {
+    requested: bool,
+    observed: bool,
+    checkpoint: Option<Checkpoint>,
+}
+
+async fn install_native_checkpoint(
+    state: &ProxyState,
+    facts: &RequestFacts,
+    guard: &mut crate::sessions::GenerationGuard,
+    checkpoint: Checkpoint,
+) -> bool {
+    if checkpoint.provider_native_output.is_empty()
+        || facts.source_lineage.item_count == 0
+        || guard.active_checkpoint().is_some()
+    {
+        return false;
+    }
+    let created_at = now_secs();
+    let activation = crate::store::CheckpointActivation {
+        session_id: facts.session_id.clone(),
+        provider: format!("{:?}", facts.provider),
+        model: facts.model.clone(),
+        generation: guard.generation(),
+        created_at,
+        expires_at: created_at.saturating_add(
+            i64::try_from(state.config.checkpoint_retention_secs).unwrap_or(i64::MAX),
+        ),
+        checkpoint,
+        source_lineage: facts.source_lineage.clone(),
+        provenance: format!("{}:native_foreground_compaction", facts.profile.name),
+    };
+    let active = match state
+        .store
+        .activate_checkpoint_without_event(activation)
+        .await
+    {
+        Ok(active) => active,
+        Err(_) => {
+            state.persistence_healthy.store(false, Ordering::Release);
+            return false;
+        }
+    };
+    state.persistence_healthy.store(true, Ordering::Release);
+    guard.activate(active).is_ok()
 }
 
 fn observed_total_input_tokens(usage: &Usage) -> Option<i64> {
@@ -452,7 +559,10 @@ fn observed_total_input_tokens(usage: &Usage) -> Option<i64> {
     (total > 0).then_some(total)
 }
 async fn schedule_checkpoint(state: ProxyState, id: String, generation: u64) {
-    if matches!(state.config.compaction_policy, CompactionPolicy::None) {
+    if matches!(
+        state.config.compaction_policy,
+        CompactionPolicy::None | CompactionPolicy::Adaptive
+    ) {
         return;
     }
     let Some((scheduled_facts, _)) = state.sessions.idle_snapshot(&id, generation).await else {
@@ -507,39 +617,14 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
         return;
     }
     let profile = &facts.profile;
-    let mut economic_estimate = request_economic_decision(&facts);
-    if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
-        // Reaching this callback proves only that the session was idle. It
-        // says nothing about whether users resume it after expiry, so capture
-        // an idle boundary and require previous provider-accounted resumes
-        // from this exact session before creating paid background traffic.
-        if !state.sessions.mark_idle_boundary(&id, generation).await {
-            return;
-        }
-        let Some(adaptive_state) = state
-            .sessions
-            .adaptive_checkpoint_state(&id, generation)
-            .await
-        else {
-            return;
-        };
-        let observed_reuse = match adaptive_state {
-            AdaptiveCheckpointState::ActiveCheckpoint => {
-                record_background(&state, &facts, "checkpoint", "active_checkpoint_skip", None)
-                    .await;
-                return;
-            }
-            AdaptiveCheckpointState::ObservedReuse(count) => count,
-        };
-        economic_estimate = observed_reuse_economic_decision(&facts, observed_reuse);
-        let Some(decision) = economic_estimate.as_ref() else {
-            record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
-            return;
-        };
-        if !decision.accepted {
-            record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
-            return;
-        }
+    let economic_estimate = request_economic_decision(&facts);
+    if matches!(state.config.compaction_policy, CompactionPolicy::Always)
+        && !economic_estimate
+            .as_ref()
+            .is_some_and(|decision| decision.accepted)
+    {
+        record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
+        return;
     }
     let provider = adapter(facts.provider, state.codex_identity);
     let request = match provider.checkpoint_request(&facts) {
@@ -854,11 +939,17 @@ async fn record_background(
         },
         None => (0, "usage_unavailable; background_operation"),
     };
+    let iteration_suffix = usage
+        .as_ref()
+        .filter(|usage| usage.iteration_count > 1)
+        .map_or_else(String::new, |usage| {
+            format!(";provider_iterations={}", usage.iteration_count)
+        });
     let mut event = MetricEvent::from_usage(facts, usage.unwrap_or_default());
     event.event_kind = kind.into();
     event.outcome = outcome.into();
     event.checkpoint_cost_micro_usd = cost;
-    event.counting_method = counting_method.into();
+    event.counting_method = format!("{counting_method}{iteration_suffix}");
     event.pricing_profile_version = facts.profile.name.clone();
     if state.store.record_usage_async(event).await.is_err() {
         state.persistence_healthy.store(false, Ordering::Release);
@@ -1066,7 +1157,8 @@ fn estimates(facts: &RequestFacts, forwarded: &serde_json::Value) -> RequestEsti
     };
     let gross = price(original)
         .and_then(|full| price(forwarded).and_then(|sent| full.checked_sub(sent)))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     RequestEstimate {
         original,
         forwarded,
@@ -1079,20 +1171,62 @@ async fn record(
     facts: &RequestFacts,
     usage: Option<Usage>,
     estimate: RequestEstimate,
-) {
+    cache_observation: CacheObservation,
+    native_compaction_requested: bool,
+    native_compaction_observed: bool,
+) -> bool {
     if let Some(usage) = usage {
+        let iteration_count = usage.iteration_count;
         let mut event = MetricEvent::from_usage(facts, usage);
         event.estimated_uncompacted_input_tokens = estimate.original;
         event.estimated_forwarded_input_tokens = estimate.forwarded;
-        event.estimated_avoided_tokens = estimate.original.saturating_sub(estimate.forwarded);
+        event.estimated_avoided_tokens =
+            estimate.original.saturating_sub(estimate.forwarded).max(0);
         event.estimated_gross_savings_micro_usd = estimate.gross;
         event.pricing_profile_version = facts.profile.name.clone();
-        event.counting_method = "provider_reported_usage+conservative_bytes_div_3_estimate".into();
-        if state.store.record_usage_async(event).await.is_err() {
+        let cache_label = match cache_observation {
+            CacheObservation::Hit => ";cache_hit",
+            CacheObservation::VerifiedBurst => ";verified_cache_burst",
+            CacheObservation::None => "",
+        };
+        let native_label = if native_compaction_observed {
+            event.outcome = "native_compaction_observed".into();
+            ";native_compaction_observed"
+        } else if native_compaction_requested {
+            event.outcome = "native_compaction_requested".into();
+            ";native_compaction_requested"
+        } else {
+            ""
+        };
+        if matches!(cache_observation, CacheObservation::VerifiedBurst)
+            && !native_compaction_requested
+            && !native_compaction_observed
+        {
+            event.outcome = "verified_cache_burst".into();
+        } else if matches!(cache_observation, CacheObservation::Hit)
+            && !native_compaction_requested
+            && !native_compaction_observed
+        {
+            event.outcome = "cache_hit".into();
+        }
+        event.counting_method = format!(
+            "provider_reported_usage+conservative_bytes_div_3_estimate{cache_label}{native_label}{}",
+            if iteration_count > 1 {
+                format!(";provider_iterations={iteration_count}")
+            } else {
+                String::new()
+            }
+        );
+        let result = state.store.record_usage_async(event).await;
+        if result.is_err() {
             state.persistence_healthy.store(false, Ordering::Release);
+            false
         } else {
             state.persistence_healthy.store(true, Ordering::Release);
+            true
         }
+    } else {
+        false
     }
 }
 fn now_secs() -> i64 {
@@ -1187,6 +1321,9 @@ struct SseParser {
     usage: Option<Usage>,
     terminal: bool,
     terminal_body: Option<serde_json::Value>,
+    native_compaction_observed: bool,
+    native_compaction_items: Vec<serde_json::Value>,
+    native_compaction_invalid: bool,
     error: bool,
     provider: crate::model::ProviderKind,
     max_partial_event_bytes: usize,
@@ -1203,6 +1340,9 @@ impl SseParser {
             usage: None,
             terminal: false,
             terminal_body: None,
+            native_compaction_observed: false,
+            native_compaction_items: Vec::new(),
+            native_compaction_invalid: false,
             error: false,
             provider,
             max_partial_event_bytes,
@@ -1257,6 +1397,25 @@ impl SseParser {
                 // Responses completion is proved only by response.completed.
                 self.terminal = matches!(self.provider, crate::model::ProviderKind::OpenAiChat);
             } else if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) {
+                let provider = adapter(self.provider, false);
+                if provider.native_compaction_observed(&value) {
+                    self.native_compaction_observed = true;
+                }
+                match provider.native_compaction_items(&value) {
+                    Ok(Some(items)) => {
+                        for item in items {
+                            if !self
+                                .native_compaction_items
+                                .iter()
+                                .any(|existing| existing == &item)
+                            {
+                                self.native_compaction_items.push(item);
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => self.native_compaction_invalid = true,
+                }
                 self.error |= is_provider_error(&value)
                     || matches!(event_name, Some("error" | "response.failed"));
                 let terminal = event_name == Some("response.completed")
@@ -1289,6 +1448,20 @@ impl SseParser {
             return Err(());
         }
         Ok(())
+    }
+    fn native_compaction_checkpoint(&self) -> Option<Checkpoint> {
+        if self.native_compaction_invalid || self.native_compaction_items.is_empty() {
+            return None;
+        }
+        Some(Checkpoint {
+            facts: Vec::new(),
+            decisions: Vec::new(),
+            constraints: Vec::new(),
+            open_tasks: Vec::new(),
+            artifacts: Vec::new(),
+            recent_context: String::new(),
+            provider_native_output: self.native_compaction_items.clone(),
+        })
     }
 }
 fn checkpoint_headers(headers: &HeaderMap) -> HeaderMap {
@@ -1348,6 +1521,7 @@ struct StreamCompletion {
     guard: Option<crate::sessions::GenerationGuard>,
     parser: SseParser,
     estimate: RequestEstimate,
+    native_compaction_requested: bool,
     failed: bool,
 }
 struct Tee {
@@ -1366,8 +1540,27 @@ fn finish_stream(done: &mut StreamCompletion) {
     let facts = done.facts.clone();
     let usage = done.parser.usage.take();
     let estimate = done.estimate;
+    let native_compaction_requested = done.native_compaction_requested;
+    let native_compaction_observed = done.parser.native_compaction_observed;
+    let native_checkpoint = if native_compaction_requested {
+        done.parser.native_compaction_checkpoint()
+    } else {
+        None
+    };
     tokio::spawn(async move {
-        complete_success(&state, facts, guard, usage, estimate).await;
+        complete_success(
+            &state,
+            facts,
+            guard,
+            usage,
+            estimate,
+            NativeCompactionResult {
+                requested: native_compaction_requested,
+                observed: native_compaction_observed,
+                checkpoint: native_checkpoint,
+            },
+        )
+        .await;
     });
 }
 
