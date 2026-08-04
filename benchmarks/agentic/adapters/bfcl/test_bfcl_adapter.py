@@ -22,6 +22,12 @@ from adapters.bfcl.protocol import (
     validate_endpoint,
     validate_idle_seconds,
 )
+from adapters.bfcl.driver import (
+    APP_SERVER_RUNTIME_ISOLATION_OVERRIDES,
+    app_server_argv,
+    app_server_environment,
+    app_server_runtime_provenance,
+)
 from adapters.bfcl_adapter import clone_commands
 
 
@@ -181,6 +187,65 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("fixture-secret", value)
         self.assertNotIn("other-secret", value)
         self.assertLessEqual(len(scrub("x" * 100_000)), 32_000)
+
+
+class AppServerIsolationTests(unittest.TestCase):
+    def test_app_server_argv_is_deterministic_and_provider_only(self) -> None:
+        endpoint = "http://127.0.0.1:21111/v1"
+        expected = app_server_argv(Path("/opt/codex"), endpoint)
+        self.assertEqual(app_server_argv(Path("/opt/codex"), endpoint), expected)
+        self.assertEqual(expected[:4], ["/opt/codex", "app-server", "--listen", "stdio://"])
+        config_values = [
+            expected[index + 1]
+            for index, value in enumerate(expected[:-1])
+            if value == "-c"
+        ]
+        self.assertIn('model_provider="cash_burst"', config_values)
+        self.assertIn('model_providers.cash_burst.name="Cash Burst"', config_values)
+        self.assertIn(
+            'model_providers.cash_burst.base_url="http://127.0.0.1:21111/v1"',
+            config_values,
+        )
+        self.assertIn('model_providers.cash_burst.wire_api="responses"', config_values)
+        self.assertIn("model_providers.cash_burst.requires_openai_auth=true", config_values)
+        self.assertIn("model_providers.cash_burst.supports_websockets=false", config_values)
+        for override in APP_SERVER_RUNTIME_ISOLATION_OVERRIDES:
+            self.assertIn(override, config_values)
+        self.assertNotIn("CODEX_HOME", expected)
+
+    def test_environment_preserves_auth_lookup_without_mutation_or_credential_copy(self) -> None:
+        original = {
+            "CODEX_HOME": "/existing/auth-home",
+            "CASH_BURST_EVAL_BOUNDARY_URL": "http://127.0.0.1:21111/control/secret",
+            "CASH_BURST_EVAL_BOUNDARY_SECRET": "fixture-secret",
+            "PATH": "/usr/bin",
+        }
+        environment = app_server_environment(original)
+        self.assertEqual(environment["CODEX_HOME"], "/existing/auth-home")
+        self.assertEqual(environment["PATH"], "/usr/bin")
+        self.assertNotIn("CASH_BURST_EVAL_BOUNDARY_URL", environment)
+        self.assertNotIn("CASH_BURST_EVAL_BOUNDARY_SECRET", environment)
+        self.assertEqual(
+            original["CODEX_HOME"], "/existing/auth-home", "input auth environment mutated"
+        )
+
+    def test_provenance_proves_runtime_isolation_and_credential_boundary(self) -> None:
+        provenance = app_server_runtime_provenance()
+        self.assertEqual(provenance["mcp_servers"], {})
+        self.assertEqual(provenance["plugins"], {})
+        self.assertFalse(provenance["analytics_enabled"])
+        self.assertFalse(provenance["inherited_user_services"])
+        self.assertEqual(
+            provenance["argv_overrides"], list(APP_SERVER_RUNTIME_ISOLATION_OVERRIDES)
+        )
+        self.assertEqual(
+            provenance["credential_handling"],
+            {
+                "copies_credentials": False,
+                "mutates_codex_home": False,
+                "uses_existing_auth_lookup": True,
+            },
+        )
 
 
 if __name__ == "__main__":

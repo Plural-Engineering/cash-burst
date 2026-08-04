@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from protocol import (
@@ -42,6 +42,73 @@ from protocol import (
 
 class DriverError(RuntimeError):
     """The official BFCL task or Codex bridge failed closed."""
+
+
+# BFCL is intentionally run in a provider-only app-server process.  These
+# overrides are passed on every launch (and repeated in thread/start config)
+# so a user's global MCP/plugin/analytics configuration cannot change the
+# benchmark or make unrelated network calls.
+APP_SERVER_RUNTIME_ISOLATION_OVERRIDES: tuple[str, ...] = (
+    "mcp_servers={}",
+    "plugins={}",
+    "analytics.enabled=false",
+)
+
+
+def app_server_argv(codex_bin: Path, endpoint: str) -> list[str]:
+    """Build the deterministic, provider-only Codex app-server command."""
+
+    provider = json.dumps(validate_endpoint(endpoint))
+    argv = [
+        str(codex_bin),
+        "app-server",
+        "--listen",
+        "stdio://",
+        "-c",
+        'model_provider="cash_burst"',
+        "-c",
+        'model_providers.cash_burst.name="Cash Burst"',
+        "-c",
+        f"model_providers.cash_burst.base_url={provider}",
+        "-c",
+        'model_providers.cash_burst.wire_api="responses"',
+        "-c",
+        "model_providers.cash_burst.requires_openai_auth=true",
+        "-c",
+        "model_providers.cash_burst.supports_websockets=false",
+    ]
+    for override in APP_SERVER_RUNTIME_ISOLATION_OVERRIDES:
+        argv.extend(("-c", override))
+    return argv
+
+
+def app_server_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Copy launch environment without mutating auth or credential locations."""
+
+    app_env = dict(os.environ if environ is None else environ)
+    # Boundary controls are for the outer benchmark relay only.  Do not pass
+    # them into Codex, and deliberately do not set, copy, or rewrite
+    # CODEX_HOME: the caller's existing OAuth/auth lookup remains authoritative.
+    app_env.pop("CASH_BURST_EVAL_BOUNDARY_URL", None)
+    app_env.pop("CASH_BURST_EVAL_BOUNDARY_SECRET", None)
+    return app_env
+
+
+def app_server_runtime_provenance() -> dict[str, Any]:
+    """Return a JSON-safe proof of the app-server isolation contract."""
+
+    return {
+        "argv_overrides": list(APP_SERVER_RUNTIME_ISOLATION_OVERRIDES),
+        "mcp_servers": {},
+        "plugins": {},
+        "analytics_enabled": False,
+        "inherited_user_services": False,
+        "credential_handling": {
+            "copies_credentials": False,
+            "mutates_codex_home": False,
+            "uses_existing_auth_lookup": True,
+        },
+    }
 
 
 class ProgressHeartbeat:
@@ -213,28 +280,8 @@ class AppServer:
         self._next_id = 1
         self._stdout: queue.Queue[str | None] = queue.Queue()
         self._stderr: list[str] = []
-        provider = json.dumps(self.endpoint)
-        argv = [
-            str(codex_bin),
-            "app-server",
-            "--listen",
-            "stdio://",
-            "-c",
-            'model_provider="cash_burst"',
-            "-c",
-            'model_providers.cash_burst.name="Cash Burst"',
-            "-c",
-            f"model_providers.cash_burst.base_url={provider}",
-            "-c",
-            'model_providers.cash_burst.wire_api="responses"',
-            "-c",
-            "model_providers.cash_burst.requires_openai_auth=true",
-            "-c",
-            "model_providers.cash_burst.supports_websockets=false",
-        ]
-        app_env = os.environ.copy()
-        app_env.pop("CASH_BURST_EVAL_BOUNDARY_URL", None)
-        app_env.pop("CASH_BURST_EVAL_BOUNDARY_SECRET", None)
+        argv = app_server_argv(codex_bin, self.endpoint)
+        app_env = app_server_environment()
         self.proc = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -357,6 +404,9 @@ Never invent a tool or parameter. Use only this unchanged official BFCL function
                     "supports_websockets": False,
                 }
             },
+            "mcp_servers": {},
+            "plugins": {},
+            "analytics": {"enabled": False},
         }
         result = self._request(
             "thread/start",
@@ -551,6 +601,7 @@ def _load_official(
                 Path(__file__).resolve().parents[1] / "bfcl_adapter.py"
             ),
         },
+        "app_server_runtime_isolation": app_server_runtime_provenance(),
         "python": f"{platform.python_implementation()} {platform.python_version()}",
     }
     if provenance["installed"]["release"] != BFCL_RELEASE:
@@ -660,6 +711,7 @@ def run_smoke(
         "executor_semantics": provenance["executor_semantics"],
         "smoke_only": True,
         "model_traffic": False,
+        "app_server_runtime_isolation": provenance["app_server_runtime_isolation"],
         "source": provenance["source"],
     }
 
@@ -886,6 +938,7 @@ def run_agent(
             "model_traffic": True,
             "all_model_traffic_route": "cash_burst",
             "source": provenance["source"],
+            "app_server_runtime_isolation": provenance["app_server_runtime_isolation"],
         }
     finally:
         if bridge is not None:
@@ -1194,6 +1247,7 @@ def run_long_horizon_agent(
                 "all_model_traffic_route": "cash_burst",
                 "persistent_thread": True,
                 "codex_tools_enabled": False,
+                "app_server_runtime_isolation": app_server_runtime_provenance(),
             }
         )
         _dump(artifacts / "provenance.json", base_provenance)
@@ -1213,6 +1267,9 @@ def run_long_horizon_agent(
             "persistent_thread": True,
             "model_traffic": True,
             "all_model_traffic_route": "cash_burst",
+            "app_server_runtime_isolation": base_provenance[
+                "app_server_runtime_isolation"
+            ],
             "source": base_provenance["source"],
         }
     finally:
