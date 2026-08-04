@@ -327,6 +327,24 @@ async fn post(proxy: &str, path: &str, session: &str, bytes: Vec<u8>) -> reqwest
     .unwrap()
 }
 
+async fn post_chatgpt(proxy: &str, path: &str, session: &str, bytes: Vec<u8>) -> reqwest::Response {
+    timeout(
+        Duration::from_secs(3),
+        reqwest::Client::new()
+            .post(format!("{proxy}{path}"))
+            .header("x-cash-burst-session-id", session)
+            .header("authorization", "Bearer private")
+            .header("chatgpt-account-id", "account")
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
 async fn eventually_events(store: &Store, count: usize) {
     timeout(Duration::from_secs(3), async {
         loop {
@@ -991,6 +1009,72 @@ async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground
     assert_eq!(report.event_count, 3);
     assert_eq!(report.provider_reported_cache_read_tokens, 4352);
     assert!(report.background_outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn adaptive_uses_real_compaction_endpoint_when_chatgpt_native_is_unsupported() {
+    let store = Store::memory_with_key([123; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        vec![
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":5000,"output_tokens":1,"input_tokens_details":{"cached_tokens":2000}}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[],"usage":{"input_tokens":5200,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+            Fixture {
+                status: StatusCode::OK,
+                headers: vec![],
+                chunks: vec![
+                    br#"{"output":[{"type":"compaction","encrypted_content":"opaque-chatgpt"}],"usage":{"input_tokens":5200,"output_tokens":8}}"#.to_vec(),
+                ],
+                delay: Duration::ZERO,
+            },
+        ],
+    )
+    .await;
+    for body in [
+        long_responses_request(),
+        extended_long_responses_request("chatgpt cache burst"),
+    ] {
+        assert_eq!(
+            post_chatgpt(&proxy, "/v1/responses", "chatgpt-fallback", body)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    eventually_seen(&upstream, 3).await;
+    eventually_events(&store, 3).await;
+    eventually_checkpoint(&sessions, "chatgpt-fallback").await;
+    let paths = upstream.paths.lock().await.clone();
+    assert_eq!(
+        paths,
+        vec![
+            "/responses".to_owned(),
+            "/responses".to_owned(),
+            "/responses/compact".to_owned()
+        ]
+    );
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert!(
+        report
+            .background_outcomes
+            .iter()
+            .any(|outcome| outcome.event_kind == "checkpoint" && outcome.outcome == "success")
+    );
 }
 
 #[tokio::test]

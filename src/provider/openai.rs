@@ -512,6 +512,17 @@ impl ProviderAdapter for OpenAi {
         if self.chat || !matches!(facts.provider, ProviderKind::OpenAiResponses) {
             return Ok(NativeCompactionRequest::Unsupported);
         }
+        // The ChatGPT OAuth backend is a distinct Responses route.  It
+        // accepts the request envelope but, in the currently deployed
+        // Responses-lite mode, silently returns an ordinary response instead
+        // of the required opaque compaction item.  Do not spend a real user
+        // turn on a requested-only negotiation: the proxy will use its
+        // provider compaction endpoint after the same cache-burst evidence.
+        // The account-id header is the explicit route discriminator already
+        // required by `openai_route`; it never contains a credential value.
+        if headers.contains_key("chatgpt-account-id") {
+            return Ok(NativeCompactionRequest::Unsupported);
+        }
         // Native foreground compaction is stateless only. A provider-owned
         // ancestor/conversation cannot be cryptographically associated with
         // the local transcript, so leave stateful requests byte-for-byte
@@ -768,6 +779,34 @@ mod tests {
         assert_eq!(
             forwarded.get("x-request-trace"),
             request_headers.get("x-request-trace")
+        );
+    }
+
+    #[test]
+    fn chatgpt_oauth_route_fails_closed_to_real_compaction_endpoint() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let request = json!({
+            "model":"gpt-5.6-terra",
+            "input":[{"role":"user","content":"history"}]
+        });
+        let facts = adapter.inspect_request(&request, &headers()).unwrap();
+        let mut route_headers = HeaderMap::new();
+        route_headers.insert(
+            "chatgpt-account-id",
+            HeaderValue::from_static("account-id-not-a-credential"),
+        );
+        route_headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer opaque-test-token"),
+        );
+        assert_eq!(
+            adapter
+                .prepare_native_compaction(&facts, &route_headers)
+                .unwrap(),
+            NativeCompactionRequest::Unsupported
         );
     }
 

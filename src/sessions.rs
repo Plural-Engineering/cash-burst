@@ -40,6 +40,13 @@ struct Session {
     verified_cache_hit_lineage: Option<SourceLineage>,
     native_compaction_pending: bool,
     native_compaction_lineage: Option<SourceLineage>,
+    /// A provider-native foreground request may be unavailable on an
+    /// authenticated route (for example the ChatGPT Responses-lite backend).
+    /// In that case Adaptive can fall back to one real provider compaction
+    /// request, but only after the same hit -> explicit zero-read evidence
+    /// used by the foreground native path.  The lineage is retained so a
+    /// branch or replay cannot consume the admission.
+    background_compaction_lineage: Option<SourceLineage>,
     /// A checkpoint write owns this generation until the durable transaction
     /// commits or fails.  New requests wait rather than racing a durable CAS.
     activation_lease: Option<u64>,
@@ -155,6 +162,7 @@ impl SessionRegistry {
             guard.verified_cache_hit_lineage = None;
             guard.native_compaction_pending = false;
             guard.native_compaction_lineage = None;
+            guard.background_compaction_lineage = None;
         }
         if guard
             .verified_cache_hit_lineage
@@ -164,6 +172,7 @@ impl SessionRegistry {
             guard.verified_cache_hit_lineage = None;
             guard.native_compaction_pending = false;
             guard.native_compaction_lineage = None;
+            guard.background_compaction_lineage = None;
         }
         if guard
             .native_compaction_lineage
@@ -172,6 +181,13 @@ impl SessionRegistry {
         {
             guard.native_compaction_pending = false;
             guard.native_compaction_lineage = None;
+        }
+        if guard
+            .background_compaction_lineage
+            .as_ref()
+            .is_some_and(|lineage| !crate::provider::request_extends_checkpoint(&facts, lineage))
+        {
+            guard.background_compaction_lineage = None;
         }
         if guard.checkpoint.as_ref().is_some_and(|checkpoint| {
             !crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
@@ -247,6 +263,36 @@ impl SessionRegistry {
         (state.generation == generation && !state.active)
             .then(|| Some((state.facts.clone()?, state.headers.clone())))
             .flatten()
+    }
+
+    /// Consume one Adaptive background-compaction admission only while the
+    /// exact authenticated transcript lineage is still idle and either matches
+    /// or extends the cache-burst source.  Consumption is atomic with the idle check, so
+    /// a concurrent foreground request cannot race a second compaction.
+    pub async fn take_background_compaction(&self, id: &str, generation: u64) -> bool {
+        let Some(cell) = self.sessions.lock().ok().and_then(|m| m.get(id).cloned()) else {
+            return false;
+        };
+        let mut state = cell.lock().await;
+        if state.generation != generation || state.active {
+            return false;
+        }
+        let eligible = state
+            .facts
+            .as_ref()
+            .zip(state.background_compaction_lineage.as_ref())
+            .is_some_and(|(facts, lineage)| {
+                // A provider compaction request summarizes the current
+                // transcript, so the request that proved the burst may be
+                // an exact lineage match.  A later appended transcript is
+                // also safe when the same source remains its exact prefix.
+                facts.source_lineage == *lineage
+                    || crate::provider::request_extends_checkpoint(facts, lineage)
+            });
+        if eligible {
+            state.background_compaction_lineage = None;
+        }
+        eligible
     }
 
     /// Records that the scheduler reached the provider-cache idle boundary
@@ -441,6 +487,13 @@ impl GenerationGuard {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
     }
+    /// The explicit ChatGPT OAuth route discriminator.  This is metadata, not
+    /// a credential value; it lets Adaptive choose the real `/responses/compact`
+    /// fallback immediately after a burst instead of wasting a later user turn
+    /// on a foreground negotiation the route cannot honor.
+    pub fn chatgpt_oauth_route(&self) -> bool {
+        self.guard.headers.contains_key("chatgpt-account-id")
+    }
     pub fn active_checkpoint(&self) -> Option<&ActiveCheckpoint> {
         self.guard.checkpoint.as_ref()
     }
@@ -480,6 +533,17 @@ impl GenerationGuard {
         }
         self.guard.native_compaction_pending = false;
         self.guard.native_compaction_lineage = None;
+        true
+    }
+    /// Arm a single real provider compaction fallback for this lineage.  The
+    /// caller must have already observed a verified cache burst and determined
+    /// that foreground native negotiation is unsupported.  This method does
+    /// not send a request or retain transcript/auth data.
+    pub fn arm_background_compaction(&mut self) -> bool {
+        let Some(lineage) = self.guard.native_compaction_lineage.clone() else {
+            return false;
+        };
+        self.guard.background_compaction_lineage = Some(lineage);
         true
     }
     /// Record provider cache evidence and arm the next genuine foreground

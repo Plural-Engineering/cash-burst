@@ -330,9 +330,21 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
                 guard.consume_native_compaction();
                 native_compaction_requested = true;
             }
-            Ok(NativeCompactionRequest::CallerConfigured)
-            | Ok(NativeCompactionRequest::Unsupported)
-            | Err(_) => {}
+            Ok(NativeCompactionRequest::CallerConfigured) | Err(_) => {
+                // Caller-owned or malformed negotiation is not ours to
+                // override. Drop the one-shot admission so a later branch
+                // cannot inherit stale cache evidence.
+                guard.consume_native_compaction();
+            }
+            Ok(NativeCompactionRequest::Unsupported) => {
+                // Some authenticated provider routes expose a real
+                // compaction endpoint but not foreground native negotiation.
+                // Fall back to that endpoint after this verified hit ->
+                // explicit zero-read burst; never emit a synthetic keepalive.
+                if guard.arm_background_compaction() {
+                    guard.consume_native_compaction();
+                }
+            }
         }
     }
     // Parsing is only for inspection.  An unrewritten client request must
@@ -478,6 +490,19 @@ async fn complete_success(
     let cache_observation = usage.as_ref().map_or(CacheObservation::None, |usage| {
         guard.observe_cache_usage(usage)
     });
+    if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive)
+        && matches!(cache_observation, CacheObservation::VerifiedBurst)
+        && guard.chatgpt_oauth_route()
+    {
+        // The ChatGPT OAuth Responses-lite route has no usable foreground
+        // native compaction response. Arm the real provider compaction
+        // endpoint immediately from the same verified burst, then consume the
+        // one-shot foreground admission so a later user turn is never spent
+        // on a requested-only negotiation.
+        if guard.arm_background_compaction() {
+            guard.consume_native_compaction();
+        }
+    }
     if let Some(total) = usage.as_ref().and_then(observed_total_input_tokens) {
         let _ = guard.set_observed_total_input_tokens(total);
         guard.record_post_idle_reuse();
@@ -559,10 +584,7 @@ fn observed_total_input_tokens(usage: &Usage) -> Option<i64> {
     (total > 0).then_some(total)
 }
 async fn schedule_checkpoint(state: ProxyState, id: String, generation: u64) {
-    if matches!(
-        state.config.compaction_policy,
-        CompactionPolicy::None | CompactionPolicy::Adaptive
-    ) {
+    if matches!(state.config.compaction_policy, CompactionPolicy::None) {
         return;
     }
     let Some((scheduled_facts, _)) = state.sessions.idle_snapshot(&id, generation).await else {
@@ -601,6 +623,20 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     let Some((facts, headers)) = state.sessions.idle_snapshot(&id, generation).await else {
         return;
     };
+    if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
+        // Adaptive only reaches this endpoint after a provider-reported hit
+        // followed by an authenticated, explicit zero-read burst. Consume the
+        // one-shot admission atomically with the idle check; no cache warmup
+        // request is sent when the evidence is absent or stale.
+        if !state
+            .sessions
+            .take_background_compaction(&id, generation)
+            .await
+        {
+            return;
+        }
+        let _ = state.sessions.mark_idle_boundary(&id, generation).await;
+    }
     if matches!(state.config.compaction_policy, CompactionPolicy::KeepWarm) {
         if !facts.keep_warm_safe {
             record_background(&state, &facts, "keep_warm", "unsafe_stateful_skip", None).await;
@@ -618,10 +654,12 @@ async fn checkpoint_once(state: ProxyState, id: String, generation: u64) {
     }
     let profile = &facts.profile;
     let economic_estimate = request_economic_decision(&facts);
-    if matches!(state.config.compaction_policy, CompactionPolicy::Always)
-        && !economic_estimate
-            .as_ref()
-            .is_some_and(|decision| decision.accepted)
+    if matches!(
+        state.config.compaction_policy,
+        CompactionPolicy::Always | CompactionPolicy::Adaptive
+    ) && !economic_estimate
+        .as_ref()
+        .is_some_and(|decision| decision.accepted)
     {
         record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
         return;
