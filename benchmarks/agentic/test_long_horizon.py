@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import long_horizon
 
@@ -87,6 +88,109 @@ class ProgressHeartbeatTests(unittest.TestCase):
             proof = long_horizon.heartbeat_proof(artifacts, expected_turns=2)
         self.assertFalse(proof["complete"])
         self.assertEqual(proof["global_turns"], [0])
+
+
+class CompactionProofTests(unittest.TestCase):
+    def test_null_or_non_numeric_upstream_status_fails_closed(self) -> None:
+        metrics = {
+            "events": [{"event_kind": "checkpoint", "outcome": "success"}]
+        }
+        for status in (None, "not-a-status"):
+            with self.subTest(status=status):
+                proof = long_horizon.compaction_proof(
+                    metrics,
+                    {
+                        "ledger": {
+                            "events": [
+                                {
+                                    "classification": "background_checkpoint",
+                                    "upstream_path": "/responses/compact",
+                                    "upstream_status": status,
+                                }
+                            ]
+                        }
+                    },
+                )
+                self.assertFalse(
+                    proof["provider_observed_standalone_compaction"]
+                )
+
+
+class ArtifactFinalizationTests(unittest.TestCase):
+    def test_finalize_rebuilds_without_executing_an_arm(self) -> None:
+        prereg, _ = long_horizon.load_registration()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_id = "artifact-only"
+            output = root / "results" / run_id
+            for policy in prereg["policies"]:
+                raw = output / "raw" / policy
+                isolated = output / "isolated" / policy
+                raw.mkdir(parents=True)
+                isolated.mkdir(parents=True)
+                (raw / "adapter_result.json").write_text(
+                    json.dumps(
+                        {
+                            "official_success": True,
+                            "provider_turn_count": 1,
+                            "registered_turn_count": 20,
+                            "task_scores": [
+                                {"official_success": True} for _ in long_horizon.TASKS
+                            ],
+                        }
+                    )
+                )
+                (raw / "provider-events.json").write_text(
+                    json.dumps(
+                        {
+                            "complete_for_accounting": True,
+                            "foreground_event_count": 1,
+                            "charged_cost_nano_usd": 1,
+                            "raw_total_input_plus_output_tokens": 1,
+                            "events": [],
+                        }
+                    )
+                )
+                (raw / "provenance.json").write_text("{}")
+                (raw / "progress.ndjson").write_text("")
+                (isolated / "relay-ledger.json").write_text("{}")
+
+            with (
+                mock.patch.object(long_horizon, "ROOT", root),
+                mock.patch.object(
+                    long_horizon,
+                    "shared_identity",
+                    return_value={"binary_fresh": True},
+                ),
+                mock.patch.object(
+                    long_horizon.campaign,
+                    "source_proof",
+                    return_value={"matches": True},
+                ),
+                mock.patch.object(
+                    long_horizon.campaign,
+                    "relay_proof",
+                    return_value={"safe_for_outcomes": True, "ledger": {"events": []}},
+                ),
+                mock.patch.object(
+                    long_horizon,
+                    "heartbeat_proof",
+                    return_value={"complete": True},
+                ),
+                mock.patch.object(
+                    long_horizon,
+                    "execute_arm",
+                    side_effect=AssertionError("finalization must not execute an arm"),
+                ),
+            ):
+                aggregate = long_horizon.finalize(run_id)
+
+            self.assertEqual(aggregate["finalization"]["network_calls"], 0)
+            self.assertFalse(aggregate["finalization"]["reexecuted_arms"])
+            self.assertEqual(
+                json.loads((output / "aggregate.json").read_text())["run_id"],
+                run_id,
+            )
 
 
 if __name__ == "__main__":

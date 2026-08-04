@@ -247,6 +247,138 @@ def heartbeat_proof(artifacts: Path, expected_turns: int) -> dict[str, Any]:
     }
 
 
+def _is_success_status(value: Any) -> bool:
+    """Return true only for an explicitly parseable 2xx upstream status.
+
+    Relay ledgers deliberately leave the status unset when a request never
+    reached the upstream.  Treating ``None`` (or an arbitrary string) as a
+    successful status would turn an incomplete compaction into proof.
+    """
+
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        status = int(value)
+    except (TypeError, ValueError):
+        return False
+    return 200 <= status < 300
+
+
+def _metric_int(event: dict[str, Any], *names: str) -> int | None:
+    """Read a non-negative metric counter from either ledger schema."""
+
+    for name in names:
+        value = event.get(name)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed >= 0:
+            return parsed
+    return None
+
+
+def compaction_proof(metrics: dict[str, Any], relay: dict[str, Any]) -> dict[str, Any]:
+    """Derive provider-observed compaction proof from persisted ledgers only."""
+
+    events = metrics.get("events", [])
+    if not isinstance(events, list):
+        events = []
+    compactions = [
+        event
+        for event in events
+        if isinstance(event, dict)
+        and event.get("event_kind") == "checkpoint"
+        and event.get("outcome") == "success"
+    ]
+    rewrites = []
+    for event in events:
+        if not isinstance(event, dict) or event.get("event_kind") != "request":
+            continue
+        forwarded = _metric_int(
+            event, "forwarded_tokens", "estimated_forwarded_input_tokens"
+        )
+        uncompacted = _metric_int(
+            event, "uncompacted_tokens", "estimated_uncompacted_input_tokens"
+        )
+        if forwarded is not None and uncompacted is not None:
+            if forwarded > 0 and forwarded < uncompacted:
+                rewrites.append(event)
+    ledger_events = relay.get("ledger", {}).get("events", [])
+    if not isinstance(ledger_events, list):
+        ledger_events = []
+    standalone_paths = [
+        event.get("upstream_path")
+        for event in ledger_events
+        if isinstance(event, dict)
+        and event.get("classification") == "background_checkpoint"
+    ]
+    provider_observed = bool(compactions) and any(
+        isinstance(event, dict)
+        and event.get("classification") == "background_checkpoint"
+        and event.get("upstream_path") == "/responses/compact"
+        and _is_success_status(event.get("upstream_status"))
+        for event in ledger_events
+    )
+    return {
+        "successful_checkpoint_count": len(compactions),
+        "strictly_smaller_rewrite_count": len(rewrites),
+        "standalone_checkpoint_paths": standalone_paths,
+        "provider_observed_standalone_compaction": provider_observed,
+        "later_rewrite_shrank": bool(rewrites),
+    }
+
+
+def proof_gates(record: dict[str, Any], plan: dict[str, Any]) -> dict[str, bool]:
+    """Evaluate the registered gates from an already assembled arm record."""
+
+    metrics = record.get("provider_metrics", {})
+    adapter_result = record.get("adapter_result", {})
+    task_scores = record.get("task_scores")
+    compaction = record.get("compaction_proof", {})
+    return {
+        "official_tasks": isinstance(task_scores, list)
+        and len(task_scores) == len(TASKS)
+        and all(
+            isinstance(item, dict) and isinstance(item.get("official_success"), bool)
+            for item in task_scores
+        ),
+        "source": record.get("source_proof", {}).get("matches") is True,
+        "metrics": metrics.get("complete_for_accounting") is True,
+        "traffic_counted": metrics.get("foreground_event_count", 0)
+        == adapter_result.get("provider_turn_count", -1),
+        "cleanup": record.get("cleanup", {}).get("complete") is True,
+        "process_isolation": record.get("process_isolation", {}).get("complete") is True,
+        "relay": record.get("relay_proof", {}).get("safe_for_outcomes") is True,
+        "heartbeat": record.get("heartbeat_proof", {}).get("complete") is True,
+        "no_early_exit": adapter_result.get("registered_turn_count") == 20,
+        "compaction": plan["policy"] == "none"
+        or (
+            compaction.get("provider_observed_standalone_compaction") is True
+            and compaction.get("later_rewrite_shrank") is True
+        ),
+    }
+
+
+def _set_arm_status(record: dict[str, Any]) -> None:
+    if all(record.get("proof_gates", {}).values()):
+        record["status"] = "completed_official"
+    elif isinstance(record.get("official_success"), bool):
+        record["status"] = "incomplete_proof_gate"
+
+
+def _read_artifact_json(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"unable to read artifact {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"artifact {path} must contain a JSON object")
+    return value
+
+
 def execute_arm(
     plan: dict[str, Any],
     *,
@@ -311,56 +443,171 @@ def execute_arm(
             record["heartbeat_proof"] = heartbeat_proof(
                 artifacts, int(plan["expected_turn_count"])
             )
-        events = metrics.get("events", [])
-        compactions = [
-            event for event in events
-            if event.get("event_kind") == "checkpoint" and event.get("outcome") == "success"
-        ]
-        rewrites = [
-            event for event in events
-            if event.get("event_kind") == "request"
-            and int(event.get("forwarded_tokens", 0)) > 0
-            and int(event.get("forwarded_tokens", 0)) < int(event.get("uncompacted_tokens", 0))
-        ]
-        record["compaction_proof"] = {
-            "successful_checkpoint_count": len(compactions),
-            "strictly_smaller_rewrite_count": len(rewrites),
-            "standalone_checkpoint_paths": [
-                event.get("upstream_path")
-                for event in record["relay_proof"].get("ledger", {}).get("events", [])
-                if event.get("classification") == "background_checkpoint"
-            ],
-            "provider_observed_standalone_compaction": bool(compactions)
-            and any(
-                event.get("classification") == "background_checkpoint"
-                and event.get("upstream_path") == "/responses/compact"
-                and 200 <= int(event.get("upstream_status", 0)) < 300
-                for event in record["relay_proof"].get("ledger", {}).get("events", [])
-            ),
-            "later_rewrite_shrank": bool(rewrites),
-        }
-        record["proof_gates"] = {
-            "official_tasks": isinstance(record.get("task_scores"), list)
-            and len(record["task_scores"]) == len(TASKS)
-            and all(isinstance(item.get("official_success"), bool) for item in record["task_scores"]),
-            "source": record.get("source_proof", {}).get("matches") is True,
-            "metrics": metrics.get("complete_for_accounting") is True,
-            "traffic_counted": metrics.get("foreground_event_count", 0)
-            == int(record.get("adapter_result", {}).get("provider_turn_count", -1)),
-            "cleanup": record.get("cleanup", {}).get("complete") is True,
-            "process_isolation": record.get("process_isolation", {}).get("complete") is True,
-            "relay": record.get("relay_proof", {}).get("safe_for_outcomes") is True,
-            "heartbeat": record.get("heartbeat_proof", {}).get("complete") is True,
-            "no_early_exit": record.get("adapter_result", {}).get("registered_turn_count") == 20,
-            "compaction": plan["policy"] == "none"
-            or record["compaction_proof"]["provider_observed_standalone_compaction"]
-            and record["compaction_proof"]["later_rewrite_shrank"],
-        }
-        if all(record["proof_gates"].values()):
-            record["status"] = "completed_official"
-        elif isinstance(record.get("official_success"), bool):
-            record["status"] = "incomplete_proof_gate"
+        record["compaction_proof"] = compaction_proof(metrics, record["relay_proof"])
+        record["proof_gates"] = proof_gates(record, plan)
+        _set_arm_status(record)
     return record
+
+
+def build_aggregate(
+    prereg: dict[str, Any],
+    run_id: str,
+    records: list[dict[str, Any]],
+    *,
+    finalization: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if len(records) != 2:
+        raise ValueError("long-horizon aggregate requires exactly two policy records")
+    baseline_record, adaptive_record = records
+    identity_equal = (
+        baseline_record.get("identity") == adaptive_record.get("identity")
+        and baseline_record.get("identity", {}).get("binary_fresh") is True
+    )
+    baseline_scores = baseline_record.get("task_scores")
+    adaptive_scores = adaptive_record.get("task_scores")
+    scores_equal = bool(
+        baseline_scores
+        and adaptive_scores
+        and [item.get("official_success") for item in baseline_scores]
+        == [item.get("official_success") for item in adaptive_scores]
+    )
+    adaptive_metrics = adaptive_record.get("provider_metrics", {})
+    baseline_metrics = baseline_record.get("provider_metrics", {})
+    economics = {
+        "adaptive_cost_lower": adaptive_metrics.get("charged_cost_nano_usd", 0)
+        < baseline_metrics.get("charged_cost_nano_usd", 0),
+        "adaptive_raw_tokens_lower": adaptive_metrics.get(
+            "raw_total_input_plus_output_tokens", 0
+        )
+        < baseline_metrics.get("raw_total_input_plus_output_tokens", 0),
+    }
+    proof_complete = all(
+        record.get("status") == "completed_official"
+        and all(record.get("proof_gates", {}).values())
+        for record in records
+    )
+    aggregate = {
+        "schema_version": prereg["schema_version"],
+        "run_id": run_id,
+        "records": records,
+        "quality_scores_equal": scores_equal,
+        "identity_gate": identity_equal,
+        "proof_gates_complete": proof_complete,
+        "economics": economics,
+        "decision": "supported"
+        if scores_equal and identity_equal and all(economics.values()) and proof_complete
+        else "rejected_or_inconclusive",
+    }
+    if finalization is not None:
+        aggregate["finalization"] = finalization
+    return aggregate
+
+
+def rebuild_arm_from_artifacts(
+    plan: dict[str, Any],
+    *,
+    output: Path,
+    prereg: dict[str, Any],
+) -> dict[str, Any]:
+    """Reconstruct one arm without starting a daemon, relay, or provider call."""
+
+    root = output / "isolated" / plan["policy"]
+    artifacts = output / "raw" / plan["policy"]
+    required = (
+        artifacts / "adapter_result.json",
+        artifacts / "provider-events.json",
+        artifacts / "provenance.json",
+        artifacts / "progress.ndjson",
+        root / "relay-ledger.json",
+    )
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise ValueError(
+            f"cannot finalize {plan['policy']}; required artifacts are missing: {missing}"
+        )
+    result = _read_artifact_json(artifacts / "adapter_result.json")
+    metrics = _read_artifact_json(artifacts / "provider-events.json")
+    record: dict[str, Any] = {**plan, "status": "incomplete_artifact_reconstruction"}
+    record["identity"] = shared_identity(prereg, plan)
+    record["adapter_result"] = result
+    execution_path = artifacts / "driver-execution.json"
+    record["adapter_execution"] = (
+        _read_artifact_json(execution_path)
+        if execution_path.is_file()
+        else {"reconstructed": True, "artifact": None}
+    )
+    record["official_success"] = result.get("official_success")
+    record["task_scores"] = result.get("task_scores")
+    record["source_proof"] = campaign.source_proof(plan, artifacts, result)
+    record["expected_provider_sessions"] = campaign.expected_provider_sessions(
+        plan["suite"], artifacts, result
+    )
+    record["provider_metrics"] = metrics
+    record["heartbeat_proof"] = heartbeat_proof(
+        artifacts, int(plan["expected_turn_count"])
+    )
+    record["relay_proof"] = campaign.relay_proof(
+        root / "relay-ledger.json",
+        record["expected_provider_sessions"],
+        metrics,
+    )
+    record["compaction_proof"] = compaction_proof(metrics, record["relay_proof"])
+    # The interrupted process did not persist cleanup/process snapshots in the
+    # result directory.  Keep these gates false rather than inferring them from
+    # a post-hoc process listing.
+    record["cleanup"] = {
+        "available": False,
+        "complete": False,
+        "reason": "cleanup evidence was not persisted by the interrupted run",
+    }
+    record["process_isolation"] = {
+        "available": False,
+        "complete": False,
+        "reason": "process isolation evidence was not persisted by the interrupted run",
+    }
+    record["artifact_reconstruction"] = {
+        "network_calls": 0,
+        "reexecuted": False,
+    }
+    record["proof_gates"] = proof_gates(record, plan)
+    _set_arm_status(record)
+    return record
+
+
+def finalize(run_id: str) -> dict[str, Any]:
+    """Seal an aggregate from a completed run's local artifacts only."""
+
+    prereg, source_lock = load_registration()
+    output = ROOT / "results" / run_id
+    if not output.is_dir():
+        raise ValueError(f"run artifacts do not exist: {output}")
+    aggregate_path = output / "aggregate.json"
+    if aggregate_path.exists():
+        raise ValueError(f"refusing to overwrite sealed aggregate {aggregate_path}")
+    plans = [build_plan(prereg, policy, source_lock) for policy in prereg["policies"]]
+    records = [
+        rebuild_arm_from_artifacts(plan, output=output, prereg=prereg)
+        for plan in plans
+    ]
+    aggregate = build_aggregate(
+        prereg,
+        run_id,
+        records,
+        finalization={
+            "mode": "artifact_rebuild",
+            "network_calls": 0,
+            "reexecuted_arms": False,
+            "sealed_from": [
+                "adapter_result.json",
+                "provider-events.json",
+                "provenance.json",
+                "progress.ndjson",
+                "relay-ledger.json",
+            ],
+        },
+    )
+    campaign.dump(aggregate_path, aggregate)
+    return aggregate
 
 
 def execute(run_id: str) -> dict[str, Any]:
@@ -385,48 +632,7 @@ def execute(run_id: str) -> dict[str, Any]:
                 process_baseline=baseline,
             )
         )
-    baseline_record, adaptive_record = records
-    identity_equal = (
-        baseline_record.get("identity") == adaptive_record.get("identity")
-        and baseline_record.get("identity", {}).get("binary_fresh") is True
-    )
-    scores_equal = (
-        baseline_record.get("task_scores")
-        and adaptive_record.get("task_scores")
-        and [item.get("official_success") for item in baseline_record["task_scores"]]
-        == [item.get("official_success") for item in adaptive_record["task_scores"]]
-    )
-    adaptive_metrics = adaptive_record.get("provider_metrics", {})
-    baseline_metrics = baseline_record.get("provider_metrics", {})
-    economics = {
-        "adaptive_cost_lower": adaptive_metrics.get("charged_cost_nano_usd", 0)
-        < baseline_metrics.get("charged_cost_nano_usd", 0),
-        "adaptive_raw_tokens_lower": adaptive_metrics.get("raw_total_input_plus_output_tokens", 0)
-        < baseline_metrics.get("raw_total_input_plus_output_tokens", 0),
-    }
-    aggregate = {
-        "schema_version": prereg["schema_version"],
-        "run_id": run_id,
-        "records": records,
-        "quality_scores_equal": bool(scores_equal),
-        "identity_gate": identity_equal,
-        "proof_gates_complete": all(
-            record.get("status") == "completed_official"
-            and all(record.get("proof_gates", {}).values())
-            for record in records
-        ),
-        "economics": economics,
-        "decision": "supported"
-        if scores_equal
-        and identity_equal
-        and all(economics.values())
-        and all(
-            record.get("status") == "completed_official"
-            and all(record.get("proof_gates", {}).values())
-            for record in records
-        )
-        else "rejected_or_inconclusive",
-    }
+    aggregate = build_aggregate(prereg, run_id, records)
     campaign.dump(output / "aggregate.json", aggregate)
     return aggregate
 
@@ -434,8 +640,14 @@ def execute(run_id: str) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--finalize", action="store_true")
     parser.add_argument("--run-id", default=f"long-horizon-{int(time.time())}")
     args = parser.parse_args()
+    if args.execute and args.finalize:
+        parser.error("--execute and --finalize are mutually exclusive")
+    if args.finalize:
+        print(json.dumps(finalize(args.run_id), indent=2, sort_keys=True))
+        return 0
     if not args.execute:
         print(json.dumps(dry_run(), indent=2, sort_keys=True))
         return 0
