@@ -949,9 +949,12 @@ def run_adapter(
     suite = plan["suite"]
     idle = float(preregistration["idle_mechanism"]["idle_seconds"])
     adapter_env = os.environ.copy()
-    if plan["condition"] == "forced_cache_burst" and suite.startswith("bfcl_v4_multi_turn_"):
+    if plan["condition"] == "forced_cache_burst" and (
+        suite.startswith("bfcl_v4_multi_turn_")
+        or suite == "browsergym_miniwob_long_horizon"
+    ):
         if not control_url or not control_secret:
-            raise RuntimeError("forced BFCL trajectory lacks relay boundary control")
+            raise RuntimeError("forced cache-burst trajectory lacks relay boundary control")
         adapter_env.update(
             {
                 "CASH_BURST_EVAL_BOUNDARY_URL": control_url,
@@ -964,7 +967,10 @@ def run_adapter(
     # the parent wait indefinitely; the driver still enforces its per-turn
     # app-server deadline.
     adapter_timeout = 2_100
-    if suite == "bfcl_v4_multi_turn_long_horizon":
+    if suite in {
+        "bfcl_v4_multi_turn_long_horizon",
+        "browsergym_miniwob_long_horizon",
+    }:
         mechanism = preregistration["idle_mechanism"]
         expected_turns = int(preregistration["expected_turn_count"])
         registered_idle = float(mechanism["idle_seconds"])
@@ -1018,6 +1024,7 @@ def run_adapter(
     if suite in {
         "terminal_bench_harbor",
         "browsergym_miniwob",
+        "browsergym_miniwob_long_horizon",
         "bfcl_v4_multi_turn_long_context",
         "bfcl_v4_multi_turn_long_horizon",
     }:
@@ -1032,8 +1039,8 @@ def run_adapter(
                 "endpoint": endpoint,
                 "artifact_dir": str(artifact_dir),
                 "runtime_dir": str(
-                    RUNTIME_CACHE / suite
-                    if suite == "browsergym_miniwob"
+                    RUNTIME_CACHE / "browsergym_miniwob"
+                    if suite in {"browsergym_miniwob", "browsergym_miniwob_long_horizon"}
                     else RUNTIME_CACHE / "bfcl_v4_multi_turn"
                     if suite.startswith("bfcl_v4_multi_turn_")
                     else runtime_dir
@@ -1055,6 +1062,7 @@ def run_adapter(
                 "seed": plan["seed"],
                 "task_selector": plan["task_selector"],
                 "task_selectors": plan.get("task_selectors"),
+                "tasks": plan.get("tasks") or plan.get("task_selectors"),
             },
         )
         execution = command(
@@ -1121,6 +1129,49 @@ def source_proof(
                         and miniwob["commit"]
                         == "7fd85d71a4b60325c6585396ec4f48377d049838"
                         and miniwob["dirty"] is False
+                    ),
+                }
+            )
+        elif suite == "browsergym_miniwob_long_horizon":
+            provenance = json.loads((artifact_dir / "provenance.json").read_text())
+            task_scores = result.get("task_scores")
+            expected_tasks = plan.get("tasks") or plan.get("task_selectors")
+            task_steps = plan.get("task_steps", {})
+            task_records = provenance.get("task_records")
+            proof.update(
+                {
+                    "resolved_revision": provenance.get("browsergym", {}).get("commit"),
+                    "secondary_revision": provenance.get("miniwob", {}).get("commit"),
+                    "task_scores": task_scores,
+                    "matches": (
+                        provenance.get("browsergym", {}).get("commit") == expected
+                        and provenance.get("browsergym", {}).get("dirty") is False
+                        and provenance.get("miniwob", {}).get("commit")
+                        == "7fd85d71a4b60325c6585396ec4f48377d049838"
+                        and provenance.get("miniwob", {}).get("dirty") is False
+                        and provenance.get("tasks") == expected_tasks
+                        and provenance.get("seed") == plan.get("seed") == 42
+                        and provenance.get("registered_action_turn_count")
+                        == plan.get("expected_turn_count") == 17
+                        and provenance.get("registered_boundary_count")
+                        == plan.get("expected_boundary_count") == 16
+                        and provenance.get("persistent_thread") is True
+                        and isinstance(provenance.get("session_fingerprint"), str)
+                        and provenance.get("session_fingerprint")
+                        and provenance.get("provider_turn_count") == 17
+                        and provenance.get("boundary_signal_count") == 16
+                        and provenance.get("synthetic_turn_count") == 0
+                        and isinstance(task_scores, list)
+                        and len(task_scores) == len(expected_tasks)
+                        and [item.get("task") for item in task_scores] == expected_tasks
+                        and all(
+                            isinstance(item, dict)
+                            and item.get("official_success") is True
+                            and item.get("steps") == task_steps.get(item.get("task"))
+                            for item in task_scores
+                        )
+                        and isinstance(task_records, list)
+                        and len(task_records) == len(expected_tasks)
                     ),
                 }
             )
@@ -1259,6 +1310,7 @@ def expected_provider_sessions(
     if suite in {
         "terminal_bench_harbor",
         "browsergym_miniwob",
+        "browsergym_miniwob_long_horizon",
         "bfcl_v4_multi_turn_long_context",
         "bfcl_v4_multi_turn_long_horizon",
     }:
@@ -2106,6 +2158,7 @@ def main() -> int:
             "tau2_mock",
             "terminal_bench_harbor",
             "browsergym_miniwob",
+            "browsergym_miniwob_long_horizon",
             "bfcl_v4_multi_turn_long_context",
         ),
     )

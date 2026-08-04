@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "registered_before_outcomes": true,
+  "registration_note": "Independent BrowserGym provider-cache/compaction scenario. The task order, payload hashes, action counts, and boundary protocol are fixed before execution; the explicit idle is a local Cash Burst control fault, not a provider TTL claim.",
+  "primary_question": "Across one persistent real Codex conversation containing three official MiniWoB++ tasks and 17 genuine browser action turns, does adaptive compaction preserve every official reward while lowering provider-accounted cost and raw input-plus-output tokens versus none?",
+  "model": "gpt-5.6-terra",
+  "policies": ["none", "adaptive"],
+  "conditions": ["forced_cache_burst"],
+  "repetitions": 1,
+  "seeds": [42],
+  "seed": 42,
+  "registered_trajectory_count": 2,
+  "tasks": [
+    "miniwob.click-button-sequence",
+    "miniwob.click-checkboxes-large",
+    "miniwob.click-menu-2"
+  ],
+  "task_steps": {
+    "miniwob.click-button-sequence": 2,
+    "miniwob.click-checkboxes-large": 13,
+    "miniwob.click-menu-2": 2
+  },
+  "expected_action_turn_count": 17,
+  "expected_boundary_count": 16,
+  "idle_mechanism": {
+    "cash_burst_ttl_seconds": 3,
+    "cash_burst_safety_margin_seconds": 1,
+    "idle_seconds": 5,
+    "background_settle_seconds": 15,
+    "arm_timeout_seconds": 3600,
+    "upstream_timeout_seconds": 180,
+    "natural_provider_ttl_claimed": false,
+    "note": "The driver waits through the local scheduler TTL and bounded settle interval before each authenticated boundary signal. This is a controlled mechanism fault, not evidence about a provider's natural cache retention."
+  },
+  "official": {
+    "browsergym_repository": "https://github.com/ServiceNow/BrowserGym.git",
+    "browsergym_revision": "eac373ce1434a317d640e730fe4222eb2082e13c",
+    "miniwob_repository": "https://github.com/Farama-Foundation/miniwob-plusplus.git",
+    "miniwob_revision": "7fd85d71a4b60325c6585396ec4f48377d049838",
+    "browsergym_release": "v0.9.0",
+    "packages": {
+      "browsergym-core": "0.9.0",
+      "browsergym-miniwob": "0.9.0",
+      "playwright": "1.61.0",
+      "python": "3.11.13"
+    },
+    "scorer": "BrowserGym MiniWoB++ environment reward",
+    "source_lock_suite": "browsergym_miniwob"
+  },
+  "task_payloads": {
+    "miniwob.click-button-sequence": {
+      "path": "miniwob/html/miniwob/click-button-sequence.html",
+      "sha256": "6e47da84af1abd96b52866b3547725f9256d89ae5a349230858a59fb70cb2d06"
+    },
+    "miniwob.click-checkboxes-large": {
+      "path": "miniwob/html/miniwob/click-checkboxes-large.html",
+      "sha256": "f7a500a6466bfe8650f8090187c9f798857fc9d61cbd3be08c52931cfe756cba"
+    },
+    "miniwob.click-menu-2": {
+      "path": "miniwob/html/miniwob/click-menu-2.html",
+      "sha256": "c6002c55f68d649395e05a94187de23d73ec62eeec981cc3a1b6cf851735f845"
+    }
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true,
+      "source_version": "openai-gpt-5.6-2026-07-29"
+    }
+  },
+  "analysis": {
+    "quality_gate": "all three official tasks return reward 1.0 at exact registered steps 2/13/2 in both paired arms",
+    "identity_gate": "source commits, task HTML hashes, package pins, executable/configuration identity, and one persistent session fingerprint match between arms",
+    "traffic_gate": "exactly 17 registered action turns, exactly 16 authenticated driver boundary signals, no synthetic plan/summary/keepalive turns, and every provider event is present in the local ledger",
+    "compaction_gate": "adaptive has one provider-observed successful standalone /responses/compact item and a later foreground request whose forwarded input is strictly smaller than its uncompacted input",
+    "economics_gate": "adaptive total charged cost including compaction and raw input-plus-output tokens are each strictly lower than none",
+    "cleanup_gate": "cleanup, process isolation, relay safety, and provider accounting are all complete; any missing or ambiguous proof is inconclusive",
+    "decision_rule": "Support only when every paired proof gate passes, all rewards and exact step counts match, adaptive compaction is provider-observed with a strictly smaller later rewrite, and adaptive is strictly lower on both registered economics measures. Otherwise reject or report inconclusive."
+  }
+}

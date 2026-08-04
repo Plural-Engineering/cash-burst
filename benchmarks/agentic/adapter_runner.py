@@ -30,6 +30,7 @@ def main() -> int:
         choices=(
             "terminal_bench_harbor",
             "browsergym_miniwob",
+            "browsergym_miniwob_long_horizon",
             "bfcl_v4_multi_turn_long_context",
             "bfcl_v4_multi_turn_long_horizon",
         ),
@@ -61,6 +62,20 @@ def main() -> int:
             seed=request["seed"],
             idle_seconds=request["idle_seconds"],
             checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
+        )
+    elif args.suite == "browsergym_miniwob_long_horizon":
+        adapter = importlib.import_module("adapters.browsergym.adapter")
+        result = adapter.run_long_horizon_official(
+            runtime_dir=request["runtime_dir"],
+            artifact_dir=request["artifact_dir"],
+            endpoint=request["endpoint"],
+            codex_home=request["codex_home"],
+            codex_bin=request["codex_bin"],
+            model=request["model"],
+            seed=request["seed"],
+            idle_seconds=request["idle_seconds"],
+            checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
+            tasks=request.get("tasks", request.get("task_selectors", [])),
         )
     elif args.suite == "bfcl_v4_multi_turn_long_context":
         adapter = importlib.import_module("adapters.bfcl_adapter")

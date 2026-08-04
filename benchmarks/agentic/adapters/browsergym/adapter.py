@@ -13,10 +13,12 @@ from typing import Any
 
 from .protocol import (
     BROWSERGYM_COMMIT,
+    LONG_HORIZON_TASKS,
     MINIWOB_COMMIT,
     PLAYWRIGHT_VERSION,
     TASK_NAME,
     verify_provenance,
+    verify_long_horizon_provenance,
 )
 
 BROWSERGYM_URL = "https://github.com/ServiceNow/BrowserGym.git"
@@ -211,6 +213,38 @@ def run_official(
     )
 
 
+def run_long_horizon_official(
+    *,
+    runtime_dir: str | Path,
+    artifact_dir: str | Path,
+    endpoint: str,
+    codex_home: str | Path,
+    codex_bin: str | Path = "/opt/homebrew/bin/codex",
+    model: str = "gpt-5.6-terra",
+    seed: int = 42,
+    idle_seconds: float = 18.0,
+    checkpoint_settle_seconds: float = 0,
+    tasks: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run the preregistered 17-action BrowserGym persistent-session lane."""
+
+    return _invoke(
+        mode="long",
+        runtime_dir=runtime_dir,
+        artifact_dir=artifact_dir,
+        config={
+            "endpoint": endpoint,
+            "codex_home": str(Path(codex_home).resolve()),
+            "codex_bin": str(Path(codex_bin).resolve()),
+            "model": model,
+            "tasks": list(LONG_HORIZON_TASKS if tasks is None else tasks),
+            "seed": seed,
+            "idle_seconds": idle_seconds,
+            "checkpoint_settle_seconds": checkpoint_settle_seconds,
+        },
+    )
+
+
 def smoke_official(
     *,
     runtime_dir: str | Path,
@@ -295,7 +329,15 @@ def _invoke(
             or result.get("official_reward") is None
         ):
             raise AdapterError("driver did not emit an official environment reward")
-        verify_provenance(json.loads((artifacts / "provenance.json").read_text()))
+        provenance = json.loads((artifacts / "provenance.json").read_text())
+        if mode == "long":
+            verify_long_horizon_provenance(provenance)
+        else:
+            verify_provenance(provenance)
+        if mode == "long":
+            (artifacts / "adapter_result.json").write_text(
+                json.dumps(result, indent=2, sort_keys=True) + "\n"
+            )
         return result
     except Exception as exc:  # noqa: BLE001 - fail closed at the adapter boundary
         failure = {
@@ -308,6 +350,10 @@ def _invoke(
         (artifacts / "result.json").write_text(
             json.dumps(failure, indent=2, sort_keys=True) + "\n"
         )
+        if mode == "long":
+            (artifacts / "adapter_result.json").write_text(
+                json.dumps(failure, indent=2, sort_keys=True) + "\n"
+            )
         return failure
 
 
@@ -416,7 +462,7 @@ def _main(argv: list[str]) -> int:
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("prepare", "smoke", "run"))
+    parser.add_argument("mode", choices=("prepare", "smoke", "run", "long"))
     parser.add_argument("--runtime", required=True)
     parser.add_argument("--artifacts")
     parser.add_argument("--endpoint")
@@ -436,7 +482,7 @@ def _main(argv: list[str]) -> int:
         result = smoke_official(
             runtime_dir=args.runtime, artifact_dir=args.artifacts, seed=args.seed
         )
-    else:
+    elif args.mode == "run":
         if not args.endpoint or not args.codex_home:
             parser.error("--endpoint and --codex-home are required for run")
         result = run_official(
@@ -449,6 +495,19 @@ def _main(argv: list[str]) -> int:
             seed=args.seed,
             idle_seconds=args.idle_seconds,
             max_steps=args.max_steps,
+        )
+    else:
+        if not args.endpoint or not args.codex_home:
+            parser.error("--endpoint and --codex-home are required for long")
+        result = run_long_horizon_official(
+            runtime_dir=args.runtime,
+            artifact_dir=args.artifacts,
+            endpoint=args.endpoint,
+            codex_home=args.codex_home,
+            codex_bin=args.codex_bin,
+            model=args.model,
+            seed=args.seed,
+            idle_seconds=args.idle_seconds,
         )
     print(json.dumps(result, sort_keys=True))
     return 0 if result.get("official_success") is not None else 2

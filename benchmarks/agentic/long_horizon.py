@@ -14,6 +14,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent
@@ -110,18 +111,41 @@ def load_registration() -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def build_plan(
-    prereg: dict[str, Any], policy: str, source_lock: dict[str, Any]
+    prereg: dict[str, Any],
+    policy: str,
+    source_lock: dict[str, Any],
+    *,
+    task_selectors: Sequence[str] | None = None,
+    seed: Any | None = None,
+    trajectory_id: str | None = None,
 ) -> dict[str, Any]:
+    """Build one long-horizon arm plan.
+
+    The original V2 command remains byte-for-byte equivalent when the optional
+    arguments are omitted.  Repeated campaigns use the optional task order and
+    block-labelled seed to construct a deterministic matched pair without
+    changing the existing adapter/artifact protocol.
+    """
+
+    selectors = tuple(TASKS if task_selectors is None else task_selectors)
+    if not selectors:
+        raise ValueError("long-horizon plan requires at least one task selector")
+    if any(not isinstance(task, str) or not task for task in selectors):
+        raise ValueError("long-horizon task selectors must be non-empty strings")
     bfcl_source = next(
         item for item in source_lock["sources"] if item.get("suite") == "bfcl_v4_multi_turn"
     )
     registered_tasks = bfcl_source["registered_tasks"]
-    return {
+    missing = [task for task in selectors if task not in registered_tasks]
+    if missing:
+        raise ValueError(f"source lock is missing task selectors: {missing}")
+    plan = {
         "campaign_schema_version": prereg["schema_version"],
-        "trajectory_id": f"bfcl_v4_multi_turn_long_horizon.forced_cache_burst.{policy}",
+        "trajectory_id": trajectory_id
+        or f"bfcl_v4_multi_turn_long_horizon.forced_cache_burst.{policy}",
         "suite": "bfcl_v4_multi_turn_long_horizon",
-        "task_selector": TASKS[0],
-        "task_selectors": list(TASKS),
+        "task_selector": selectors[0],
+        "task_selectors": list(selectors),
         "task_category": "multi_turn_long_horizon",
         "official_scorer": prereg["official"]["scorer"],
         "revision": prereg["official"]["revision"],
@@ -129,14 +153,20 @@ def build_plan(
         "condition": "forced_cache_burst",
         "policy": policy,
         "repeat": 0,
-        "seed": prereg["seeds"][0],
+        "seed": prereg["seeds"][0] if seed is None else seed,
         "expected_turn_count": prereg["expected_turn_count"],
         "expected_boundary_count": prereg["expected_boundary_count"],
-        "task_locks": {task: registered_tasks[task] for task in TASKS},
+        "task_locks": {task: registered_tasks[task] for task in selectors},
     }
+    return plan
 
 
-def shared_identity(prereg: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+def shared_identity(
+    prereg: dict[str, Any],
+    plan: dict[str, Any],
+    *,
+    registration_path: Path | None = None,
+) -> dict[str, Any]:
     """Capture the immutable inputs that must match across the paired arms."""
 
     shared_plan = {
@@ -156,12 +186,13 @@ def shared_identity(prereg: dict[str, Any], plan: dict[str, Any]) -> dict[str, A
         "plan": shared_plan,
     }
     encoded = json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode()
+    registration = PREREG if registration_path is None else Path(registration_path)
     return {
         "binary_path": str(BIN.resolve()),
         "binary_sha256": _sha256(BIN),
         "binary_fresh": campaign.binary_freshness(REPO, BIN).get("fresh") is True,
         "source_lock_sha256": _sha256(SOURCE_LOCK),
-        "preregistration_sha256": _sha256(PREREG),
+        "preregistration_sha256": _sha256(registration),
         "configuration_sha256": hashlib.sha256(encoded).hexdigest(),
     }
 
@@ -340,7 +371,7 @@ def proof_gates(record: dict[str, Any], plan: dict[str, Any]) -> dict[str, bool]
     compaction = record.get("compaction_proof", {})
     return {
         "official_tasks": isinstance(task_scores, list)
-        and len(task_scores) == len(TASKS)
+        and len(task_scores) == len(plan.get("task_selectors", TASKS))
         and all(
             isinstance(item, dict) and isinstance(item.get("official_success"), bool)
             for item in task_scores
@@ -353,7 +384,8 @@ def proof_gates(record: dict[str, Any], plan: dict[str, Any]) -> dict[str, bool]
         "process_isolation": record.get("process_isolation", {}).get("complete") is True,
         "relay": record.get("relay_proof", {}).get("safe_for_outcomes") is True,
         "heartbeat": record.get("heartbeat_proof", {}).get("complete") is True,
-        "no_early_exit": adapter_result.get("registered_turn_count") == 20,
+        "no_early_exit": adapter_result.get("registered_turn_count")
+        == plan.get("expected_turn_count", 20),
         "compaction": plan["policy"] == "none"
         or (
             compaction.get("provider_observed_standalone_compaction") is True
@@ -385,12 +417,15 @@ def execute_arm(
     output: Path,
     prereg: dict[str, Any],
     process_baseline: list[str],
+    registration_path: Path | None = None,
 ) -> dict[str, Any]:
     root = output / "isolated" / plan["policy"]
     artifacts = output / "raw" / plan["policy"]
     runtime = root / "official-runtime"
     record: dict[str, Any] = {**plan, "status": "incomplete_infrastructure"}
-    record["identity"] = shared_identity(prereg, plan)
+    record["identity"] = shared_identity(
+        prereg, plan, registration_path=registration_path
+    )
     lifecycle, provision = campaign.provision(
         root,
         policy=plan["policy"],
@@ -465,11 +500,35 @@ def build_aggregate(
     )
     baseline_scores = baseline_record.get("task_scores")
     adaptive_scores = adaptive_record.get("task_scores")
+    def score_vector(scores: Any) -> list[dict[str, Any]] | None:
+        if not isinstance(scores, list) or len(scores) != len(TASKS):
+            return None
+        vector: list[dict[str, Any]] = []
+        for item in scores:
+            if not isinstance(item, dict) or not isinstance(
+                item.get("official_success"), bool
+            ):
+                return None
+            # Keep the exact official scalar and task identity when available;
+            # V2 artifacts only guaranteed the boolean, so retain that shape
+            # as a backward-compatible fallback.
+            vector.append(
+                {
+                    "task_selector": item.get("task_selector"),
+                    "official_score": item.get(
+                        "official_score", item.get("official_success")
+                    ),
+                    "official_success": item["official_success"],
+                }
+            )
+        return vector
+
+    baseline_vector = score_vector(baseline_scores)
+    adaptive_vector = score_vector(adaptive_scores)
     scores_equal = bool(
-        baseline_scores
-        and adaptive_scores
-        and [item.get("official_success") for item in baseline_scores]
-        == [item.get("official_success") for item in adaptive_scores]
+        baseline_vector is not None
+        and adaptive_vector is not None
+        and baseline_vector == adaptive_vector
     )
     adaptive_metrics = adaptive_record.get("provider_metrics", {})
     baseline_metrics = baseline_record.get("provider_metrics", {})
@@ -491,6 +550,10 @@ def build_aggregate(
         "run_id": run_id,
         "records": records,
         "quality_scores_equal": scores_equal,
+        "quality_score_vector": {
+            "none": baseline_vector,
+            "adaptive": adaptive_vector,
+        },
         "identity_gate": identity_equal,
         "proof_gates_complete": proof_complete,
         "economics": economics,
@@ -508,6 +571,7 @@ def rebuild_arm_from_artifacts(
     *,
     output: Path,
     prereg: dict[str, Any],
+    registration_path: Path | None = None,
 ) -> dict[str, Any]:
     """Reconstruct one arm without starting a daemon, relay, or provider call."""
 
@@ -528,7 +592,9 @@ def rebuild_arm_from_artifacts(
     result = _read_artifact_json(artifacts / "adapter_result.json")
     metrics = _read_artifact_json(artifacts / "provider-events.json")
     record: dict[str, Any] = {**plan, "status": "incomplete_artifact_reconstruction"}
-    record["identity"] = shared_identity(prereg, plan)
+    record["identity"] = shared_identity(
+        prereg, plan, registration_path=registration_path
+    )
     record["adapter_result"] = result
     execution_path = artifacts / "driver-execution.json"
     record["adapter_execution"] = (

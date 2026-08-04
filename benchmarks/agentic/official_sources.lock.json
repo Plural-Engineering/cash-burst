@@ -25,7 +25,37 @@
           "commit": "7fd85d71a4b60325c6585396ec4f48377d049838"
         }
       ],
-      "runtime_pins": {"playwright": "1.61.0", "python": "3.11.13"}
+      "runtime_pins": {"playwright": "1.61.0", "python": "3.11.13"},
+      "long_horizon": {
+        "tasks": [
+          "miniwob.click-button-sequence",
+          "miniwob.click-checkboxes-large",
+          "miniwob.click-menu-2"
+        ],
+        "seed": 42,
+        "registered_action_turn_count": 17,
+        "registered_boundary_count": 16,
+        "task_steps": {
+          "miniwob.click-button-sequence": 2,
+          "miniwob.click-checkboxes-large": 13,
+          "miniwob.click-menu-2": 2
+        },
+        "task_html": {
+          "miniwob.click-button-sequence": {
+            "path": "miniwob/html/miniwob/click-button-sequence.html",
+            "sha256": "6e47da84af1abd96b52866b3547725f9256d89ae5a349230858a59fb70cb2d06"
+          },
+          "miniwob.click-checkboxes-large": {
+            "path": "miniwob/html/miniwob/click-checkboxes-large.html",
+            "sha256": "f7a500a6466bfe8650f8090187c9f798857fc9d61cbd3be08c52931cfe756cba"
+          },
+          "miniwob.click-menu-2": {
+            "path": "miniwob/html/miniwob/click-menu-2.html",
+            "sha256": "c6002c55f68d649395e05a94187de23d73ec62eeec981cc3a1b6cf851735f845"
+          }
+        },
+        "official_scorer": "BrowserGym MiniWoB++ environment reward"
+      }
     },
     {
       "suite": "bfcl_v4_multi_turn",
