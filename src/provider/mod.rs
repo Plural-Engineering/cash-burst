@@ -246,79 +246,222 @@ pub fn request_extends_checkpoint(facts: &RequestFacts, checkpoint: &SourceLinea
 }
 
 /// Returns whether a provider request contains credential- or secret-bearing
-/// state.  This deliberately operates on the already parsed request only:
-/// no value is copied into metrics, logs, or a provider request by the scan.
+/// conversational state. The scan is intentionally protocol aware: only
+/// transcript items and their content/tool payloads are inspected. Top-level
+/// instructions, tool declarations, function names, and JSON Schema objects
+/// are metadata and therefore cannot by themselves disable Adaptive.
 ///
-/// The same structural walk is used for OpenAI `input`/`tools`, OpenAI Chat
-/// `messages`/`tools`, and Anthropic `messages`/`tools`, keeping the policy
-/// provider agnostic while remaining conservative around tool schemas.
+/// No scanned value is copied into metrics, logs, or a provider request.
+pub fn contains_sensitive_state_for_provider(kind: ProviderKind, body: &Value) -> bool {
+    body.get(conversation_key(kind))
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(sensitive_conversation_item))
+}
+
+/// Provider-agnostic convenience wrapper for callers that do not have an
+/// endpoint kind. It recognizes only the three supported transcript keys and
+/// never falls back to walking arbitrary request metadata.
 pub fn contains_sensitive_state(value: &Value) -> bool {
-    fn normalize_key(key: &str) -> String {
-        key.chars()
-            .filter(|character| character.is_ascii_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect()
+    [
+        ProviderKind::OpenAiResponses,
+        ProviderKind::OpenAiChat,
+        ProviderKind::AnthropicMessages,
+    ]
+    .into_iter()
+    .any(|kind| contains_sensitive_state_for_provider(kind, value))
+}
+
+fn normalize_sensitive_key(key: &str) -> String {
+    key.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn sensitive_key(key: &str) -> bool {
+    let key = normalize_sensitive_key(key);
+    const EXACT: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "credential",
+        "credentials",
+        "apikey",
+        "accesskey",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "authtoken",
+        "apitoken",
+        "bearertoken",
+        "sessiontoken",
+        "oauthtoken",
+        "privatekey",
+        "sshkey",
+        "username",
+    ];
+    EXACT.iter().any(|term| key == *term || key.ends_with(term))
+        || key == "token"
+        || key.ends_with("token")
+}
+
+fn sensitive_text(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "credential",
+        "username",
+        "api key",
+        "api_key",
+        "access token",
+        "access_token",
+        "refresh token",
+        "refresh_token",
+        "client secret",
+        "client_secret",
+        "private key",
+        "private_key",
+    ];
+
+    for marker in MARKERS {
+        let mut search_from = 0;
+        while let Some(found) = text[search_from..].find(marker) {
+            let start = search_from + found;
+            let end = start + marker.len();
+            let rest = text[end..].trim_start();
+            for prefix in [":", "=", " is ", " was ", " -> "] {
+                if let Some(value) = rest.strip_prefix(prefix) {
+                    if has_value_fragment(value) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+            search_from = end;
+            if search_from >= text.len() {
+                break;
+            }
+        }
     }
 
-    fn sensitive_key(key: &str) -> bool {
-        let key = normalize_key(key);
-        const EXACT: &[&str] = &[
-            "password",
-            "passwd",
-            "passphrase",
-            "secret",
-            "credential",
-            "credentials",
-            "apikey",
-            "accesskey",
-            "accesstoken",
-            "refreshtoken",
-            "idtoken",
-            "authtoken",
-            "apitoken",
-            "bearertoken",
-            "sessiontoken",
-            "oauthtoken",
-            "privatekey",
-            "sshkey",
-            "username",
-        ];
-        EXACT.iter().any(|term| key == *term || key.contains(term))
-            || key == "token"
-            || key.ends_with("token")
-    }
+    // A bare bearer credential is meaningful only when an actual token value
+    // follows it. "Use the bearer token" is an instruction, not a secret.
+    text.find("bearer ")
+        .and_then(|start| text.get(start + "bearer ".len()..))
+        .is_some_and(has_value_fragment)
+        || text
+            .find("authorization:")
+            .and_then(|start| text.get(start + "authorization:".len()..))
+            .is_some_and(|rest| {
+                let rest = rest.trim_start();
+                rest.strip_prefix("bearer ").is_some_and(has_value_fragment)
+                    || has_value_fragment(rest)
+            })
+}
 
-    fn sensitive_text(text: &str) -> bool {
-        let text = text.to_ascii_lowercase();
-        [
-            "password",
-            "passwd",
-            "passphrase",
-            "secret",
-            "credential",
-            "username",
-            "api key",
-            "api_key",
-            "access token",
-            "access_token",
-            "refresh token",
-            "refresh_token",
-            "client secret",
-            "client_secret",
-            "private key",
-            "private_key",
-            "bearer ",
-            "authorization:",
-        ]
-        .iter()
-        .any(|marker| text.contains(marker))
-    }
+fn has_value_fragment(value: &str) -> bool {
+    let value = value
+        .trim()
+        .trim_matches(|character: char| {
+            character.is_ascii_punctuation() && !matches!(character, '_' | '-' | '+')
+        })
+        .trim();
+    let first = value.split_whitespace().next().unwrap_or_default();
+    !first.is_empty()
+        && !matches!(
+            first,
+            "token"
+                | "secret"
+                | "credential"
+                | "credentials"
+                | "value"
+                | "here"
+                | "required"
+                | "optional"
+                | "provided"
+                | "missing"
+                | "unset"
+                | "unknown"
+                | "redacted"
+                | "placeholder"
+                | "..."
+        )
+}
 
+fn known_conversational_field(key: &str) -> bool {
+    matches!(
+        normalize_sensitive_key(key).as_str(),
+        "content"
+            | "text"
+            | "input"
+            | "output"
+            | "arguments"
+            | "toolcalls"
+            | "toolcall"
+            | "functioncall"
+            | "function"
+            | "tooluse"
+            | "toolresult"
+            | "message"
+            | "messages"
+    )
+}
+
+fn looks_like_json_schema(object: &Map<String, Value>) -> bool {
+    object.contains_key("properties")
+        && (object.contains_key("type")
+            || object.contains_key("required")
+            || object.contains_key("additionalProperties"))
+}
+
+fn has_secret_value(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::Array(values) => values.iter().any(has_secret_value),
+        Value::Object(object) => object.values().any(has_secret_value),
+        Value::Null => false,
+    }
+}
+
+fn sensitive_payload(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            // A schema can be included in a transcript as documentation. Its
+            // property names are not live arguments and must not trigger the
+            // gate. Explicit examples/defaults remain data and are checked.
+            if looks_like_json_schema(object) {
+                return ["example", "examples", "default", "const"]
+                    .iter()
+                    .filter_map(|key| object.get(*key))
+                    .any(sensitive_payload);
+            }
+            object.iter().any(|(key, value)| {
+                (sensitive_key(key) && has_secret_value(value)) || sensitive_payload(value)
+            })
+        }
+        Value::Array(values) => values.iter().any(sensitive_payload),
+        Value::String(text) => {
+            sensitive_text(text)
+                || serde_json::from_str::<Value>(text)
+                    .ok()
+                    .is_some_and(|parsed| sensitive_payload(&parsed))
+        }
+        Value::Bool(_) | Value::Number(_) | Value::Null => false,
+    }
+}
+
+fn sensitive_conversation_item(value: &Value) -> bool {
     match value {
         Value::Object(object) => object
             .iter()
-            .any(|(key, value)| sensitive_key(key) || contains_sensitive_state(value)),
-        Value::Array(values) => values.iter().any(contains_sensitive_state),
+            .filter(|(key, _)| known_conversational_field(key))
+            .any(|(_, value)| sensitive_payload(value)),
+        Value::Array(values) => values.iter().any(sensitive_conversation_item),
         Value::String(text) => sensitive_text(text),
         Value::Bool(_) | Value::Number(_) | Value::Null => false,
     }
@@ -628,8 +771,8 @@ pub(crate) fn explicit_header(h: &HeaderMap) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        contains_sensitive_state, model_profile, request_extends_checkpoint, source_lineage,
-        ttl_seconds,
+        contains_sensitive_state_for_provider, model_profile, request_extends_checkpoint,
+        source_lineage, ttl_seconds,
     };
     use crate::{
         model::{ProviderKind, RequestFacts},
@@ -799,11 +942,14 @@ mod tests {
     }
 
     #[test]
-    fn sensitivity_scan_rejects_credential_bearing_tool_schemas() {
-        assert!(contains_sensitive_state(&json!({
+    fn sensitivity_scan_ignores_inert_declarations_and_instructions() {
+        let schema = json!({
+            "model": "gpt-5.6-terra",
+            "instructions": "The password field is required by the API.",
             "tools": [{
                 "type": "function",
                 "name": "create_ticket",
+                "description": "Accept a username and password.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -812,28 +958,78 @@ mod tests {
                     }
                 }
             }]
-        })));
-        assert!(contains_sensitive_state(&json!({
-            "messages": [{"role": "user", "content": "use the bearer token"}]
-        })));
+        });
+        assert!(!contains_sensitive_state_for_provider(
+            ProviderKind::OpenAiResponses,
+            &schema
+        ));
+        assert!(!contains_sensitive_state_for_provider(
+            ProviderKind::OpenAiChat,
+            &json!({
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "login", "parameters": {
+                        "type": "object",
+                        "properties": {"password": {"type": "string"}}
+                    }}
+                }],
+                "messages": [{"role": "user", "content": "How do password fields work?"}]
+            })
+        ));
+        assert!(!contains_sensitive_state_for_provider(
+            ProviderKind::AnthropicMessages,
+            &json!({
+                "system": "Never expose a client secret.",
+                "tools": [{"name": "login", "input_schema": {
+                    "type": "object",
+                    "properties": {"client_secret": {"type": "string"}}
+                }}],
+                "messages": [{"role": "user", "content": "Please explain login."}]
+            })
+        ));
     }
 
     #[test]
-    fn sensitivity_scan_keeps_normal_tool_schema_and_controls_eligible() {
-        assert!(!contains_sensitive_state(&json!({
-            "model": "gpt-5.6-terra",
-            "max_tokens": 1024,
-            "tools": [{
-                "type": "function",
-                "name": "create_ticket",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string"},
-                        "priority": {"type": "integer"}
-                    }
-                }
-            }]
-        })));
+    fn sensitivity_scan_detects_messages_and_tool_payloads_for_all_protocols() {
+        assert!(contains_sensitive_state_for_provider(
+            ProviderKind::OpenAiResponses,
+            &json!({
+                "input": [
+                    {"type": "message", "role": "user", "content": [{
+                        "type": "input_text", "text": "username is user123"
+                    }]},
+                    {"type": "function_call", "arguments": "{\"password\":\"12345\"}"},
+                    {"type": "function_call_output", "output": "{\"access_token\":\"tok_live\"}"}
+                ]
+            })
+        ));
+        assert!(contains_sensitive_state_for_provider(
+            ProviderKind::OpenAiChat,
+            &json!({
+                "messages": [
+                    {"role": "user", "content": "password=12345"},
+                    {"role": "assistant", "tool_calls": [{
+                        "type": "function",
+                        "function": {"name": "login", "arguments": "{\"api_key\":\"key_live\"}"}
+                    }]},
+                    {"role": "tool", "content": "{\"refresh_token\":\"refresh_live\"}"}
+                ]
+            })
+        ));
+        assert!(contains_sensitive_state_for_provider(
+            ProviderKind::AnthropicMessages,
+            &json!({
+                "messages": [{
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "name": "login", "input": {
+                            "username": "user123",
+                            "password": "12345"
+                        }},
+                        {"type": "tool_result", "content": "{\"session_token\":\"sess_live\"}"}
+                    ]
+                }]
+            })
+        ));
     }
 }

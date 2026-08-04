@@ -3061,7 +3061,7 @@ fn native_tool_items_survive_provider_rewrites() {
 }
 
 #[tokio::test]
-async fn adaptive_sensitive_tool_schemas_skip_compaction_for_openai_and_anthropic() {
+async fn adaptive_inert_tool_schemas_do_not_skip_compaction_for_openai_and_anthropic() {
     let openai_body = serde_json::to_vec(&serde_json::json!({
         "model": "gpt-5.6-terra",
         "store": false,
@@ -3104,7 +3104,7 @@ async fn adaptive_sensitive_tool_schemas_skip_compaction_for_openai_and_anthropi
     assert_eq!(response.status(), StatusCode::OK);
     let _ = response.bytes().await.unwrap();
     eventually_seen(&upstream, 1).await;
-    eventually_events(&openai_store, 2).await;
+    eventually_events(&openai_store, 1).await;
     checkpoint_never_activates_within(
         &sessions,
         &upstream,
@@ -3114,7 +3114,7 @@ async fn adaptive_sensitive_tool_schemas_skip_compaction_for_openai_and_anthropi
     .await;
     assert_eq!(upstream.seen.lock().await[0], openai_body);
     assert!(
-        openai_store
+        !openai_store
             .stats(StatsFilter::default())
             .unwrap()
             .background_outcomes
@@ -3165,10 +3165,10 @@ async fn adaptive_sensitive_tool_schemas_skip_compaction_for_openai_and_anthropi
     assert_eq!(response.status(), StatusCode::OK);
     let _ = response.bytes().await.unwrap();
     eventually_seen(&upstream, 1).await;
-    eventually_events(&anthropic_store, 2).await;
+    eventually_events(&anthropic_store, 1).await;
     assert_eq!(upstream.seen.lock().await[0], anthropic_body);
     assert!(
-        anthropic_store
+        !anthropic_store
             .stats(StatsFilter::default())
             .unwrap()
             .background_outcomes

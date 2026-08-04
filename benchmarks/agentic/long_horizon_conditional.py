@@ -36,6 +36,12 @@ MAX_PAIRED_ATTEMPTS = 3
 SAFE_BLOCKS = ("safe-01", "safe-02", "safe-03", "safe-04")
 SENSITIVE_BLOCKS = ("sensitive-01", "sensitive-02")
 SENSITIVE_SKIP = "sensitive_state_skip"
+# A conditional campaign may stop before its registered six-block schedule
+# only after a block has exhausted its registered retry budget or has an
+# explicit non-retryable failure.  Keep this distinct from the normal
+# provisional decision so a partial artifact can never be mistaken for a
+# campaign that is still running.
+TERMINAL_UNRETRYABLE_DECISION = "INCONCLUSIVE_UNRETRYABLE_BLOCK"
 
 
 def _sha256(path: Path) -> str:
@@ -491,6 +497,50 @@ def pair_retry_eligibility(attempt: Any) -> dict[str, Any]:
     }
 
 
+def _attempts_for_block(block: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return persisted pair attempts without treating an unstarted block as failed."""
+
+    attempts = block.get("attempts")
+    if isinstance(attempts, list):
+        return [item for item in attempts if isinstance(item, dict)]
+    # The analysis fixtures and legacy single-attempt artifacts store the pair
+    # directly on the block wrapper.  A block with neither shape is simply not
+    # started yet, rather than an unretryable failure.
+    if isinstance(block.get("arms"), dict):
+        return [block]
+    return []
+
+
+def _unretryable_block_reason(block: dict[str, Any]) -> str | None:
+    """Return a terminal reason when a present block cannot be retried.
+
+    ``_execute_block`` performs all eligible replacements itself, so a returned
+    incomplete wrapper is terminal for the outer schedule.  The attempt-count
+    check also protects analysis of an artifact that stopped exactly at the
+    registered retry limit while still reporting an eligible provider error.
+    """
+
+    persisted = block.get("attempts")
+    if isinstance(persisted, list) and any(not isinstance(item, dict) for item in persisted):
+        return "attempt list contains a non-object entry"
+    attempts = _attempts_for_block(block)
+    if not attempts:
+        status = block.get("status")
+        if status is not None and status != "complete_pair":
+            return f"block ended with status {status!r} and no complete pair"
+        return None
+    latest = attempts[-1]
+    retry = latest.get("retry_eligibility")
+    if not isinstance(retry, dict):
+        retry = pair_retry_eligibility(latest)
+    if len(attempts) >= MAX_PAIRED_ATTEMPTS:
+        return f"retry budget exhausted after {len(attempts)} paired attempts"
+    if retry.get("eligible") is not True:
+        reason = retry.get("reason")
+        return str(reason) if isinstance(reason, str) and reason else "pair is not retryable"
+    return None
+
+
 def _select_attempt(block: dict[str, Any], expected: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
     attempts = block.get("attempts")
     if not isinstance(attempts, list):
@@ -534,6 +584,7 @@ def analyze(records: Any, prereg: dict[str, Any] | None = None, *, source_lock: 
     seen: set[str] = set()
     details: list[dict[str, Any]] = []
     errors: list[str] = []
+    terminal_blocks: list[tuple[str, str]] = []
     for block in values:
         if not isinstance(block, dict):
             errors.append("campaign block is not an object")
@@ -550,11 +601,18 @@ def analyze(records: Any, prereg: dict[str, Any] | None = None, *, source_lock: 
         errors.extend(selection_errors)
         if selected is None:
             errors.append(f"{block_id}: no complete paired attempt selected")
+            reason = _unretryable_block_reason(block)
+            if reason is not None:
+                terminal_blocks.append((block_id, reason))
             continue
         detail, pair_errors = _pair_details(selected, schedule[block_id])
         errors.extend(pair_errors)
         if detail is not None and not pair_errors:
             details.append(detail)
+        else:
+            reason = _unretryable_block_reason(block)
+            if reason is not None:
+                terminal_blocks.append((block_id, reason))
     missing = [block_id for block_id in schedule if block_id not in seen]
     errors.extend(f"{block_id}: block is missing" for block_id in missing)
     details.sort(key=lambda item: list(schedule).index(item["block_id"]))
@@ -593,11 +651,15 @@ def analyze(records: Any, prereg: dict[str, Any] | None = None, *, source_lock: 
     )
     all_safe_compaction = len(safe_details) == len(SAFE_BLOCKS) and all(item["safe_savings"] for item in safe_details)
     complete = len(seen) == MAX_BLOCKS and not missing and not errors and len(details) == MAX_BLOCKS
-    decision = "INCONCLUSIVE_CONTINUE_TO_6" if len(seen) < MAX_BLOCKS else (
+    terminal_block_id = terminal_blocks[0][0] if terminal_blocks else None
+    terminal_reason = terminal_blocks[0][1] if terminal_blocks else None
+    decision = TERMINAL_UNRETRYABLE_DECISION if terminal_blocks else (
+        "INCONCLUSIVE_CONTINUE_TO_6" if len(seen) < MAX_BLOCKS else (
         "INCONCLUSIVE_INCOMPLETE_PAIRS" if not complete else (
             "SUPPORTED_CONDITIONAL_COMPACTION"
             if all_pairs_quality and all_safe_compaction and all_sensitive_guard and aggregate_no_worse and safe_savings
             else "NOT_SUPPORTED_CONDITIONAL_COMPACTION"
+        )
         )
     )
     return {
@@ -615,6 +677,9 @@ def analyze(records: Any, prereg: dict[str, Any] | None = None, *, source_lock: 
         "all_sensitive_pairs_abstained": all_sensitive_guard,
         "aggregate_no_worse": aggregate_no_worse,
         "safe_positive_savings": safe_savings,
+        "execution_halted": bool(terminal_blocks),
+        "terminal_block_id": terminal_block_id,
+        "terminal_reason": terminal_reason,
         "decision": decision,
     }
 
@@ -824,6 +889,14 @@ def execute(run_id: str) -> dict[str, Any]:
             output / "aggregate.partial.json",
             {**aggregate_metadata, **analyze(blocks, prereg, source_lock=source_lock)},
         )
+        # A block that did not produce a complete paired attempt is terminal
+        # for this registered campaign once ``_execute_block`` returns.  That
+        # helper already consumes every eligible replacement, so launching a
+        # later block would turn a failed experiment into an unregistered
+        # cherry-pick.  The partial aggregate above remains the durable proof
+        # of exactly where execution stopped.
+        if result.get("status") != "complete_pair":
+            break
     aggregate = {
         "run_id": run_id,
         "preregistration_sha256": _sha256(PREREG),

@@ -6,7 +6,9 @@ use crate::{
     },
     config::{CompactionPolicy, Config},
     model::{Checkpoint, RequestFacts, Usage},
-    provider::{NativeCompactionRequest, adapter, contains_sensitive_state, kind_for_path},
+    provider::{
+        NativeCompactionRequest, adapter, contains_sensitive_state_for_provider, kind_for_path,
+    },
     scheduler::Scheduler,
     sessions::{CacheObservation, SessionRegistry},
     store::{CheckpointRecoveryRequest, Store, metrics::MetricEvent},
@@ -226,7 +228,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
     let sensitive_state = matches!(state.config.compaction_policy, CompactionPolicy::Adaptive)
-        && contains_sensitive_state(&json);
+        && contains_sensitive_state_for_provider(facts.provider, &json);
     let configured_ttl = if matches!(
         facts.provider,
         crate::model::ProviderKind::AnthropicMessages
