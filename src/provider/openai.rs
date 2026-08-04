@@ -543,9 +543,16 @@ impl ProviderAdapter for OpenAi {
             "type": "compaction",
             "compact_threshold": threshold
         }]);
+        // The ChatGPT OAuth Responses-lite backend rejects server-side
+        // compaction negotiation.  Remove only this backend selector when we
+        // explicitly inject the native Responses compaction contract.  The
+        // caller's configured/unsupported requests return before this point,
+        // so their forwarded headers remain byte-for-byte untouched.
+        let mut forwarded_headers = headers.clone();
+        forwarded_headers.remove("x-openai-internal-codex-responses-lite");
         Ok(NativeCompactionRequest::Injected {
             body,
-            headers: headers.clone(),
+            headers: forwarded_headers,
         })
     }
     fn native_compaction_observed(&self, body: &Value) -> bool {
@@ -722,6 +729,91 @@ mod tests {
             .unwrap(),
             NativeCompactionRequest::Unsupported
         );
+    }
+
+    #[test]
+    fn responses_native_compaction_drops_only_codex_responses_lite_header_when_injected() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let request = json!({
+            "model":"gpt-5.6-terra",
+            "input":[{"role":"user","content":"history"}]
+        });
+        let facts = adapter.inspect_request(&request, &headers()).unwrap();
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(
+            "x-openai-internal-codex-responses-lite",
+            HeaderValue::from_static("1"),
+        );
+        request_headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer opaque-test-token"),
+        );
+        request_headers.insert("x-request-trace", HeaderValue::from_static("trace-1"));
+        let NativeCompactionRequest::Injected {
+            headers: forwarded, ..
+        } = adapter
+            .prepare_native_compaction(&facts, &request_headers)
+            .unwrap()
+        else {
+            panic!("Responses should support native compaction");
+        };
+        assert!(!forwarded.contains_key("x-openai-internal-codex-responses-lite"));
+        assert_eq!(
+            forwarded.get("authorization"),
+            request_headers.get("authorization")
+        );
+        assert_eq!(
+            forwarded.get("x-request-trace"),
+            request_headers.get("x-request-trace")
+        );
+    }
+
+    #[test]
+    fn responses_native_compaction_preserves_headers_when_not_injected() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(
+            "x-openai-internal-codex-responses-lite",
+            HeaderValue::from_static("1"),
+        );
+        request_headers.insert("x-request-trace", HeaderValue::from_static("trace-2"));
+        let original_headers = request_headers.clone();
+
+        let caller = json!({
+            "model":"gpt-5.6-terra",
+            "input":[],
+            "context_management":{"mode":"caller-owned"}
+        });
+        let caller_facts = adapter.inspect_request(&caller, &headers()).unwrap();
+        assert_eq!(
+            adapter
+                .prepare_native_compaction(&caller_facts, &request_headers)
+                .unwrap(),
+            NativeCompactionRequest::CallerConfigured
+        );
+        assert_eq!(request_headers, original_headers);
+
+        let chat = OpenAi {
+            chat: true,
+            allow_prompt_cache_key: false,
+        };
+        let unsupported = json!({
+            "model":"gpt-5.6-terra",
+            "messages":[{"role":"user","content":"history"}]
+        });
+        let unsupported_facts = chat.inspect_request(&unsupported, &headers()).unwrap();
+        assert_eq!(
+            chat.prepare_native_compaction(&unsupported_facts, &request_headers)
+                .unwrap(),
+            NativeCompactionRequest::Unsupported
+        );
+        assert_eq!(request_headers, original_headers);
     }
 
     #[test]
