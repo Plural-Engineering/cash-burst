@@ -229,6 +229,16 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     };
     let sensitive_state = matches!(state.config.compaction_policy, CompactionPolicy::Adaptive)
         && contains_sensitive_state_for_provider(facts.provider, &json);
+    if sensitive_state {
+        // Set the synchronous admission intent immediately after classifying
+        // the body and before any scheduler cancellation, persistence, or
+        // session await. A concurrently waking checkpoint must see this gate
+        // before it can reserve a provider attempt; the body itself is never
+        // retained in the intent.
+        state
+            .sessions
+            .mark_sensitive_intent(&facts.session_id, facts.provider, &facts.model);
+    }
     let configured_ttl = if matches!(
         facts.provider,
         crate::model::ProviderKind::AnthropicMessages
@@ -682,7 +692,11 @@ async fn checkpoint_once(
     let Some((facts, headers)) = state.sessions.idle_snapshot(&id, generation).await else {
         return;
     };
-    if state.sessions.sensitive_state(&id, generation).await {
+    if state.sessions.sensitive_state(&id, generation).await
+        || state
+            .sessions
+            .sensitive_intent(&id, facts.provider, &facts.model)
+    {
         // The admission metric is recorded when the sensitive foreground
         // request begins.  Do not make a provider call or emit a second row
         // while the scheduler observes this blocked generation.
@@ -804,10 +818,21 @@ async fn checkpoint_once(
         record_background(&state, &facts, "checkpoint", "transport_error", None).await;
         return;
     };
+    // Re-check session sensitivity after all bounded local admission work.
+    // The synchronous intent is checked atomically with permit acceptance
+    // below, closing the causal ordering window between the initial idle
+    // check and the provider-facing attempt.
+    if state.sessions.sensitive_state(&id, generation).await {
+        let _ = lease.finish(None).await;
+        return;
+    }
     // The scheduler may still cancel admission work up to this exact point.
     // Once accepted, the callback must drain to one terminal metric instead
     // of being aborted by foreground ingress or shutdown cancellation.
-    if !permit.accept() {
+    if !state
+        .sessions
+        .admit_checkpoint(&id, facts.provider, &facts.model, || permit.accept())
+    {
         let _ = lease.finish(None).await;
         return;
     }

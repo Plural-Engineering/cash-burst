@@ -1095,6 +1095,61 @@ async fn foreground_cancels_idle_checkpoint_before_provider_work_starts() {
 }
 
 #[tokio::test]
+async fn sensitive_ingress_marks_gate_before_idle_checkpoint_admission() {
+    let store = Store::memory_with_key([94; 32]);
+    let (proxy, upstream, sessions) = pipeline_with(
+        short_ttl_config(),
+        store.clone(),
+        vec![Fixture {
+            status: StatusCode::OK,
+            headers: vec![],
+            chunks: vec![
+                br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec(),
+            ],
+            delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let mut sensitive =
+        serde_json::from_slice::<serde_json::Value>(&long_responses_request()).unwrap();
+    sensitive["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role":"user","content":"password=live-secret"}));
+    let sensitive = serde_json::to_vec(&sensitive).unwrap();
+
+    let response = post(&proxy, "/v1/responses", "sensitive-ordering", sensitive).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.unwrap();
+    eventually_events(&store, 2).await;
+    // The sensitive intent is installed before scheduler cancellation and
+    // remains sticky for the provider/model lineage.  No standalone provider
+    // call or durable checkpoint may appear after the idle boundary.
+    checkpoint_never_activates_within(
+        &sessions,
+        &upstream,
+        "sensitive-ordering",
+        Duration::from_millis(1_500),
+    )
+    .await;
+    let paths = upstream.paths.lock().await.clone();
+    assert_eq!(paths, vec!["/v1/responses".to_owned()]);
+    let report = store.stats(StatsFilter::default()).unwrap();
+    assert!(report.background_outcomes.iter().any(|outcome| {
+        outcome.event_kind == "checkpoint" && outcome.outcome == "sensitive_state_skip"
+    }));
+    assert_eq!(
+        report
+            .checkpoint_outcomes
+            .iter()
+            .map(|outcome| outcome.event_count)
+            .sum::<usize>(),
+        1,
+        "the fail-closed sensitive skip is one zero-charge terminal metric"
+    );
+}
+
+#[tokio::test]
 async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground_request() {
     let store = Store::memory_with_key([118; 32]);
     let (proxy, upstream, _sessions) = pipeline_with(

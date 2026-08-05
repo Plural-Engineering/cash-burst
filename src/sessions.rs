@@ -1,5 +1,5 @@
 //! Per-session serialization and volatile state.  No transcript or auth escapes this module.
-use crate::model::{ActiveCheckpoint, RequestFacts, SourceLineage, Usage};
+use crate::model::{ActiveCheckpoint, ProviderKind, RequestFacts, SourceLineage, Usage};
 use http::HeaderMap;
 use std::{
     collections::HashMap,
@@ -14,6 +14,12 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 #[derive(Clone)]
 pub struct SessionRegistry {
     sessions: Arc<Mutex<HashMap<String, Arc<AsyncMutex<Session>>>>>,
+    /// Synchronous admission intent set by the proxy as soon as it has
+    /// classified a foreground payload as sensitive.  The scheduler checks
+    /// this map before any standalone provider attempt, so a callback cannot
+    /// pass an async state check and then issue `/responses/compact` while
+    /// sensitive ingress is being admitted.
+    sensitive_intents: Arc<Mutex<HashMap<String, Vec<(ProviderKind, String)>>>>,
     max_sessions: usize,
     max_session_bytes: usize,
     clock: Arc<AtomicU64>,
@@ -119,6 +125,7 @@ impl SessionRegistry {
             .ok_or("session memory bound overflows")?;
         Ok(Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            sensitive_intents: Arc::new(Mutex::new(HashMap::new())),
             max_sessions,
             max_session_bytes,
             clock: Arc::new(AtomicU64::new(1)),
@@ -152,6 +159,11 @@ impl SessionRegistry {
         if retained_bytes(&facts, &headers)? > self.max_session_bytes {
             return Err("session state exceeds configured memory limit".into());
         }
+        // Intent entries are identity-scoped.  Keep an older provider/model
+        // marker until its idle callback has drained: clearing it here would
+        // open a race in which a callback for the old sensitive lineage could
+        // reserve a checkpoint while this request switches identities.
+        let intent_sensitive = self.sensitive_intent(&id, facts.provider, &facts.model);
         let cell = {
             let mut sessions = self
                 .sessions
@@ -169,6 +181,9 @@ impl SessionRegistry {
                     .map(|(candidate, _)| candidate);
                 if let Some(evict) = evict {
                     sessions.remove(&evict);
+                    if let Ok(mut intents) = self.sensitive_intents.lock() {
+                        intents.remove(&evict);
+                    }
                 } else {
                     return Err("session registry capacity exhausted".into());
                 }
@@ -208,6 +223,10 @@ impl SessionRegistry {
             guard.background_compaction_lineage = None;
             guard.sensitive_state = false;
         }
+        // Sensitivity is sticky for one provider/model lineage.  Once a
+        // credential-bearing transcript item has entered a session, later
+        // turns cannot silently re-enable compaction from the same id.
+        let sensitive_state = sensitive_state || intent_sensitive || guard.sensitive_state;
         guard.sensitive_state = sensitive_state;
         let mut checkpoint_invalidated = false;
         if sensitive_state {
@@ -341,6 +360,67 @@ impl SessionRegistry {
         };
         let state = cell.lock().await;
         state.generation == generation && state.sensitive_state
+    }
+
+    /// Mark sensitive admission before any scheduler cancellation or store
+    /// await.  This is intentionally synchronous: the proxy has already
+    /// classified the exact request body, and the scheduler must observe the
+    /// gate even if it is concurrently between local admission checks.
+    pub fn mark_sensitive_intent(&self, id: &str, provider: ProviderKind, model: &str) {
+        if let Ok(mut intents) = self.sensitive_intents.lock() {
+            let identities = intents.entry(id.to_owned()).or_default();
+            if !identities.iter().any(|(intent_provider, intent_model)| {
+                *intent_provider == provider && intent_model == model
+            }) {
+                identities.push((provider, model.to_owned()));
+            }
+        }
+    }
+
+    /// Returns whether a sensitive admission intent exists for this exact
+    /// provider/model identity.  Only hash-free routing metadata is retained;
+    /// no prompt content is copied into the intent map.
+    pub fn sensitive_intent(&self, id: &str, provider: ProviderKind, model: &str) -> bool {
+        match self.sensitive_intents.lock() {
+            Ok(intents) => intents.get(id).is_some_and(|identities| {
+                identities.iter().any(|(intent_provider, intent_model)| {
+                    *intent_provider == provider && intent_model == model
+                })
+            }),
+            // A poisoned admission map is not safe to treat as empty: the
+            // scheduler must fail closed until the registry is replaced.
+            Err(_) => true,
+        }
+    }
+
+    /// Atomically checks the synchronous sensitivity intent and accepts a
+    /// scheduler permit while holding the same admission lock used by
+    /// [`Self::mark_sensitive_intent`].  This gives foreground ingress and
+    /// standalone checkpoint admission a linearization point: whichever one
+    /// acquires the lock first wins, and a sensitive mark cannot land between
+    /// the final check and `TaskPermit::accept`.
+    pub fn admit_checkpoint<F>(
+        &self,
+        id: &str,
+        provider: ProviderKind,
+        model: &str,
+        accept: F,
+    ) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        let intents = match self.sensitive_intents.lock() {
+            Ok(intents) => intents,
+            Err(_) => return false,
+        };
+        if intents.get(id).is_some_and(|identities| {
+            identities.iter().any(|(intent_provider, intent_model)| {
+                *intent_provider == provider && intent_model == model
+            })
+        }) {
+            return false;
+        }
+        accept()
     }
 
     pub async fn idle_at(&self, id: &str, generation: u64) -> bool {
@@ -484,7 +564,16 @@ impl SessionRegistry {
     pub async fn reserve_activation(&self, id: &str, generation: u64) -> Option<ActivationLease> {
         let cell = self.sessions.lock().ok()?.get(id)?.clone();
         let mut state = cell.lock().await;
-        if state.generation != generation || state.active || state.activation_lease.is_some() {
+        let sensitive_identity = state
+            .facts
+            .as_ref()
+            .is_some_and(|facts| self.sensitive_intent(id, facts.provider, &facts.model));
+        if state.generation != generation
+            || state.active
+            || state.activation_lease.is_some()
+            || state.sensitive_state
+            || sensitive_identity
+        {
             return None;
         }
         let facts = state.facts.clone()?;
@@ -1082,6 +1171,45 @@ mod tests {
         );
         let generation = guard.complete().generation;
         assert!(sessions.sensitive_state("sensitive", generation).await);
+    }
+
+    #[tokio::test]
+    async fn sensitive_intent_blocks_background_reservation_and_stays_sticky() {
+        let sessions = SessionRegistry::default();
+        let mut guard = sessions
+            .begin("intent".into(), admission_facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        let generation = guard.generation();
+        guard.complete();
+
+        sessions.mark_sensitive_intent("intent", ProviderKind::OpenAiResponses, "gpt-5.6-terra");
+        assert!(sessions.sensitive_intent(
+            "intent",
+            ProviderKind::OpenAiResponses,
+            "gpt-5.6-terra"
+        ));
+        assert!(
+            sessions
+                .reserve_activation("intent", generation)
+                .await
+                .is_none()
+        );
+        assert!(!sessions.admit_checkpoint(
+            "intent",
+            ProviderKind::OpenAiResponses,
+            "gpt-5.6-terra",
+            || panic!("sensitive admission must not accept a checkpoint permit")
+        ));
+
+        let guard = sessions
+            .begin("intent".into(), admission_facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        assert!(guard.sensitive_state());
+        let next_generation = guard.generation();
+        guard.complete();
+        assert!(sessions.sensitive_state("intent", next_generation).await);
     }
 
     #[tokio::test]
