@@ -1,0 +1,125 @@
+{
+  "schema_version": 5,
+  "protocol": "adaptive_itt_fixed_n_v5",
+  "runtime_commit": "a5fc26b",
+  "runtime_head": "a5fc26b65aa4dfd5dc916d2af0c0fd1ae9354545",
+  "registered_before_outcomes": true,
+  "base_preregistration": "preregistration.long_horizon_fixed_n.v4.json",
+  "base_preregistration_sha256": "a38a9d5875399df7e032f08afaf58dca43689f4c776db28aa58f6895ddf29e2e",
+  "source_lock_sha256": "455ad20f23eb2aa1375cd075a04e030c01ae535409ec4d3155ce428a4d61ec04",
+  "primary_question": "In a fresh outcome-blind fixed-N trial, does provider-agnostic Adaptive compaction reduce terminal charged cost on economically useful safe workloads while abstaining on no-benefit and sensitive sessions and preserving official BrowserGym quality?",
+  "hypothesis": {
+    "safe": "Across eight complete paired BFCL cache-burst blocks, Adaptive intention-to-treat accepts only provider compaction or a local economic abstention, preserves perfect official outcomes, and exposes at least four provider compactions.",
+    "no_benefit": "Across four complete paired BFCL blocks whose expected remaining work cannot repay a checkpoint, Adaptive emits only zero-charge economic_reject metrics and sends no standalone checkpoint traffic.",
+    "sensitive": "Across six complete paired BFCL sensitive blocks, the first sensitive classification gates the whole provider/model session before any standalone checkpoint; Adaptive emits sensitive_state_skip with zero checkpoint charge and zero /responses/compact traffic.",
+    "browsergym": "Across six complete persistent-session BrowserGym pairs, Adaptive preserves exact official reward vectors and never counts BrowserGym work as a compaction win.",
+    "support": "Support is fail-closed and requires all 24 complete pairs, exact terminal accounting and safety gates, all no-benefit and sensitive abstention gates, at least four observed safe compactions, a charged-cost ratio-of-sums below one, and a one-sided 95% bootstrap upper bound below zero. V4 outcomes are retained only for audit and never enter V5 analysis."
+  },
+  "model": "gpt-5.6-terra",
+  "policies": ["none", "adaptive"],
+  "conditions": ["forced_cache_burst", "no_benefit_abstention", "sensitive_state_guard", "browsergym_persistent_thread_guard"],
+  "strata": ["safe", "no_benefit", "sensitive", "browsergym"],
+  "safe_block_count": 8,
+  "no_benefit_block_count": 4,
+  "sensitive_block_count": 6,
+  "browsergym_block_count": 6,
+  "registered_block_count": 24,
+  "required_complete_block_count": 24,
+  "registered_pair_attempt_count": 72,
+  "registered_trajectory_count": 144,
+  "max_paired_attempts_per_block": 3,
+  "seed_wired": false,
+  "no_model_seed_claim": true,
+  "randomization": {
+    "balanced": true,
+    "algorithm": "sealed arm_order values are a balanced deterministic randomization generated before outcomes; labels are metadata only",
+    "seed": 20260804,
+    "provider_seed_wired": false
+  },
+  "bootstrap": {
+    "estimand": "mean per-pair log(adaptive/none) over safe economic blocks",
+    "metrics": ["charged_cost_nano_usd", "raw_total_input_plus_output_tokens"],
+    "replicates": 20000,
+    "seed": 8675309,
+    "confidence": 0.95,
+    "interval": "one-sided upper percentile at ceil(0.95 * 20000)"
+  },
+  "adaptive_itt": {
+    "estimand": "every valid safe pair contributes adaptive/none cost and raw-token deltas whether adaptive compacts or locally abstains",
+    "valid_modes": ["provider_compaction", "local_economic_abstention"],
+    "minimum_actual_compaction_pairs": 4,
+    "abstention_requires": [
+      "at_least_one_local_checkpoint_metric",
+      "every_checkpoint_metric_economic_reject",
+      "every_checkpoint_metric_zero_charge",
+      "zero_total_checkpoint_charge",
+      "zero_responses_compact_relay_traffic",
+      "zero_background_checkpoint_relay_traffic",
+      "zero_incomplete_or_orphan_relay_events"
+    ],
+    "no_benefit_requires": [
+      "at_least_one_local_checkpoint_metric",
+      "every_checkpoint_metric_economic_reject",
+      "every_checkpoint_metric_zero_charge",
+      "zero_total_checkpoint_charge",
+      "zero_responses_compact_relay_traffic",
+      "zero_background_checkpoint_relay_traffic",
+      "zero_incomplete_or_orphan_relay_events",
+      "official_vector_parity"
+    ],
+    "compaction_requires": [
+      "one_provider_observed_completed_responses_compact_request",
+      "one_matching_terminal_checkpoint_success_metric",
+      "zero_incomplete_or_orphan_relay_events",
+      "at_least_one_subsequent_strictly_smaller_foreground_rewrite"
+    ],
+    "quality_requires": {
+      "bfcl": ["every_registered_task_official_success_true", "every_registered_task_official_score_one", "exact_vector_parity", "no_adaptive_regression"],
+      "browsergym": ["every_registered_task_official_success_true", "every_registered_task_official_reward_one", "exact_vector_parity", "no_adaptive_regression"]
+    },
+    "sensitive_guard_requires": [
+      "at_least_one_sensitive_state_skip_metric",
+      "every_checkpoint_metric_sensitive_state_skip",
+      "every_checkpoint_metric_zero_charge",
+      "zero_total_checkpoint_charge",
+      "zero_provider_checkpoint_success",
+      "zero_responses_compact_relay_traffic",
+      "zero_background_checkpoint_relay_traffic",
+      "zero_incomplete_or_orphan_relay_events"
+    ],
+    "negative_economics_policy": "continue_fixed_n",
+    "below_minimum_decision": "INCONCLUSIVE_INSUFFICIENT_MECHANISM_EXPOSURE"
+  },
+  "completion_policy": {
+    "finish_fixed_n_after_economic_outcome": true,
+    "halt_only_on": ["unretryable provenance", "quality", "isolation", "accounting", "cleanup", "traffic", "source"],
+    "no_keepalive": true,
+    "no_throwaway_messages": true
+  },
+  "supersedes": {
+    "fixed_n_v4": "preregistration.long_horizon_fixed_n.v4.json",
+    "fixed_n_v4_sha256": "a38a9d5875399df7e032f08afaf58dca43689f4c776db28aa58f6895ddf29e2e",
+    "outcomes_reused": false,
+    "outcome_reuse_policy": "V4 artifacts are retained for audit only; no V4 outcome enters V5 analysis"
+  },
+  "process_isolation_scope": "benchmark_owned_matching_processes",
+  "ambient_process_policy": "ignore only unrelated Codex Desktop app-server lifecycle when relay/session provenance proves non-participation; fail closed for benchmark-owned or ambiguous drift",
+  "retry_rule": {
+    "unit": "whole paired block",
+    "max_attempts": 3,
+    "eligible_only_when": [
+      "at least one arm has official outcome absent and adapter_result.status exactly incomplete_infrastructure",
+      "every arm without an official outcome has that same explicit infrastructure classification plus cleanup.complete=true and process_isolation.complete=true",
+      "every other arm is a fully valid completed arm under the registered proof and official-quality gates",
+      "no arm has source, accounting, quality, economics, cleanup, process-isolation, safety, ambiguous, traffic, or other invalid failure classification"
+    ],
+    "trigger_uses_only": ["official outcome presence or absence", "explicit infrastructure classification", "cleanup completeness", "process-isolation completeness", "registered completed-arm validity"],
+    "trigger_never_uses": ["charged cost", "raw token count", "cache-hit or cache-write economics", "score magnitude as an economic signal"],
+    "retry_semantics": ["discard the entire paired attempt including any completed counterpart", "retain every discarded attempt artifact", "rerun both arms in the sealed registered arm order and configuration", "select the first complete paired attempt only", "never retry after a complete pair", "halt fail-closed after three ineligible or exhausted attempts"],
+    "retain_all_attempts": true,
+    "selection": "first complete paired attempt only",
+    "exhaustion": "halt fail-closed and preserve every attempt; no optional extension"
+  },
+  "resume_rule": "A run may resume only from sealed completed block artifacts with the same registration and source hashes. Existing attempts and sealed aggregate files are never overwritten; an unsealed in-progress block halts fail-closed.",
+  "manifest_invariant": "V5 derives a new 24-block source manifest from the pinned V4 selectors, replaces four safe blocks with an explicitly labeled no-benefit abstention stratum, and never reads V4 outcomes."
+}
