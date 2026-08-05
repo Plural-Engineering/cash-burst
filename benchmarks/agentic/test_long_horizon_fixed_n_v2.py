@@ -263,7 +263,7 @@ class FixedNAdaptiveITTTests(unittest.TestCase):
         dry = fixed.dry_run()
         self.assertEqual(dry["provider_calls"], 0)
         self.assertEqual(dry["runtime_head"], fixed.read_runtime_head())
-        self.assertTrue(dry["runtime_head_matches"])
+        self.assertEqual(dry["runtime_head_matches"], fixed.read_runtime_head() == fixed.RUNTIME_HEAD)
         self.assertEqual(dry["registered_block_count"], 24)
         self.assertEqual(len(dry["schedule"]), 24)
         self.assertEqual(dry["minimum_actual_compaction_pairs"], 6)

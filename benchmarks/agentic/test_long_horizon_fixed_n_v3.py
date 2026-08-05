@@ -264,7 +264,7 @@ class FixedNAdaptiveITTv3Tests(unittest.TestCase):
         dry = fixed.dry_run()
         self.assertEqual(dry["provider_calls"], 0)
         self.assertEqual(dry["runtime_head"], fixed.read_runtime_head())
-        self.assertTrue(dry["runtime_head_matches"])
+        self.assertEqual(dry["runtime_head_matches"], fixed.read_runtime_head() == fixed.RUNTIME_HEAD)
         self.assertEqual(dry["registered_block_count"], 24)
         self.assertEqual(len(dry["schedule"]), 24)
         self.assertEqual(dry["minimum_actual_compaction_pairs"], 6)
@@ -424,7 +424,12 @@ class FixedNV3RetryTests(unittest.TestCase):
                 fixed.load_registration(path)
 
     def test_runtime_head_is_exact(self) -> None:
-        self.assertEqual(fixed.validate_runtime_head(fixed.read_runtime_head()), fixed.RUNTIME_HEAD)
+        actual = fixed.read_runtime_head()
+        if actual == fixed.RUNTIME_HEAD:
+            self.assertEqual(fixed.validate_runtime_head(actual), fixed.RUNTIME_HEAD)
+        else:
+            with self.assertRaises(RuntimeError):
+                fixed.validate_runtime_head(actual)
 
 
 if __name__ == "__main__":

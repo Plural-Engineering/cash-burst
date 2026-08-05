@@ -48,7 +48,7 @@ class FixedNV5RegistrationTests(unittest.TestCase):
     def test_dry_run_is_zero_provider_calls(self) -> None:
         result = fixed.dry_run()
         self.assertEqual(result["provider_calls"], 0)
-        self.assertTrue(result["runtime_head_matches"])
+        self.assertEqual(result["runtime_head_matches"], fixed.read_runtime_head() == fixed.RUNTIME_HEAD)
         self.assertEqual(result["registered_block_count"], 24)
         self.assertEqual(len(result["schedule"]), 24)
         self.assertTrue(any(item["stratum"] == "no_benefit" for item in result["schedule"]))

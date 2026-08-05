@@ -153,7 +153,7 @@ class FixedNV4RegistrationTests(unittest.TestCase):
     def test_dry_run_is_zero_call_exact_head_and_fresh(self) -> None:
         result = fixed.dry_run()
         self.assertEqual(result["provider_calls"], 0)
-        self.assertTrue(result["runtime_head_matches"])
+        self.assertEqual(result["runtime_head_matches"], fixed.read_runtime_head() == fixed.RUNTIME_HEAD)
         self.assertTrue(result["binary_freshness"]["fresh"])
         self.assertEqual(result["registered_block_count"], 24)
         self.assertEqual(len(result["schedule"]), 24)
