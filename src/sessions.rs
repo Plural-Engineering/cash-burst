@@ -11,6 +11,8 @@ use std::{
 use tokio::sync::Notify;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+type SensitiveIntentMap = Arc<Mutex<HashMap<String, Vec<(ProviderKind, String)>>>>;
+
 #[derive(Clone)]
 pub struct SessionRegistry {
     sessions: Arc<Mutex<HashMap<String, Arc<AsyncMutex<Session>>>>>,
@@ -19,7 +21,7 @@ pub struct SessionRegistry {
     /// this map before any standalone provider attempt, so a callback cannot
     /// pass an async state check and then issue `/responses/compact` while
     /// sensitive ingress is being admitted.
-    sensitive_intents: Arc<Mutex<HashMap<String, Vec<(ProviderKind, String)>>>>,
+    sensitive_intents: SensitiveIntentMap,
     max_sessions: usize,
     max_session_bytes: usize,
     clock: Arc<AtomicU64>,
@@ -1176,7 +1178,7 @@ mod tests {
     #[tokio::test]
     async fn sensitive_intent_blocks_background_reservation_and_stays_sticky() {
         let sessions = SessionRegistry::default();
-        let mut guard = sessions
+        let guard = sessions
             .begin("intent".into(), admission_facts(), HeaderMap::new(), None)
             .await
             .unwrap();
