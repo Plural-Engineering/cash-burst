@@ -1,0 +1,263 @@
+{
+  "schema_version": 15,
+  "registered_before_outcomes": true,
+  "registration_note": "Schema 15 is the immutable temporal-policy successor to Schema 14. It preregisters the one-hour Adaptive idle boundary before any Schema 15 outcomes; Schema 14 artifacts and outcomes are not reused.",
+  "supersedes": {
+    "schema14": "preregistration.oauth.schema14.json",
+    "outcomes_reused": false,
+    "schema14_invalidation": "Schema 14 tested cache-hit and empirical-miss admission. Schema 15 changes the intervention to a purely temporal one-hour boundary, so no Schema 14 outcomes establish the Schema 15 policy."
+  },
+  "claim_boundary": "This plan is limited to the authenticated ChatGPT OAuth Codex route, the pinned BFCL task-109 multi-turn session, and one registered 3610-second untouched driver boundary. It makes no claim about provider TTL duration, cache-hit/miss behavior, the OpenAI Platform API, other providers, or broad workloads.",
+  "primary_question": "Across one persistent authenticated session for BFCL task 109 (7 official turns and 6 authenticated boundaries), does Adaptive issue exactly one ChatGPT OAuth standalone checkpoint immediately after the registered one-hour untouched boundary, without requiring a cache miss or projected-economic admission, while preserving exact official scores and producing strictly lower matched raw provider tokens and canonical normalized API-price-equivalent totals as evaluation outcomes?",
+  "model": "gpt-5.6-terra",
+  "conditions": [
+    {
+      "name": "one_hour_idle_boundary",
+      "description": "A no-log loopback relay keeps one caller-supplied OAuth prompt cache key, prompt content, and fixed-size inert marker stable for the persistent BFCL task-109 session. The driver registers one 3610-second untouched boundary, then five 20-second suffix boundaries; no cache-hit or cache-miss value is an admission input."
+    }
+  ],
+  "policies": [
+    "none",
+    "adaptive"
+  ],
+  "primary_policies": [
+    "adaptive"
+  ],
+  "repetitions": 3,
+  "seeds": [
+    17,
+    42,
+    73
+  ],
+  "policy_latin_square": [
+    [
+      "none",
+      "adaptive"
+    ],
+    [
+      "adaptive",
+      "none"
+    ]
+  ],
+  "registered_trajectory_count": 6,
+  "smoke": {
+    "repeat": 0,
+    "trajectory_count": 2,
+    "command": "python3 benchmarks/agentic/oauth_standalone_schema15_campaign.py --smoke --execute --run-id <run-id>",
+    "extension_rule": "Run the extension only when the smoke pair validator returns valid=true and SMOKE_PASS_OAUTH_STANDALONE: exact task-score parity holds, both arms report the registered driver wait fields, Adaptive has exactly one standalone checkpoint after the 3610-second boundary and before the next foreground turn, all provider bins reconcile, and matched Adaptive raw provider tokens and canonical normalized totals are each strictly lower."
+  },
+  "extension": {
+    "repetitions": 3,
+    "repeat_indices": [
+      0,
+      1,
+      2
+    ],
+    "new_repeat_indices": [
+      1,
+      2
+    ],
+    "trajectory_count": 6,
+    "command": "python3 benchmarks/agentic/oauth_standalone_schema15_campaign.py --extend --smoke-run benchmarks/agentic/results/<passing-smoke-run> --execute --run-id <run-id>",
+    "required_pairs": 3,
+    "minimum_lower_cost_pairs": 3,
+    "minimum_lower_raw_token_pairs": 3,
+    "smoke_pair_reused_without_rerun": true
+  },
+  "installer_retry": {
+    "max_attempts": 2,
+    "delay_seconds": 1,
+    "rule": "retry once only when the failed supported install left no launchd service, workflow journal, receipt, or service plist; otherwise fail closed"
+  },
+  "idle_mechanism": {
+    "idle_seconds": 3600,
+    "cash_burst_ttl_seconds": 3600,
+    "cash_burst_safety_margin_seconds": 0,
+    "background_settle_seconds": 1,
+    "scheduler_jitter_margin_seconds": 10,
+    "adaptive_idle_seconds": 3600,
+    "adaptive_idle_wait_seconds": 3610,
+    "adaptive_idle_wait_label": "one-hour temporal boundary plus 10-second driver jitter allowance; not a provider TTL claim",
+    "boundary_wait_seconds": [
+      3610,
+      20,
+      20,
+      20,
+      20,
+      20
+    ],
+    "planned_wait_total_seconds": 3710,
+    "provider_allowance_seconds_per_turn": 120,
+    "provider_allowance_basis": "bounded from the completed schema-12 retry observation (maximum observed non-wait wall time 825.698 seconds across 14 turns, 58.979 seconds per turn); this is a timeout allowance, not a provider latency claim",
+    "provider_rate_observation": {
+      "source_run": "oauth-schema12-smoke-20260805-205553",
+      "registered_wait_total_seconds": 1035,
+      "none_non_wait_wall_seconds": 825.698,
+      "adaptive_non_wait_wall_seconds": 793.968,
+      "max_non_wait_wall_seconds_per_turn": 58.979,
+      "registered_allowance_seconds_per_turn": 120
+    },
+    "arm_timeout_basis": "3710 seconds of registered waits + 840 seconds provider allowance (7 turns x 120 seconds) + 600 seconds bounded cleanup allowance = 5150 seconds; 5400-second arm timeout",
+    "upstream_timeout_seconds": 180,
+    "arm_timeout_seconds": 5400,
+    "idle_clock_anchor": "authenticated pinned-driver outer-turn boundary after each registered wait; elapsed driver sleep is recorded, and relay elapsed time is not user intent",
+    "natural_provider_ttl_claim": false
+  },
+  "explicit_boundary_control": {
+    "transport": "per-trajectory random loopback endpoint plus bounded random secret; neither is retained in evidence",
+    "admission": "only the pinned BFCL driver signals after each completed official turn and the registered boundary wait",
+    "expected_signals": {
+      "bfcl_v4_multi_turn_long_horizon": 6
+    },
+    "expected_boundary_sequences": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "relay_rule": "ordinary foreground resumes consume exactly one pending authenticated boundary; standalone checkpoint traffic cannot consume it; malformed, replayed, or out-of-order signals fail closed"
+  },
+  "controlled_cache_burst": {
+    "location": "loopback relay after Cash Burst and before the authenticated ChatGPT OAuth endpoint",
+    "marker": "fixed-size inert HTML comment plus an ignore directive in the earliest safe instructions/developer prefix",
+    "marker_phase_mode": "stable",
+    "stable_prompt_content": true,
+    "stable_prompt_cache_key": true,
+    "same_length_phase_rule": "one fixed lowercase-hex marker with registered ASCII codepoint length for every request; no phase mutation or key rotation",
+    "all_policy_overhead": "every relayed request carries one marker and every provider-reported token remains in accounting",
+    "natural_ttl_claim": false,
+    "scope_statement": "the marker proves only stable prompt/key lineage; it makes no cache-hit, cache-miss, or provider-TTL claim, and reconciled cache bins never affect live admission but feed the registered post-run savings evaluation"
+  },
+  "cache_controls": {
+    "profile": "chatgpt_oauth_key_only",
+    "model": "gpt-5.6-terra",
+    "prompt_cache_key": "caller-supplied stable per-trajectory key; raw values never enter artifacts",
+    "prompt_cache_options": null,
+    "breakpoint": null,
+    "route_probe": {
+      "prompt_cache_key": "accepted",
+      "prompt_cache_options": "rejected",
+      "prompt_cache_breakpoint": "rejected"
+    },
+    "key_rotation": "none",
+    "cache_write_accounting": "provider-reported when exposed; zero/not-exposed is valid on the subscription route",
+    "price_source_version": "openai-gpt-5.6-2026-08-05"
+  },
+  "standalone_compaction": {
+    "main_implementation": true,
+    "request_path": "/responses/compact",
+    "provider_route": "ChatGPT OAuth Responses-lite standalone endpoint",
+    "successful_compactions_at_most": 1,
+    "background_requests_forbidden_for_none": true,
+    "native_context_management": "not sent; native context management is not part of this plan",
+    "round_trip_proof": "Adaptive must expose one successful provider checkpoint and later foreground requests must structurally contain the opaque compaction item without retaining its bytes"
+  },
+  "accounting": {
+    "primary_source": "provider-reported usage counters and the registered API price table",
+    "raw_tokens": "sum provider input_tokens plus output_tokens across all successful /responses and standalone /responses/compact requests exactly once; cache reads remain part of raw input",
+    "normalized_api_price_equivalent_estimate": "ordinary uncached input at the ordinary input rate plus cache reads/writes at their registered rates plus output across all successful provider events exactly once; provider checkpoint/compaction bins are included exactly once, with the rounded checkpoint ledger exposed as a non-additive component",
+    "estimate_semantics": "subscription_route_normalized_api_price_equivalent_estimate_not_provider_charged_dollars",
+    "net_delta": "adaptive total estimate minus matched none; negative means estimated savings",
+    "all_events_required": true,
+    "economic_cost_gate": "live admission: none; provider-reported usage, cache bins, and normalized cost cannot admit or veto the temporal checkpoint",
+    "outcome_savings_gate": "evaluation only: each matched Adaptive pair must have strictly lower raw provider total tokens and strictly lower canonical normalized API-price-equivalent total after every successful foreground and standalone checkpoint bin is reconciled exactly once",
+    "unknown_usage_rejected": true
+  },
+  "comparison_gates": {
+    "exact_task_score_parity": "both registered task score vectors and aggregate official success must exactly match none",
+    "provider_cache_accounting": "every provider event has raw input/output/cache-read/cache-write bins and deterministic estimate reconciliation",
+    "provider_request_alignment": "relay structural events align one-for-one with provider events, with standalone checkpoint path explicitly accounted",
+    "stable_same_lineage": "one marker digest, one caller key digest, preserved prompt/task/tool digests, no control-marker or key rotation, and no relay safety errors",
+    "temporal_boundary": "both arms expose the actual driver registered_boundary_wait_seconds and observed_idle_seconds; Adaptive has no checkpoint before boundary 1 and its boundary-1 observed idle is at least 3600 seconds",
+    "standalone_compaction": "Adaptive has exactly one successful standalone compaction after the first terminal foreground success and before the boundary-1 foreground resume; none has no checkpoint",
+    "suffix_protocol": "at least five foreground turns follow the checkpoint, remain on the same stable lineage, and structurally carry the opaque compaction item",
+    "temporal_admission": "the 3600-second Adaptive checkpoint is unconditional once the temporal/protocol/safety gates pass; cache bins and cost never affect live admission",
+    "raw_provider_token_savings": "evaluation only: matched Adaptive raw_total_input_plus_output_tokens is strictly lower in smoke and in all three extension pairs; raw input includes cache reads and every successful standalone checkpoint bin exactly once",
+    "normalized_total_savings": "evaluation only: matched Adaptive normalized_api_price_equivalent_estimate_total_nano_usd is strictly lower in smoke and in all three extension pairs after all provider bins, including standalone checkpoint bins, reconcile exactly once",
+    "extension_decision": "support only when all three pairs pass every temporal, protocol, score-parity, provider-accounting, source/cleanup, strictly-lower-raw-token, and strictly-lower-normalized-total gate"
+  },
+  "analysis": {
+    "required_complete_pairs": 3,
+    "minimum_lower_cost_pairs": 3,
+    "minimum_lower_raw_token_pairs": 3,
+    "successful_compactions_required": 3,
+    "admission": "After one terminal successful real foreground response, schedule exactly one standalone compaction after 3600 seconds of untouched time. Cache read/write bins and projected economics never affect live admission.",
+    "decision_rule": "A valid smoke is one complete pair with exact score parity, actual registered driver wait fields, no Adaptive checkpoint before the 3600-second temporal boundary, one Adaptive standalone compaction after that boundary and before its foreground resume, a five-turn opaque-item suffix, reconciled provider bins, and strictly lower matched Adaptive raw provider tokens and canonical normalized total. The extension is supported only if all three pairs pass those gates, including strictly lower raw and normalized totals in every pair; otherwise report NOT_SUPPORTED or INCONCLUSIVE without generalization."
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2000,
+      "output": 12000,
+      "cache_read": 200,
+      "cache_write": 2500,
+      "input_includes_cache_subsets": true,
+      "source_version": "openai-gpt-5.6-2026-08-05",
+      "source_url": "https://developers.openai.com/api/docs/models/compare",
+      "cache_write_source_url": "https://platform.openai.com/docs/guides/prompt-caching"
+    }
+  },
+  "suites": [
+    {
+      "name": "bfcl_v4_multi_turn_long_horizon",
+      "source_suite": "bfcl_v4_multi_turn",
+      "official_repository": "https://github.com/ShishirPatil/gorilla.git",
+      "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+      "release": "bfcl-eval 2026.3.23",
+      "task_category": "multi_task_bfcl_session",
+      "task_selectors": [
+        "multi_turn_long_context/multi_turn_long_context_109"
+      ],
+      "expected_turn_count": 7,
+      "expected_boundary_count": 6,
+      "ground_truth_call_count": 7,
+      "long_context": true,
+      "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+      "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a",
+      "executor_semantics": {
+        "function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call",
+        "persistent_thread": true,
+        "state_scope": "each official task initial_config is deep-copied and reused across that task's turns"
+      },
+      "task_locks": {
+        "multi_turn_long_context/multi_turn_long_context_109": {
+          "category": "multi_turn_long_context",
+          "dataset": {
+            "path": "bfcl_eval/data/BFCL_v4_multi_turn_long_context.json",
+            "sha256": "78c3268c5cc8e97c0f4ec6c811b3b9a2bba14323b1830b7a874b06d822749324"
+          },
+          "ground_truth": {
+            "path": "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_long_context.json",
+            "sha256": "e82aa0e839c39d23c64a05834f7ae024d7c9738ec21738ecee78dc876e3d0d18"
+          },
+          "task_canonical_sha256": "d7d66016af3e62698cce6d276e54f2b4c577d270e6bd7116b7075badb1f5ce62",
+          "ground_truth_canonical_sha256": "6b0271f0d5b9a26011d19bd5118ac209c91e190a5bdeca4fd531eae21f713a38",
+          "function_docs": {
+            "posting_api.json": "87f9fc404a06e4107d7c366f1399c596440e84c16cb119faf374b2f532d86e8b",
+            "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d"
+          },
+          "long_context": true,
+          "turn_count": 7,
+          "ground_truth_call_count": 7,
+          "expected_boundary_count": 6,
+          "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+          "executor_semantics": {
+            "function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call",
+            "argument": "long_context",
+            "value": true,
+            "state_scope": "initial_config is deep-copied on first instance and reused across official turns"
+          }
+        }
+      }
+    }
+  ],
+  "temporal_idle_protocol": {
+    "idle_boundary_sequence": 1,
+    "minimum_idle_seconds": 3600,
+    "registered_idle_wait_seconds": 3610,
+    "minimum_suffix_turns": 5,
+    "same_lineage_rule": "stable prompt cache key, stable prompt content, stable marker, and no key or marker rotation",
+    "checkpoint_timing_rule": "Adaptive may issue exactly one /responses/compact after the first terminal successful foreground turn reaches the registered one-hour boundary and before boundary-1 foreground resume; none uses identical waits and sends none."
+  }
+}

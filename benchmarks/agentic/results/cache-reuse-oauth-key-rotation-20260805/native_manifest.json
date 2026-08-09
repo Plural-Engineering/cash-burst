@@ -1,0 +1,13 @@
+{
+  "condition": "forced_cache_burst",
+  "mode": "smoke",
+  "plan_sha256": "d5aaef3f6fde2b77991ba90676b9bd0363cdd8ea327d37ee85567198c8de1927",
+  "policies": [
+    "none",
+    "adaptive"
+  ],
+  "provider_scope": "ChatGPT OAuth backend route only; no OpenAI Platform API generalization",
+  "route": "codex_app_server -> cash_burst -> chatgpt_oauth_responses",
+  "run_id": "cache-reuse-oauth-key-rotation-20260805",
+  "schema_version": 9
+}

@@ -14,6 +14,11 @@
     "authentication": "host Codex OAuth CODEX_HOME; credentials are never copied into artifacts",
     "platform_api_generalization": false
   },
+  "installer_retry": {
+    "max_attempts": 2,
+    "delay_seconds": 1.0,
+    "rule": "retry once only when the failed supported install left no launchd service, workflow journal, receipt, or service plist; otherwise fail closed"
+  },
   "policies": ["none", "adaptive"],
   "condition": "forced_cache_burst",
   "smoke": {
@@ -32,13 +37,28 @@
     "minimum_lower_cost_pairs": 2
   },
   "forced_cache_burst": {
-    "mechanism": "pinned BFCL driver authenticates each outer user-turn boundary after its registered idle and settle interval; the no-log relay changes one same-size inert instructions marker on the next foreground request",
+    "mechanism": "pinned BFCL driver authenticates each outer user-turn boundary after its registered idle and settle interval; the no-log relay keeps one same-size inert marker in the earliest safe instructions/developer prefix from turn 1 and flips it once on the next foreground request",
     "is_fault_injection": true,
     "natural_ttl_claim": false,
     "expected_boundary_count": 6,
     "expected_boundary_sequences": [1, 2, 3, 4, 5, 6],
-    "cache_read_gate": "each post-boundary resume must have provider-reported cache_read_tokens equal to zero relative to that session's initial floor",
+    "cache_read_gate": "the marker-flip resume must have provider-reported cache_read_tokens equal to zero after positive pre-burst reuse, and a later phase-B foreground must report a positive cache read",
     "relay_privacy": "request and response bodies, headers, OAuth values, and opaque compaction bytes are never written; only structural counts and hashes are retained"
+  },
+  "cache_controls": {
+    "profile": "chatgpt_oauth_key_only",
+    "model": "gpt-5.6-terra",
+    "prompt_cache_key": "caller-supplied stable per-trajectory key, never a raw session identifier",
+    "prompt_cache_options": null,
+    "breakpoint": null,
+    "route_probe": {
+      "prompt_cache_key": "accepted",
+      "prompt_cache_options": "rejected",
+      "prompt_cache_breakpoint": "rejected"
+    },
+    "key_rotation": "none: the caller-supplied prompt_cache_key remains stable for the whole trajectory and is structural provenance only",
+    "changing_prefix": "the relay inserts a fixed-size inert marker in the earliest safe instructions/developer prefix from turn 1, then flips to a same-byte/codepoint-length phase-B marker at the registered boundary; marker removal must restore task payload and tool relationships exactly",
+    "cache_write_accounting": "not_exposed_or_zero: cache_write_tokens may be zero on this subscription route and is never required to be positive"
   },
   "native_foreground_gates": {
     "provider_kind": "OpenAiResponses",
@@ -60,8 +80,16 @@
   },
   "accounting": {
     "primary_source": "provider-reported usage counters and registered provider price table only",
-    "raw_tokens": "sum input_tokens + output_tokens over every successful provider request",
-    "charged_cost": "deterministic integer cost from provider input/output/cache-read/cache-write counters; local byte estimates are not an outcome or savings source",
+    "provider_reported_bins": "raw_input_tokens is provider input_tokens and includes cached tokens; raw_output_tokens is provider output_tokens; cached_input_tokens is provider cache_read_tokens; cache_write_tokens is provider cache_write_tokens",
+    "raw_tokens": "sum provider-reported raw_input_tokens + raw_output_tokens over every successful provider request; cached tokens remain in raw input",
+    "derived_ordinary_uncached_input": "raw_input_tokens - cached_input_tokens - cache_write_tokens when the registered price table says cache subsets are included; fail closed if negative",
+    "cache_hit_ratio": "provider-reported cached_input_tokens / provider-reported raw_input_tokens; this is a reuse ratio, not an economic savings claim",
+    "cache_to_non_cache_ratio": "provider-reported cached_input_tokens / derived ordinary uncached input; zero-denominator ratios are null",
+    "normalized_cost_equivalent_input": "derived ordinary uncached input at the ordinary input rate + provider cache-read tokens at the cache-read rate + provider cache-write tokens at the cache-write rate",
+    "normalized_api_price_equivalent_estimate": "ordinary uncached input at the registered API input rate + provider cache-read tokens at the cache-read rate + provider cache-write tokens at the cache-write rate; this is an estimate for subscription traffic, not a provider-reported dollar charge",
+    "normalized_api_price_equivalent_estimate_total": "normalized API price-equivalent input estimate + output estimate + checkpoint/background overhead estimates; provider-reported token counters remain separate",
+    "net_normalized_api_price_equivalent_estimate_delta": "adaptive normalized_api_price_equivalent_estimate_total minus matched none; negative means adaptive estimate savings, and the percentage is relative to none",
+    "cache_ratio_economic_boundary": "cache ratios alone never pass the pilot; adaptive must have lower normalized API price-equivalent estimate after all checkpoint/background overhead",
     "all_events_required": true,
     "background_event_count": 0,
     "unknown_usage_rejected": true,
@@ -69,11 +97,17 @@
   },
   "comparison_gates": {
     "official_score_parity": "none and adaptive exact official BFCL boolean and numeric score must match",
+    "provider_cache_accounting": "every foreground request has provider-reported input/output/cache-read/cache-write counters and deterministic normalized API price-equivalent input/total estimate reconciliation; legacy aliases are compatibility-only",
+    "pre_burst_reuse": "each arm must expose at least one positive provider cache read before its authenticated marker flip and zero-read burst",
     "equal_provider_request_count": true,
     "native_subsequent_input": "sum adaptive provider input_tokens after the observed native compaction event must be strictly lower than the matched none suffix",
+    "post_burst_rewrite": "adaptive must round-trip one opaque provider compaction item and the first subsequent foreground input must be strictly smaller than the matched none request",
+    "cache_ratio_reporting": "each arm, pair, and aggregate reports provider-reported raw input/output/cache-read/cache-write bins, derived ordinary uncached input, cache-read/raw-input ratio, and cache-read/ordinary-input ratio with provenance",
     "total_raw_tokens": "adaptive raw provider tokens must be strictly lower than matched none",
-    "total_charged_cost": "adaptive provider-charged cost must be strictly lower than matched none",
-    "extension_decision": "support only if all three pairs pass every fail-closed gate, exact score parity holds in all pairs, aggregate adaptive raw tokens and charged cost are lower, and at least two individual pairs are lower"
+    "normalized_api_price_equivalent_estimate": "adaptive normalized API price-equivalent input estimate must be strictly lower than matched none; cache-write may be zero/not exposed",
+    "economic_cost_gate": "adaptive normalized_api_price_equivalent_estimate_total must be strictly lower than matched none after all checkpoint/background overhead estimates; report net delta and percent",
+    "total_charged_cost": "legacy compatibility alias only; no provider dollar charge is claimed on the OAuth subscription route",
+    "extension_decision": "support only if all three pairs pass every fail-closed gate, exact score parity holds in all pairs, aggregate adaptive raw tokens and normalized API price-equivalent input estimate are lower, and at least two individual pairs are lower"
   },
   "prices_nano_usd_per_token": {
     "openai:gpt-5.6-terra": {

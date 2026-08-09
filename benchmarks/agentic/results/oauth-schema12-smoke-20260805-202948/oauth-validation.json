@@ -1,0 +1,8 @@
+{
+  "errors": [
+    "trajectory ledger is missing"
+  ],
+  "schema_version": 12,
+  "valid": false,
+  "validator_returncode": 2
+}

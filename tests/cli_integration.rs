@@ -239,7 +239,7 @@ fn isolated_cli_lifecycle_owns_and_restores_codex_config() {
     let status = fixture.output(&["--json", "status"]);
     assert_eq!(status.status.code(), Some(4));
     assert_eq!(json(&status)["loopback_healthy"], false);
-    assert_eq!(json(&status)["compaction_policy"], "none");
+    assert_eq!(json(&status)["compaction_policy"], "adaptive");
     let doctor = fixture.output(&["--json", "doctor"]);
     assert_eq!(doctor.status.code(), Some(4));
     assert_eq!(json(&doctor)["healthy"], false);
@@ -251,6 +251,21 @@ fn isolated_cli_lifecycle_owns_and_restores_codex_config() {
         )
         .unwrap();
     }
+    let retained = fixture.output(&["--json", "uninstall"]);
+    assert!(retained.status.success());
+    assert_eq!(json(&retained)["installed"], false);
+    assert_eq!(json(&retained)["data_purged"], false);
+    for suffix in ["", "-wal", "-shm"] {
+        assert!(
+            fixture
+                .state
+                .join(format!("metrics.sqlite{suffix}"))
+                .exists()
+        );
+    }
+
+    let reinstalled = fixture.output(&["--json", "install", "--client", "codex"]);
+    assert!(reinstalled.status.success());
     let uninstalled = fixture.output(&["--json", "uninstall", "--purge-data"]);
     assert!(uninstalled.status.success());
     assert_eq!(json(&uninstalled)["installed"], false);

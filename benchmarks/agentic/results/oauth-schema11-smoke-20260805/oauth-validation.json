@@ -1,0 +1,46 @@
+{
+  "aggregate": {
+    "normalized_total_estimate_adaptive": 2056507000,
+    "normalized_total_estimate_none": 2233693000,
+    "raw_tokens_adaptive": 1610051,
+    "raw_tokens_none": 1710252
+  },
+  "comparisons": [
+    {
+      "cache_hit_ratio_adaptive": 0.5504602672808538,
+      "cache_hit_ratio_none": 0.5375298978293268,
+      "cache_to_non_cache_ratio_adaptive": 1.2244974742305117,
+      "cache_to_non_cache_ratio_none": 1.1623019419122431,
+      "checkpoint_cost_adaptive": 0,
+      "checkpoint_cost_none": 0,
+      "net_total_estimate_delta": -177186000,
+      "net_total_estimate_delta_percent": -7.932424017087397,
+      "normalized_input_estimate_adaptive": 2028682000,
+      "normalized_input_estimate_none": 2204683000,
+      "normalized_total_estimate_adaptive": 2056507000,
+      "normalized_total_estimate_none": 2233693000,
+      "official_score_parity": true,
+      "raw_tokens_adaptive": 1610051,
+      "raw_tokens_none": 1710252,
+      "repeat": 0
+    }
+  ],
+  "decision": "INCONCLUSIVE",
+  "economic_meaning": "Raw provider tokens include cache reads. Normalized API-price-equivalent totals are subscription-route estimates, not provider-charged dollars, and include standalone checkpoint overhead.",
+  "errors": [
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: trajectory did not complete fail-closed gates",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: cleanup/process isolation proof is incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: benchmark process remained after cleanup",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: relay proof is not safe for outcomes",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.adaptive: trajectory did not complete fail-closed gates",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.adaptive: cleanup/process isolation proof is incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.adaptive: benchmark process remained after cleanup",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.adaptive: adaptive did not expose exactly one standalone checkpoint",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.adaptive: relay proof is not safe for outcomes"
+  ],
+  "mode": "smoke",
+  "schema_version": 11,
+  "trajectory_count": 2,
+  "valid": false,
+  "validator_returncode": 2
+}

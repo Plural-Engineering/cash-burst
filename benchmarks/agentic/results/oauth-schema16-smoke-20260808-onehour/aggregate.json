@@ -1,0 +1,32 @@
+{
+  "campaign_schema_version": 16,
+  "claim_boundary": "This plan is limited to the authenticated ChatGPT OAuth Codex route, the pinned BFCL task-109 multi-turn session, and one registered 3610-second untouched driver boundary. It makes no claim about provider TTL duration, cache-hit/miss behavior, the OpenAI Platform API, other providers, or broad workloads.",
+  "comparisons": [
+    {
+      "aggregate_normalized_total_estimate_adaptive": 367926000,
+      "aggregate_normalized_total_estimate_none": 259638800,
+      "baseline": "none",
+      "complete_pairs": 1,
+      "condition": "one_hour_idle_boundary",
+      "exact_score_parity_pairs": 1,
+      "expected_pairs": 3,
+      "lower_input_estimate_pairs": 0,
+      "lower_raw_token_pairs": 1,
+      "lower_total_estimate_pairs": 0,
+      "missing_pairs": 2,
+      "policy": "adaptive",
+      "required_lower_raw_token_pairs": 3,
+      "required_lower_total_estimate_pairs": 3,
+      "successful_checkpoint_pairs": 1,
+      "support": "INCONCLUSIVE"
+    }
+  ],
+  "completed_official_trajectories": 2,
+  "decision": "INCONCLUSIVE: the complete preregistered schema-16 campaign and all proof gates were not satisfied.",
+  "full_campaign": false,
+  "incomplete_trajectories": 0,
+  "interrupted": false,
+  "run_id": "oauth-schema16-smoke-20260808-onehour",
+  "schema_version": 5,
+  "trajectory_count": 2
+}

@@ -45,7 +45,29 @@ def write_manifest(output: Path, *, mode: str, run_id: str) -> None:
 
 
 def validate(output: Path) -> int:
-    return run([sys.executable, str(VALIDATOR), str(output)])
+    completed = subprocess.run(
+        [sys.executable, str(VALIDATOR), str(output)],
+        cwd=REPO,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    try:
+        result = json.loads(completed.stdout)
+        if not isinstance(result, dict):
+            raise ValueError("validator output is not an object")
+    except (ValueError, json.JSONDecodeError):
+        result = {
+            "valid": False,
+            "errors": ["validator did not emit a JSON result"],
+        }
+    result["validator_returncode"] = completed.returncode
+    (output / "native-validation.json").write_text(
+        json.dumps(result, indent=2, sort_keys=True) + "\n"
+    )
+    # Preserve the validator's established machine-readable stdout contract.
+    print(completed.stdout, end="")
+    return completed.returncode
 
 
 def main() -> int:

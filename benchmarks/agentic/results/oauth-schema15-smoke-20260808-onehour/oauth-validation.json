@@ -1,0 +1,50 @@
+{
+  "aggregate": {
+    "normalized_total_estimate_adaptive": 121431200,
+    "normalized_total_estimate_none": 248852000,
+    "raw_tokens_adaptive": 79467,
+    "raw_tokens_none": 663698
+  },
+  "comparisons": [
+    {
+      "cache_hit_ratio_adaptive": 0.29479651751366676,
+      "cache_hit_ratio_none": 0.909274637499736,
+      "cache_to_non_cache_ratio_adaptive": 0.4180304335343095,
+      "cache_to_non_cache_ratio_none": 10.022276157861489,
+      "checkpoint_cost_adaptive": 59476000,
+      "checkpoint_cost_none": 0,
+      "net_total_estimate_delta": -127420800,
+      "net_total_estimate_delta_percent": -51.2034462250655,
+      "normalized_input_estimate_adaptive": 116115200,
+      "normalized_input_estimate_none": 240884000,
+      "normalized_total_estimate_adaptive": 121431200,
+      "normalized_total_estimate_none": 248852000,
+      "normalized_total_strictly_lower": true,
+      "official_score_parity": false,
+      "raw_provider_tokens_strictly_lower": true,
+      "raw_tokens_adaptive": 79467,
+      "raw_tokens_none": 663698,
+      "repeat": 0
+    }
+  ],
+  "decision": "INCONCLUSIVE",
+  "economic_meaning": "Raw provider tokens include cache reads and every successful standalone checkpoint bin exactly once. Normalized API-price-equivalent totals are subscription-route estimates, not provider-charged dollars, and include every successful provider bin exactly once. These are evaluation gates only; the one-hour compaction admission remains temporal.",
+  "errors": [
+    "bfcl_v4_multi_turn_long_horizon.r0.one_hour_idle_boundary.adaptive: trajectory did not complete fail-closed gates",
+    "bfcl_v4_multi_turn_long_horizon.r0.one_hour_idle_boundary.adaptive: aggregate BFCL success is not true",
+    "bfcl_v4_multi_turn_long_horizon.r0.one_hour_idle_boundary.adaptive: official source proof is missing",
+    "bfcl_v4_multi_turn_long_horizon.r0.one_hour_idle_boundary.adaptive: traffic did not use one persistent Cash Burst session",
+    "bfcl_v4_multi_turn_long_horizon.r0.one_hour_idle_boundary.adaptive: BFCL driver did not complete the registered horizon",
+    "bfcl_v4_multi_turn_long_horizon.r0.one_hour_idle_boundary.adaptive: BFCL driver did not report the registered boundary waits",
+    "bfcl_v4_multi_turn_long_horizon.r0.one_hour_idle_boundary.adaptive: task score vector is missing or reordered",
+    "bfcl_v4_multi_turn_long_horizon.r0.one_hour_idle_boundary.adaptive: provider foreground request count is below 7 turns",
+    "bfcl_v4_multi_turn_long_horizon.r0.one_hour_idle_boundary.adaptive: relay proof is not safe for outcomes",
+    "r0: aggregate official score differs",
+    "r0: exact official task score vector differs"
+  ],
+  "mode": "smoke",
+  "schema_version": 15,
+  "trajectory_count": 2,
+  "valid": false,
+  "validator_returncode": 2
+}

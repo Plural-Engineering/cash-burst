@@ -1,0 +1,61 @@
+{
+  "aggregate": {
+    "normalized_total_estimate_adaptive": 0,
+    "normalized_total_estimate_none": 0,
+    "raw_tokens_adaptive": 0,
+    "raw_tokens_none": 0
+  },
+  "comparisons": [
+    {
+      "cache_hit_ratio_adaptive": null,
+      "cache_hit_ratio_none": null,
+      "cache_to_non_cache_ratio_adaptive": null,
+      "cache_to_non_cache_ratio_none": null,
+      "checkpoint_cost_adaptive": 0,
+      "checkpoint_cost_none": 0,
+      "net_total_estimate_delta": 0,
+      "net_total_estimate_delta_percent": null,
+      "normalized_input_estimate_adaptive": 0,
+      "normalized_input_estimate_none": 0,
+      "normalized_total_estimate_adaptive": 0,
+      "normalized_total_estimate_none": 0,
+      "official_score_parity": true,
+      "raw_tokens_adaptive": 0,
+      "raw_tokens_none": 0,
+      "repeat": 0
+    }
+  ],
+  "decision": "INCONCLUSIVE",
+  "economic_meaning": "Raw provider tokens include cache reads. Normalized API-price-equivalent totals are subscription-route estimates, not provider-charged dollars, and include standalone checkpoint overhead.",
+  "errors": [
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: trajectory did not complete fail-closed gates",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: aggregate BFCL success is not true",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: official source proof is missing",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: traffic did not use one persistent Cash Burst session",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: BFCL driver did not complete the registered horizon",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: BFCL driver did not report the registered boundary waits",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: task score vector is missing or reordered",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: provider accounting is unavailable or incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: provider foreground request count is below 7 turns",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: relay proof is not safe for outcomes",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: trajectory did not complete fail-closed gates",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: aggregate BFCL success is not true",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: official source proof is missing",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: traffic did not use one persistent Cash Burst session",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: BFCL driver did not complete the registered horizon",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: BFCL driver did not report the registered boundary waits",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: task score vector is missing or reordered",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: provider accounting is unavailable or incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: provider foreground request count is below 7 turns",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: adaptive did not expose exactly one standalone checkpoint",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: relay proof is not safe for outcomes",
+    "r0: adaptive raw provider tokens are not lower",
+    "r0: adaptive normalized input estimate is not lower",
+    "r0: adaptive normalized total estimate after checkpoint overhead is not lower"
+  ],
+  "mode": "smoke",
+  "schema_version": 13,
+  "trajectory_count": 2,
+  "valid": false,
+  "validator_returncode": 2
+}

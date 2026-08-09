@@ -1,0 +1,260 @@
+{
+  "campaign_schema_version": 12,
+  "cash_burst_binary": {
+    "available": true,
+    "path": "/Users/tusharchopra/.codex/worktrees/31b2/cash-burst/target/debug/cash-burst",
+    "sha256": "af6c995adf3bcff23a658a78f91a7b9d9249d0a4da875836d7c1d4a165c539be",
+    "version": "cash-burst 0.1.0",
+    "version_returncode": 0
+  },
+  "cash_burst_binary_freshness": {
+    "binary": "/Users/tusharchopra/.codex/worktrees/31b2/cash-burst/target/debug/cash-burst",
+    "binary_mtime_ns": 1785987009315641310,
+    "build_inputs": [
+      {
+        "mtime_ns": 1785950081202306112,
+        "path": "Cargo.lock"
+      },
+      {
+        "mtime_ns": 1785950081202654483,
+        "path": "Cargo.toml"
+      },
+      {
+        "mtime_ns": 1785978352487785954,
+        "path": "src/checkpoint.rs"
+      },
+      {
+        "mtime_ns": 1785950081239865536,
+        "path": "src/cli.rs"
+      },
+      {
+        "mtime_ns": 1785950081240449321,
+        "path": "src/config.rs"
+      },
+      {
+        "mtime_ns": 1785950081240670360,
+        "path": "src/error.rs"
+      },
+      {
+        "mtime_ns": 1785950081241152146,
+        "path": "src/integrations/codex.rs"
+      },
+      {
+        "mtime_ns": 1785950081241452767,
+        "path": "src/integrations/mod.rs"
+      },
+      {
+        "mtime_ns": 1785950081241675390,
+        "path": "src/lib.rs"
+      },
+      {
+        "mtime_ns": 1785950081241996052,
+        "path": "src/main.rs"
+      },
+      {
+        "mtime_ns": 1785974792732909402,
+        "path": "src/model.rs"
+      },
+      {
+        "mtime_ns": 1785950081243420035,
+        "path": "src/provider/anthropic.rs"
+      },
+      {
+        "mtime_ns": 1785950421103220184,
+        "path": "src/provider/mod.rs"
+      },
+      {
+        "mtime_ns": 1785978254494431199,
+        "path": "src/provider/openai.rs"
+      },
+      {
+        "mtime_ns": 1785978157304911769,
+        "path": "src/proxy.rs"
+      },
+      {
+        "mtime_ns": 1785950081245954005,
+        "path": "src/scheduler.rs"
+      },
+      {
+        "mtime_ns": 1785950081246348750,
+        "path": "src/service/linux.rs"
+      },
+      {
+        "mtime_ns": 1785950081246686413,
+        "path": "src/service/macos.rs"
+      },
+      {
+        "mtime_ns": 1785950081247365363,
+        "path": "src/service/mod.rs"
+      },
+      {
+        "mtime_ns": 1785950081247726067,
+        "path": "src/service/windows.rs"
+      },
+      {
+        "mtime_ns": 1785986909759588884,
+        "path": "src/sessions.rs"
+      },
+      {
+        "mtime_ns": 1785950081248975719,
+        "path": "src/store/metrics.rs"
+      },
+      {
+        "mtime_ns": 1785950081250481242,
+        "path": "src/store/mod.rs"
+      },
+      {
+        "mtime_ns": 1785950081251193150,
+        "path": "tests/checkpoint_integration.rs"
+      },
+      {
+        "mtime_ns": 1785950081251604145,
+        "path": "tests/cli_integration.rs"
+      },
+      {
+        "mtime_ns": 1785977964426385791,
+        "path": "tests/proxy_integration.rs"
+      },
+      {
+        "mtime_ns": 1785950081252888630,
+        "path": "tests/scheduler_integration.rs"
+      },
+      {
+        "mtime_ns": 1785950081253210543,
+        "path": "tests/service_integration.rs"
+      },
+      {
+        "mtime_ns": 1785950081253870618,
+        "path": "tests/store_integration.rs"
+      }
+    ],
+    "checked": true,
+    "fresh": true,
+    "newest_build_input": {
+      "mtime_ns": 1785986909759588884,
+      "path": "src/sessions.rs"
+    },
+    "remediation": "cd /Users/tusharchopra/.codex/worktrees/31b2/cash-burst && cargo build --bin cash-burst"
+  },
+  "codex_binary": {
+    "available": true,
+    "path": "/Applications/ChatGPT.app/Contents/Resources/codex",
+    "sha256": "9f6748b4ab10ffc92c28b9ccedae89e61a302bbc011df7d276ee38f55906e481",
+    "version": "codex-cli 0.147.0-alpha.1.2",
+    "version_returncode": 0
+  },
+  "execute": true,
+  "preregistration_sha256": "d4fa1e3ffe646809b615e43eaff83a7de3e87672927b3d8d48ae80f96848ce09",
+  "processes_before": [
+    "3797 /Applications/ChatGPT.app/Contents/Resources/codex app-server --listen stdio://",
+    "29874 /Applications/ChatGPT.app/Contents/Resources/codex app-server --listen stdio://",
+    "44441 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "44457 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "44473 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "44489 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "44519 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "44554 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "44572 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "44590 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "44619 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "44635 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57741 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57759 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57775 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57791 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57831 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57858 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57901 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57917 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57934 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "57974 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59143 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59165 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59197 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59224 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59254 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59276 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59278 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59309 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59336 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59368 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59383 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59402 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59404 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59434 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59436 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59478 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59506 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59534 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59563 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server",
+    "59579 /Users/tusharchopra/Library/Application Support/Buzz/node-tools/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server"
+  ],
+  "python": {
+    "executable": "/opt/homebrew/opt/python@3.14/bin/python3.14",
+    "platform": "macOS-26.6-arm64-arm-64bit-Mach-O",
+    "version": "3.14.3"
+  },
+  "registered_trajectory_count": 6,
+  "relay_sha256": "0accd3994b960831d302c7b997035be8f86aa81544332cc9662b491d06dc34bd",
+  "repository_head": "31ffb2776694177707fe33c5d7136a4f843d6bfd",
+  "repository_status": [
+    " M benchmarks/agentic/adapters/bfcl/driver.py",
+    " M benchmarks/agentic/native_foreground_campaign.py",
+    " M benchmarks/agentic/native_foreground_validate.py",
+    " M benchmarks/agentic/preregistration.json",
+    " M benchmarks/agentic/preregistration.native.json",
+    " M benchmarks/agentic/relay.py",
+    " M benchmarks/agentic/run.py",
+    " M benchmarks/agentic/test_campaign.py",
+    " M benchmarks/agentic/test_native_foreground.py",
+    " M src/checkpoint.rs",
+    " M src/model.rs",
+    " M src/provider/mod.rs",
+    " M src/provider/openai.rs",
+    " M src/proxy.rs",
+    " M src/sessions.rs",
+    " M tests/proxy_integration.rs",
+    "?? benchmarks/agentic/oauth_standalone_campaign.py",
+    "?? benchmarks/agentic/oauth_standalone_schema11_campaign.py",
+    "?? benchmarks/agentic/oauth_standalone_schema12_campaign.py",
+    "?? benchmarks/agentic/oauth_standalone_schema12_validate.py",
+    "?? benchmarks/agentic/oauth_standalone_validate.py",
+    "?? benchmarks/agentic/preregistration.oauth.json",
+    "?? benchmarks/agentic/preregistration.oauth.schema11.json",
+    "?? benchmarks/agentic/preregistration.oauth.schema12.json",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-key-only-2-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-key-only-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-key-only-3-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-key-rotation-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry10-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry11-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry12-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry13-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry14-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry15-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry2-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry3-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry4-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry5-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry6-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry7-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry8-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-oauth-marker-prefix-retry9-20260805/",
+    "?? benchmarks/agentic/results/cache-reuse-smoke-20260805/",
+    "?? benchmarks/agentic/results/oauth-schema11-smoke-20260805/",
+    "?? benchmarks/agentic/results/oauth-schema12-smoke-20260805-202948/",
+    "?? benchmarks/agentic/results/oauth-standalone-smoke-20260805/"
+  ],
+  "run_id": "oauth-schema12-smoke-20260805-203022",
+  "runner_sha256": "5e8b62f94344673444f8fc5d51c549f0456ca976ddb6ba43a1d1422e3ec9a63b",
+  "schema_version": 3,
+  "selected_trajectory_count": 2,
+  "selected_trajectory_ids": [
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive"
+  ],
+  "smoke": true,
+  "source_lock_sha256": "455ad20f23eb2aa1375cd075a04e030c01ae535409ec4d3155ce428a4d61ec04",
+  "started_at_unix": 1785987024.648146
+}

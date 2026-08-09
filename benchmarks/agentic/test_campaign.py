@@ -19,13 +19,15 @@ sys.path.insert(0, str(HERE))
 import relay
 import run as campaign
 import validate as validator
+import oauth_standalone_validate as oauth_validator
+import oauth_standalone_schema12_validate as oauth_schema12_validator
 
 
 def request_body(prompt: str, *, user_text: str = "first") -> bytes:
     return (
         '{"model":"gpt-5.6-terra","prompt_cache_key":'
         + json.dumps(prompt)
-        + ',"stream":true,"input":[{"role":"user","content":'
+        + ',"stream":true,"instructions":"Follow the registered task.","input":[{"role":"user","content":'
         + json.dumps(user_text)
         + "}]}"
     ).encode()
@@ -94,10 +96,38 @@ def checkpoint_body(prompt: str) -> bytes:
 
 
 def control_marker(body: bytes) -> str:
-    instructions = json.loads(body)["instructions"]
-    match = re.match(
-        re.escape(relay.CONTROL_MARKER_PREFIX) + r"([0-9a-f]{48})",
-        instructions,
+    value = json.loads(body)
+    candidates = []
+    for field in ("input", "messages"):
+        items = value.get(field)
+        if isinstance(items, list) and items:
+            last = items[-1]
+            content = last.get("content") if isinstance(last, dict) else None
+            if isinstance(content, list):
+                candidates.extend(
+                    part.get("text")
+                    for part in content
+                    if isinstance(part, dict)
+                )
+            elif isinstance(content, str):
+                candidates.append(content)
+    instructions = value.get("instructions")
+    if isinstance(instructions, str):
+        candidates.append(instructions)
+    match = next(
+        (
+            found
+            for candidate in candidates
+            if isinstance(candidate, str)
+            for found in [
+                re.match(
+                    re.escape(relay.CONTROL_MARKER_PREFIX) + r"([0-9a-f]{48})",
+                    candidate,
+                )
+            ]
+            if found is not None
+        ),
+        None,
     )
     if match is None:
         raise AssertionError("control marker missing")
@@ -147,6 +177,67 @@ def complete_record(
 
 
 class RelayTests(unittest.TestCase):
+    def test_stable_marker_probe_never_rotates_after_authenticated_boundary(self):
+        classifier = relay.Classifier(
+            idle_seconds=5,
+            policy="adaptive",
+            marker_phase_mode="stable",
+        )
+        initial = classifier.classify(request_body("stable"), now=100)
+        initial_marker = control_marker(initial.forwarded_body)
+        initial_key = json.loads(initial.forwarded_body)["prompt_cache_key"]
+        classifier.complete(initial, now=101)
+        classifier.signal_idle_boundary(1)
+        resumed = classifier.classify(
+            request_body("stable", user_text="after-boundary"), now=107
+        )
+        self.assertEqual(resumed.classification, "foreground_resume_after_idle")
+        self.assertEqual(resumed.control_marker_phase, "A")
+        self.assertFalse(resumed.control_marker_changed)
+        self.assertFalse(resumed.rewritten)
+        self.assertEqual(control_marker(resumed.forwarded_body), initial_marker)
+        self.assertEqual(
+            json.loads(resumed.forwarded_body)["prompt_cache_key"], initial_key
+        )
+
+    def test_per_boundary_marker_is_fresh_once_and_stable_within_turn(self):
+        classifier = relay.Classifier(
+            idle_seconds=5,
+            policy="always",
+            marker_phase_mode="per_boundary",
+        )
+        initial = classifier.classify(request_body("stable"), now=100)
+        self.assertEqual(initial.control_marker_phase, "A")
+        self.assertFalse(initial.control_marker_changed)
+        initial_marker = control_marker(initial.forwarded_body)
+        classifier.complete(initial, now=101)
+
+        classifier.signal_idle_boundary(1)
+        first = classifier.classify(request_body("stable", user_text="turn-2"), now=107)
+        self.assertEqual(first.classification, "foreground_resume_after_idle")
+        self.assertEqual(first.control_marker_phase, "P001")
+        self.assertTrue(first.control_marker_changed)
+        first_marker = control_marker(first.forwarded_body)
+        self.assertNotEqual(first_marker, initial_marker)
+        self.assertEqual(len(first_marker), len(initial_marker))
+        classifier.complete(first, now=108)
+
+        same_turn = classifier.classify(
+            request_body("stable", user_text="same-turn-follow-up"), now=109
+        )
+        self.assertEqual(same_turn.control_marker_phase, "P001")
+        self.assertFalse(same_turn.control_marker_changed)
+        self.assertEqual(control_marker(same_turn.forwarded_body), first_marker)
+        classifier.complete(same_turn, now=110)
+
+        classifier.signal_idle_boundary(2)
+        second = classifier.classify(request_body("stable", user_text="turn-3"), now=116)
+        self.assertEqual(second.control_marker_phase, "P002")
+        self.assertTrue(second.control_marker_changed)
+        second_marker = control_marker(second.forwarded_body)
+        self.assertNotEqual(second_marker, first_marker)
+        self.assertEqual(len(second_marker), len(first_marker))
+
     def test_rewrites_only_first_foreground_resume_after_idle(self):
         classifier = relay.Classifier(idle_seconds=16, policy="always")
         first = request_body("stable", user_text="first")
@@ -174,8 +265,13 @@ class RelayTests(unittest.TestCase):
         before = json.loads(resume_body)
         after = json.loads(resumed.forwarded_body)
         replacement = control_marker(resumed.forwarded_body)
-        after.pop("instructions")
+        self.assertTrue(relay._remove_control_marker(after, replacement))
         self.assertEqual(after, before)
+        self.assertEqual(after["prompt_cache_key"], before["prompt_cache_key"])
+        self.assertFalse(resumed.prompt_cache_key_rotated)
+        self.assertEqual(resumed.control_marker_phase, "B")
+        self.assertTrue(resumed.control_marker_changed)
+        self.assertTrue(resumed.prompt_content_preserved)
         self.assertNotEqual(replacement, initial_marker)
         self.assertEqual(len(replacement), len(initial_marker))
         self.assertRegex(replacement, re.compile(r"^[0-9a-f]{48}$"))
@@ -187,6 +283,14 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(immediate.classification, "foreground_resume_before_idle")
         self.assertFalse(immediate.rewritten)
         self.assertEqual(control_marker(immediate.forwarded_body), replacement)
+        self.assertEqual(
+            json.loads(immediate.forwarded_body)["prompt_cache_key"],
+            before["prompt_cache_key"],
+        )
+        self.assertFalse(immediate.prompt_cache_key_rotated)
+        self.assertEqual(immediate.control_marker_phase, "B")
+        self.assertFalse(immediate.control_marker_changed)
+        self.assertFalse(immediate.prompt_cache_key_rewritten)
 
     def test_provider_latency_is_not_counted_as_user_idle(self):
         classifier = relay.Classifier(idle_seconds=16, policy="always")
@@ -552,20 +656,56 @@ class RelayTests(unittest.TestCase):
         self.assertFalse(resumed.rewritten)
         self.assertEqual(control_marker(resumed.forwarded_body), initial_marker)
 
-    def test_control_marker_changes_only_instructions(self):
+    def test_control_marker_changes_only_instructions_prefix(self):
         body = request_body("stable")
         marker = "a" * 48
         before = json.loads(body)
         after = json.loads(relay.apply_control_marker(body, marker))
-        instructions = after.pop("instructions")
+        self.assertEqual(relay.cache_control_proof(relay.apply_control_marker(body, marker))["control_marker_location"], "instructions")
+        self.assertTrue(relay._remove_control_marker(after, marker))
         self.assertEqual(after, before)
-        self.assertTrue(instructions.startswith(relay.CONTROL_MARKER_PREFIX + marker))
         with self.assertRaises(relay.RelaySafetyError):
             relay.apply_control_marker(
                 relay.apply_control_marker(body, marker), "b" * 48
             )
         with self.assertRaises(relay.RelaySafetyError):
             relay.apply_control_marker(body, "not-fixed-size")
+
+    def test_control_marker_synthesizes_safe_developer_prefix_when_absent(self):
+        value = json.loads(request_body("stable"))
+        value.pop("instructions")
+        body = json.dumps(value, separators=(",", ":")).encode()
+        marker = "a" * 48
+        marked = json.loads(relay.apply_control_marker(body, marker))
+        self.assertEqual(
+            relay.cache_control_proof(json.dumps(marked).encode())["control_marker_location"],
+            "input.developer",
+        )
+        self.assertTrue(relay._remove_control_marker(marked, marker))
+        self.assertEqual(marked, value)
+
+    def test_cache_control_proof_confirms_prefix_marker(self):
+        value = json.loads(request_body("stable"))
+        value["prompt_cache_options"] = {"mode": "explicit", "ttl": "30m"}
+        value["input"][0]["content"] = [
+            {
+                "type": "input_text",
+                "text": "stable prefix",
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            }
+        ]
+        marked = relay.apply_control_marker(
+            json.dumps(value, separators=(",", ":")).encode(), "a" * 48
+        )
+        proof = relay.cache_control_proof(marked)
+        self.assertTrue(proof["prompt_cache_key_present"])
+        self.assertEqual(proof["prompt_cache_options_mode"], "explicit")
+        self.assertEqual(proof["prompt_cache_options_ttl"], "30m")
+        self.assertEqual(proof["prompt_cache_breakpoint_count"], 1)
+        self.assertEqual(proof["control_marker_location"], "instructions")
+        self.assertTrue(proof["control_marker_present"])
+        self.assertEqual(proof["control_marker_byte_length"], proof["control_marker_token_length"])
+        self.assertFalse(proof["suffix_marker_present"])
 
     def test_forwarding_keeps_auth_and_sse_but_strips_hop_headers(self):
         headers = Message()
@@ -641,6 +781,69 @@ class RelayTests(unittest.TestCase):
         )
         self.assertTrue(passed["provider_cache_burst_verified"])
         self.assertTrue(passed["safe_for_outcomes"])
+
+    def test_per_boundary_proof_allows_initial_phase_a(self):
+        def event(
+            sequence: int,
+            classification: str,
+            phase: str,
+            changed: bool,
+            boundary_sequence: int | None = None,
+        ) -> dict:
+            return {
+                "sequence": sequence,
+                "classification": classification,
+                "rewritten": classification == "foreground_resume_after_idle",
+                "control_marker_applied": True,
+                "control_marker_changed": changed,
+                "control_marker_phase": phase,
+                "control_marker_digest": "a" * 16 if phase == "A" else "b" * 16,
+                "control_marker_location": "input.developer",
+                "control_marker_byte_length": 187,
+                "control_marker_token_length": 187,
+                "control_marker_token_length_method": "fixed_ascii_codepoint_length",
+                "task_payload_digest": f"task-{sequence}",
+                "tool_relationship_digest": f"tools-{sequence}",
+                "prompt_content_preserved": True,
+                "prompt_cache_key_digest": "stable-key",
+                "prompt_cache_key_rotated": False,
+                "prompt_cache_key_phase": "A",
+                "session_tag": "opaque",
+                "boundary_sequence": boundary_sequence,
+                "complete": True,
+                "upstream_status": 200,
+            }
+
+        ledger = {
+            "schema_version": 4,
+            "safe_for_outcomes": True,
+            "policy": "none",
+            "marker_phase_mode": "per_boundary",
+            "cash_burst_session_identity_preserved": True,
+            "retained_request_bodies": False,
+            "retained_response_bodies": False,
+            "retained_headers": False,
+            "boundary_signals": [{"sequence": 1}],
+            "events": [
+                event(1, "foreground_initial", "A", False),
+                event(2, "foreground_resume_before_idle", "A", False),
+                event(3, "foreground_resume_after_idle", "P001", True, 1),
+            ],
+        }
+        metrics = {
+            "events": [
+                {"event_kind": "request", "outcome": "success", "input_tokens": 4096, "cache_read_tokens": 0, "cache_write_tokens": 0},
+                {"event_kind": "request", "outcome": "cache_hit", "input_tokens": 4096, "cache_read_tokens": 1024, "cache_write_tokens": 0},
+                {"event_kind": "request", "outcome": "verified_cache_burst", "input_tokens": 4096, "cache_read_tokens": 0, "cache_write_tokens": 0},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger.json"
+            path.write_text(json.dumps(ledger))
+            proof = campaign.relay_proof(path, 1, metrics)
+        self.assertEqual(proof["unsafe_event_count"], 0)
+        self.assertTrue(proof["control_marker_phase_stable"])
+        self.assertTrue(proof["control_marker_flip_verified"])
 
     def test_keep_warm_requires_retained_session_cache_on_resume(self):
         def event(sequence, classification, rewritten, boundary_sequence=None):
@@ -896,6 +1099,99 @@ class CampaignAnalysisTests(unittest.TestCase):
         self.assertTrue(aggregate["decision"].startswith("INCONCLUSIVE"))
         self.assertIn("6-trajectory", aggregate["decision"])
 
+    def test_schema12_analysis_uses_legacy_pair_requirement(self):
+        preregistration = json.loads(
+            (HERE / "preregistration.oauth.schema12.json").read_text()
+        )
+        aggregate = campaign.analyze([], preregistration, full_campaign=False)
+        self.assertEqual(
+            aggregate["comparisons"][0]["expected_pairs"],
+            preregistration["analysis"]["required_complete_pairs"],
+        )
+
+    def test_schema13_registration_is_seven_turn_immutable_empirical_attempt(self):
+        preregistration = json.loads(
+            (HERE / "preregistration.oauth.schema13.json").read_text()
+        )
+        source_lock = json.loads((HERE / "official_sources.lock.json").read_text())
+        campaign.verify_registration(preregistration, source_lock)
+        plan = campaign.registered_plan(preregistration)
+        self.assertEqual(len(plan), 6)
+        self.assertEqual({item["campaign_schema_version"] for item in plan}, {13})
+        self.assertEqual({item["expected_turn_count"] for item in plan}, {7})
+        self.assertEqual({item["expected_boundary_count"] for item in plan}, {6})
+        self.assertEqual(
+            preregistration["idle_mechanism"]["boundary_wait_seconds"],
+            [65, 65, 4200, 65, 20, 20],
+        )
+        self.assertEqual(preregistration["extension"]["new_repeat_indices"], [1, 2])
+
+    def test_schema11_smoke_pair_selects_registered_repeat_zero_arms(self):
+        prereg = json.loads((HERE / "preregistration.oauth.schema11.json").read_text())
+        plan = campaign.registered_plan(prereg)
+        args = type(
+            "SmokePairArgs",
+            (),
+            {
+                "smoke_pair": True,
+                "adaptive_pilot": False,
+                "repeat_index": [0],
+                "suite": ["bfcl_v4_multi_turn_long_horizon"],
+                "condition": ["forced_cache_burst"],
+                "policy": ["none", "adaptive"],
+                "repeat_limit": 1,
+                "trajectory_limit": None,
+                "smoke": True,
+            },
+        )()
+        selected = campaign.selected_plan(plan, args)
+        self.assertEqual([item["policy"] for item in selected], ["none", "adaptive"])
+        self.assertEqual({item["repeat"] for item in selected}, {0})
+        self.assertEqual(
+            {(item["suite"], item["condition"]) for item in selected},
+            {("bfcl_v4_multi_turn_long_horizon", "forced_cache_burst")},
+        )
+
+    def test_schema11_validator_requires_both_smoke_pair_members(self):
+        prereg = json.loads((HERE / "preregistration.oauth.schema11.json").read_text())
+        self.assertEqual(
+            oauth_validator.expected_trajectory_ids(prereg, "smoke"),
+            {
+                "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none",
+                "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.adaptive",
+            },
+        )
+
+    def test_schema12_registration_is_immutable_natural_expiry_probe(self):
+        prereg = json.loads((HERE / "preregistration.oauth.schema12.json").read_text())
+        lock = json.loads((HERE / "official_sources.lock.json").read_text())
+        campaign.verify_registration(prereg, lock)
+        plan = campaign.registered_plan(prereg)
+        self.assertEqual(len(plan), 6)
+        self.assertTrue(all(item["condition"] == "natural_expiry_probe" for item in plan))
+        self.assertEqual(
+            prereg["idle_mechanism"]["boundary_wait_seconds"],
+            [65, 65, 660, 65, 20, 20, 20, 20, 20, 20, 20, 20, 20],
+        )
+        minimum_safe_wait = (
+            prereg["idle_mechanism"]["cash_burst_ttl_seconds"]
+            + prereg["idle_mechanism"]["cash_burst_safety_margin_seconds"]
+            + prereg["idle_mechanism"]["scheduler_jitter_margin_seconds"]
+        )
+        for sequence in (1, 2, 4):
+            self.assertGreaterEqual(
+                prereg["idle_mechanism"]["boundary_wait_seconds"][sequence - 1],
+                minimum_safe_wait,
+            )
+        self.assertEqual(prereg["controlled_cache_burst"]["marker_phase_mode"], "stable")
+        self.assertEqual(
+            oauth_schema12_validator.expected_trajectory_ids(prereg, "smoke"),
+            {
+                "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none",
+                "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive",
+            },
+        )
+
 
 class AdaptiveGateTests(unittest.TestCase):
     def test_schema8_registration_rejects_wrong_category_flag(self):
@@ -1007,18 +1303,22 @@ class ProcessIsolationTests(unittest.TestCase):
         self.assertEqual(result["residual_processes"], [])
         self.assertEqual(result["ambiguous_processes"], [])
 
-    def test_new_campaign_app_server_fails_closed(self):
+    def test_unowned_campaign_app_server_churn_is_ignored(self):
         introduced = (
             "51234 /Users/test/.codex/bin/codex app-server --listen stdio://"
         )
         result = campaign.reconcile_process_snapshots(
             [self.DESKTOP_APP_SERVER], [self.DESKTOP_APP_SERVER, introduced]
         )
-        self.assertFalse(result["complete"])
-        self.assertEqual(result["new_processes"], [introduced])
-        self.assertEqual(result["residual_processes"], [introduced])
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["new_processes"], [])
+        self.assertEqual(result["residual_processes"], [])
+        self.assertEqual(
+            result["ignored_external_processes"]["after"],
+            [self.DESKTOP_APP_SERVER, introduced],
+        )
 
-    def test_changed_or_restarted_app_server_is_ambiguous(self):
+    def test_unowned_app_server_restart_is_ignored(self):
         changed = (
             "48175 /Applications/ChatGPT.app/Contents/Resources/codex "
             "app-server --listen tcp://127.0.0.1:1234"
@@ -1026,8 +1326,8 @@ class ProcessIsolationTests(unittest.TestCase):
         result = campaign.reconcile_process_snapshots(
             [self.DESKTOP_APP_SERVER], [changed]
         )
-        self.assertFalse(result["complete"])
-        self.assertTrue(result["ambiguous_processes"])
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["ambiguous_processes"], [])
 
         restarted = campaign.reconcile_process_snapshots(
             [self.DESKTOP_APP_SERVER], [
@@ -1035,8 +1335,15 @@ class ProcessIsolationTests(unittest.TestCase):
                 "app-server --listen stdio://"
             ]
         )
-        self.assertFalse(restarted["complete"])
-        self.assertTrue(restarted["ambiguous_processes"])
+        self.assertTrue(restarted["complete"])
+        self.assertEqual(restarted["ambiguous_processes"], [])
+
+    def test_campaign_owned_process_drift_fails_closed(self):
+        daemon = f"51234 {campaign.BIN} daemon"
+        result = campaign.reconcile_process_snapshots([], [daemon])
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["new_processes"], [daemon])
+        self.assertEqual(result["residual_processes"], [daemon])
 
     def test_unavailable_snapshot_fails_closed(self):
         result = campaign.reconcile_process_snapshots(
@@ -1110,6 +1417,7 @@ class BinaryFreshnessTests(unittest.TestCase):
             0,
             stdout=(
                 b"src/z.rs\0Cargo.toml\0build.rs\0Cargo.lock\0src/a.rs\0"
+                b"tests/proxy_integration.rs\0"
             ),
             stderr=b"",
         )

@@ -1,0 +1,229 @@
+{
+  "schema_version": 13,
+  "registered_before_outcomes": true,
+  "registration_note": "Schema 13 is a new immutable same-lineage natural-expiry attempt. It narrows the session to BFCL task 109 (7 official turns and 6 authenticated boundaries), keeps one stable OAuth prompt/key lineage, waits 70 minutes at the empirical-expiry boundary, and makes no provider-TTL claim. A passing smoke pair is retained and the extension adds only repeats 1 and 2.",
+  "supersedes": {
+    "schema12": "preregistration.oauth.schema12.json",
+    "outcomes_reused": false,
+    "schema12_invalidation": "Schema 12 did not prove a zero-read post-expiry boundary or complete its cleanup/process-isolation gate; its outcomes are planning evidence only and are not used as schema-13 outcomes."
+  },
+  "claim_boundary": "This plan is limited to the authenticated ChatGPT OAuth Codex route, the pinned BFCL task-109 multi-turn session, and the registered stable-lineage timing protocol. It makes no claim about provider TTL duration, the OpenAI Platform API, other providers, or broad workloads.",
+  "primary_question": "Across one persistent authenticated session for BFCL task 109 (7 official turns and 6 authenticated boundaries), do two warm post-idle cache-hit reuses followed by a 70-minute empirical expiry attempt produce a same-lineage provider cache miss, and can Adaptive use one standalone checkpoint to preserve exact official scores while lowering raw tokens and the checkpoint-inclusive normalized estimate versus none?",
+  "model": "gpt-5.6-terra",
+  "conditions": [
+    {
+      "name": "natural_expiry_probe",
+      "description": "A no-log loopback relay keeps one caller-supplied OAuth prompt cache key, prompt content, and fixed-size inert marker stable for the persistent BFCL task-109 session. The driver registers two warm reuse boundaries, one 4200-second empirical expiry attempt, one scheduler-safe checkpoint boundary, and two 20-second suffix boundaries."
+    }
+  ],
+  "policies": ["none", "adaptive"],
+  "primary_policies": ["adaptive"],
+  "repetitions": 3,
+  "seeds": [17, 42, 73],
+  "policy_latin_square": [["none", "adaptive"], ["adaptive", "none"]],
+  "registered_trajectory_count": 6,
+  "smoke": {
+    "repeat": 0,
+    "trajectory_count": 2,
+    "command": "python3 benchmarks/agentic/oauth_standalone_schema13_campaign.py --smoke --execute --run-id <run-id>",
+    "extension_rule": "Run the extension only when the smoke pair validator returns valid=true, exact task-score parity holds, both warm cache-hit reuses and the zero-read empirical-expiry boundary are proven, Adaptive has exactly one checkpoint with a three-turn suffix, and both raw and checkpoint-inclusive normalized totals are lower."
+  },
+  "extension": {
+    "repetitions": 3,
+    "repeat_indices": [0, 1, 2],
+    "new_repeat_indices": [1, 2],
+    "trajectory_count": 6,
+    "command": "python3 benchmarks/agentic/oauth_standalone_schema13_campaign.py --extend --smoke-run benchmarks/agentic/results/<passing-smoke-run> --execute --run-id <run-id>",
+    "required_pairs": 3,
+    "minimum_lower_cost_pairs": 2,
+    "smoke_pair_reused_without_rerun": true
+  },
+  "installer_retry": {
+    "max_attempts": 2,
+    "delay_seconds": 1,
+    "rule": "retry once only when the failed supported install left no launchd service, workflow journal, receipt, or service plist; otherwise fail closed"
+  },
+  "idle_mechanism": {
+    "idle_seconds": 5,
+    "cash_burst_ttl_seconds": 60,
+    "cash_burst_safety_margin_seconds": 1,
+    "background_settle_seconds": 1,
+    "scheduler_jitter_margin_seconds": 4,
+    "natural_expiry_wait_seconds": 4200,
+    "natural_expiry_wait_label": "70-minute empirical attempt; not guaranteed provider TTL",
+    "boundary_wait_seconds": [65, 65, 4200, 65, 20, 20],
+    "planned_wait_total_seconds": 4435,
+    "provider_allowance_seconds_per_turn": 120,
+    "provider_allowance_basis": "bounded from the completed schema-12 retry observation (maximum observed non-wait wall time 825.698 seconds across 14 turns, 58.979 seconds per turn); this is a timeout allowance, not a provider latency claim",
+    "provider_rate_observation": {
+      "source_run": "oauth-schema12-smoke-20260805-205553",
+      "registered_wait_total_seconds": 1035,
+      "none_non_wait_wall_seconds": 825.698,
+      "adaptive_non_wait_wall_seconds": 793.968,
+      "max_non_wait_wall_seconds_per_turn": 58.979,
+      "registered_allowance_seconds_per_turn": 120
+    },
+    "arm_timeout_basis": "4435 seconds of registered waits + 840 seconds provider allowance (7 turns x 120 seconds) + 600 seconds bounded cleanup allowance = 5875 seconds; 6000-second arm timeout",
+    "upstream_timeout_seconds": 180,
+    "arm_timeout_seconds": 6000,
+    "idle_clock_anchor": "authenticated pinned-driver outer-turn boundary after each registered wait; elapsed driver sleep is recorded, and relay elapsed time is not user intent",
+    "natural_provider_ttl_claim": false
+  },
+  "explicit_boundary_control": {
+    "transport": "per-trajectory random loopback endpoint plus bounded random secret; neither is retained in evidence",
+    "admission": "only the pinned BFCL driver signals after each completed official turn and the registered boundary wait",
+    "expected_signals": {"bfcl_v4_multi_turn_long_horizon": 6},
+    "expected_boundary_sequences": [1, 2, 3, 4, 5, 6],
+    "relay_rule": "ordinary foreground resumes consume exactly one pending authenticated boundary; standalone checkpoint traffic cannot consume it; malformed, replayed, or out-of-order signals fail closed"
+  },
+  "controlled_cache_burst": {
+    "location": "loopback relay after Cash Burst and before the authenticated ChatGPT OAuth endpoint",
+    "marker": "fixed-size inert HTML comment plus an ignore directive in the earliest safe instructions/developer prefix",
+    "marker_phase_mode": "stable",
+    "stable_prompt_content": true,
+    "stable_prompt_cache_key": true,
+    "same_length_phase_rule": "one fixed lowercase-hex marker with registered ASCII codepoint length for every request; no phase mutation or key rotation",
+    "all_policy_overhead": "every relayed request carries one marker and every provider-reported token remains in accounting",
+    "natural_ttl_claim": false,
+    "scope_statement": "the marker proves only stable prompt/key lineage; the timing protocol is the empirical expiry attempt"
+  },
+  "cache_controls": {
+    "profile": "chatgpt_oauth_key_only",
+    "model": "gpt-5.6-terra",
+    "prompt_cache_key": "caller-supplied stable per-trajectory key; raw values never enter artifacts",
+    "prompt_cache_options": null,
+    "breakpoint": null,
+    "route_probe": {
+      "prompt_cache_key": "accepted",
+      "prompt_cache_options": "rejected",
+      "prompt_cache_breakpoint": "rejected"
+    },
+    "key_rotation": "none",
+    "cache_write_accounting": "provider-reported when exposed; zero/not-exposed is valid on the subscription route"
+  },
+  "standalone_compaction": {
+    "main_implementation": true,
+    "request_path": "/responses/compact",
+    "provider_route": "ChatGPT OAuth Responses-lite standalone endpoint",
+    "successful_compactions_at_most": 1,
+    "background_requests_forbidden_for_none": true,
+    "native_context_management": "not sent; native context management is not part of this plan",
+    "round_trip_proof": "Adaptive must expose one successful provider checkpoint and later foreground requests must structurally contain the opaque compaction item without retaining its bytes"
+  },
+  "accounting": {
+    "primary_source": "provider-reported usage counters and the registered API price table",
+    "raw_tokens": "sum provider input_tokens plus output_tokens across all successful /responses and standalone /responses/compact requests; cache reads remain part of raw input",
+    "normalized_api_price_equivalent_estimate": "ordinary uncached input at the ordinary input rate plus cache reads/writes at their registered rates plus output; checkpoint overhead is added separately",
+    "estimate_semantics": "subscription_route_normalized_api_price_equivalent_estimate_not_provider_charged_dollars",
+    "net_delta": "adaptive total estimate minus matched none; negative means estimated savings",
+    "all_events_required": true,
+    "economic_cost_gate": "adaptive must be strictly lower after standalone checkpoint overhead",
+    "unknown_usage_rejected": true
+  },
+  "comparison_gates": {
+    "exact_task_score_parity": "both registered task score vectors and aggregate official success must exactly match none",
+    "provider_cache_accounting": "every provider event has raw input/output/cache-read/cache-write bins and deterministic estimate reconciliation",
+    "provider_request_alignment": "relay structural events align one-for-one with provider events, with standalone checkpoint path explicitly accounted",
+    "stable_same_lineage": "one marker digest, one caller key digest, preserved prompt/task/tool digests, no control-marker or key rotation, and no relay safety errors",
+    "warm_post_idle_reuse": "boundary sequences 1 and 2 each require a foreground provider cache_read_tokens value greater than zero",
+    "natural_expiry_miss": "boundary sequence 3 must follow a prior positive foreground cache read and report cache_read_tokens exactly zero after the 4200-second empirical attempt",
+    "standalone_compaction": "adaptive has exactly one successful standalone compaction at boundary sequence 4, with opaque item round-trip and a strictly smaller later foreground input; none has no checkpoint",
+    "suffix_amortization": "at least three foreground turns follow the checkpoint and remain on the same stable lineage",
+    "raw_provider_tokens": "adaptive raw provider input plus output tokens are strictly lower than none",
+    "normalized_api_price_equivalent_estimate": "adaptive input estimate and total estimate including checkpoint overhead are strictly lower than none",
+    "extension_decision": "support only when all three pairs pass every fail-closed gate, exact score parity holds, aggregate adaptive estimates are lower, and at least two pairs are lower"
+  },
+  "analysis": {
+    "required_complete_pairs": 3,
+    "minimum_lower_cost_pairs": 2,
+    "successful_compactions_required": 3,
+    "break_even": {
+      "method": "pair-level checkpoint-inclusive normalized estimate, calibrated from the completed schema-12 retry; no assumed provider charge",
+      "planning_reference": {
+        "source_run": "oauth-schema12-smoke-20260805-205553",
+        "observed_none_total_nano_usd": 627336500,
+        "observed_adaptive_pre_checkpoint_total_nano_usd": 611645000,
+        "observed_headroom_nano_usd": 15691500
+      },
+      "required_checkpoint_headroom_nano_usd": 15691500,
+      "fail_closed_rule": "measure every checkpoint event and accept only when Adaptive total estimate is strictly below its matched none pair"
+    },
+    "decision_rule": "A valid smoke is one complete pair with exact score parity, two positive warm cache-hit reuses, a zero-read empirical-expiry resume on the same lineage, one adaptive standalone compaction, a three-foreground-turn suffix, and lower raw and checkpoint-inclusive normalized totals. The extension is supported only if all three registered pairs complete and aggregate and pair-count economics gates pass; otherwise report NOT_SUPPORTED or INCONCLUSIVE without generalization."
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true,
+      "source_version": "openai-gpt-5.6-2026-07-29"
+    }
+  },
+  "suites": [
+    {
+      "name": "bfcl_v4_multi_turn_long_horizon",
+      "source_suite": "bfcl_v4_multi_turn",
+      "official_repository": "https://github.com/ShishirPatil/gorilla.git",
+      "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+      "release": "bfcl-eval 2026.3.23",
+      "task_category": "multi_task_bfcl_session",
+      "task_selectors": ["multi_turn_long_context/multi_turn_long_context_109"],
+      "expected_turn_count": 7,
+      "expected_boundary_count": 6,
+      "ground_truth_call_count": 7,
+      "long_context": true,
+      "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+      "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a",
+      "executor_semantics": {
+        "function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call",
+        "persistent_thread": true,
+        "state_scope": "each official task initial_config is deep-copied and reused across that task's turns"
+      },
+      "task_locks": {
+        "multi_turn_long_context/multi_turn_long_context_109": {
+          "category": "multi_turn_long_context",
+          "dataset": {
+            "path": "bfcl_eval/data/BFCL_v4_multi_turn_long_context.json",
+            "sha256": "78c3268c5cc8e97c0f4ec6c811b3b9a2bba14323b1830b7a874b06d822749324"
+          },
+          "ground_truth": {
+            "path": "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_long_context.json",
+            "sha256": "e82aa0e839c39d23c64a05834f7ae024d7c9738ec21738ecee78dc876e3d0d18"
+          },
+          "task_canonical_sha256": "d7d66016af3e62698cce6d276e54f2b4c577d270e6bd7116b7075badb1f5ce62",
+          "ground_truth_canonical_sha256": "6b0271f0d5b9a26011d19bd5118ac209c91e190a5bdeca4fd531eae21f713a38",
+          "function_docs": {
+            "posting_api.json": "87f9fc404a06e4107d7c366f1399c596440e84c16cb119faf374b2f532d86e8b",
+            "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d"
+          },
+          "long_context": true,
+          "turn_count": 7,
+          "ground_truth_call_count": 7,
+          "expected_boundary_count": 6,
+          "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+          "executor_semantics": {
+            "function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call",
+            "argument": "long_context",
+            "value": true,
+            "state_scope": "initial_config is deep-copied on first instance and reused across official turns"
+          }
+        }
+      }
+    }
+  ],
+  "natural_expiry_protocol": {
+    "warm_reuse_boundary_sequences": [1, 2],
+    "natural_expiry_boundary_sequence": 3,
+    "compaction_boundary_sequence": 4,
+    "compaction_boundary_wait_seconds": 65,
+    "scheduler_jitter_margin_seconds": 4,
+    "required_post_idle_cache_hit_reuses": 2,
+    "natural_expiry_wait_seconds": 4200,
+    "natural_expiry_wait_label": "70-minute empirical attempt; not guaranteed provider TTL",
+    "post_expiry_requires_cache_read_tokens": 0,
+    "minimum_suffix_turns": 3,
+    "same_lineage_rule": "stable prompt cache key, stable prompt content, stable marker, and no key or marker rotation",
+    "checkpoint_timing_rule": "Adaptive may issue one /responses/compact during or after the scheduler-safe 65-second boundary; none and adaptive use identical registered waits"
+  }
+}

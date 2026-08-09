@@ -1,0 +1,48 @@
+{
+  "aggregate": {
+    "normalized_total_estimate_adaptive": 611645000,
+    "normalized_total_estimate_none": 627336500,
+    "raw_tokens_adaptive": 1648500,
+    "raw_tokens_none": 1704331
+  },
+  "comparisons": [
+    {
+      "cache_hit_ratio_adaptive": 0.9529280458198274,
+      "cache_hit_ratio_none": 0.9533003252845138,
+      "cache_to_non_cache_ratio_adaptive": 20.244072344487734,
+      "cache_to_non_cache_ratio_none": 20.41342538448963,
+      "checkpoint_cost_adaptive": 0,
+      "checkpoint_cost_none": 0,
+      "net_total_estimate_delta": -15691500,
+      "net_total_estimate_delta_percent": -2.501289180527516,
+      "normalized_input_estimate_adaptive": 586115000,
+      "normalized_input_estimate_none": 604626500,
+      "normalized_total_estimate_adaptive": 611645000,
+      "normalized_total_estimate_none": 627336500,
+      "official_score_parity": true,
+      "raw_tokens_adaptive": 1648500,
+      "raw_tokens_none": 1704331,
+      "repeat": 0
+    }
+  ],
+  "decision": "INCONCLUSIVE",
+  "economic_meaning": "Raw provider tokens include cache reads. Normalized API-price-equivalent totals are subscription-route estimates, not provider-charged dollars, and include standalone checkpoint overhead.",
+  "errors": [
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: trajectory did not complete fail-closed gates",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: cleanup/process isolation proof is incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: driver idle observations are incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: empirical natural-expiry resume did not report zero cache reads",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: trajectory did not complete fail-closed gates",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: cleanup/process isolation proof is incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: benchmark process remained after cleanup",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: adaptive did not expose exactly one standalone checkpoint",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: driver idle observations are incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: empirical natural-expiry resume did not report zero cache reads",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: adaptive did not expose exactly one standalone compaction"
+  ],
+  "mode": "smoke",
+  "schema_version": 12,
+  "trajectory_count": 2,
+  "valid": false,
+  "validator_returncode": 2
+}

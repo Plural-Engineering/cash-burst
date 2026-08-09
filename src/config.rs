@@ -6,16 +6,15 @@ use std::{
     path::PathBuf,
 };
 
-/// Explicitly selects the compaction behaviour.  The default `None` policy is
-/// metrics-only: foreground requests are still proxied and accounted for, but
-/// the daemon does not synthesize paid provider traffic.  The other policies
-/// remain available for controlled, explicit experiments.
+/// Explicitly selects the compaction behaviour. `Adaptive` is the installed
+/// product policy: compact once after one hour of inactivity. `None` remains
+/// available for metrics-only routing with no background provider traffic.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CompactionPolicy {
-    #[default]
     None,
     KeepWarm,
     Always,
+    #[default]
     Adaptive,
 }
 
@@ -207,7 +206,7 @@ impl Default for Config {
             upstream_request_timeout_secs: 120,
             upstream_connect_timeout_secs: 120,
             upstream_stream_idle_timeout_secs: 120,
-            compaction_policy: CompactionPolicy::None,
+            compaction_policy: CompactionPolicy::default(),
             model_economics: BTreeMap::new(),
             openai_ttl_explicit: false,
             anthropic_ttl_explicit: false,
@@ -406,10 +405,10 @@ safety_margin_micro_usd = 1
     }
 
     #[test]
-    fn default_compaction_policy_is_metrics_only() {
+    fn default_compaction_policy_is_one_hour_adaptive() {
         let config = Config::default();
-        assert_eq!(config.compaction_policy, CompactionPolicy::None);
-        assert_eq!(config.compaction_policy.as_str(), "none");
+        assert_eq!(config.compaction_policy, CompactionPolicy::Adaptive);
+        assert_eq!(config.compaction_policy.as_str(), "adaptive");
     }
 }
 

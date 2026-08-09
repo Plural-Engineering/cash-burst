@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "reason": "superseded OAuth burst run had provider cache reads increasing without a zero-read burst",
+  "terminated_process_groups": [
+    80758,
+    97158,
+    97159,
+    97160,
+    97201,
+    97202,
+    97234
+  ],
+  "terminated_processes": [
+    80758,
+    80759,
+    80761,
+    97158,
+    97159,
+    97160,
+    97201,
+    97202,
+    97234
+  ],
+  "preserved_processes": {
+    "desktop_codex_host": 44799,
+    "unverified_reparented_app_server": 90757
+  },
+  "verification": "exact process groups were checked before SIGTERM; no listed owned process remained afterward"
+}

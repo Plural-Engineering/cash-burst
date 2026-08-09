@@ -246,10 +246,10 @@ safety_margin_openai_secs=1
 [[model_economics]]
 provider="openai"
 model="gpt-5.6-terra"
-input_micro_usd_per_million_tokens=2500000
-output_micro_usd_per_million_tokens=15000000
-cache_read_micro_usd_per_million_tokens=250000
-cache_write_micro_usd_per_million_tokens=3125000
+input_micro_usd_per_million_tokens=2000000
+output_micro_usd_per_million_tokens=12000000
+cache_read_micro_usd_per_million_tokens=200000
+cache_write_micro_usd_per_million_tokens=2500000
 minimum_cacheable_tokens=1024
 estimated_checkpoint_uncached_input_tokens=32
 estimated_checkpoint_cache_write_tokens=32
@@ -1150,7 +1150,7 @@ async fn sensitive_ingress_marks_gate_before_idle_checkpoint_admission() {
 }
 
 #[tokio::test]
-async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground_request() {
+async fn adaptive_cache_burst_does_not_compact_before_the_one_hour_boundary() {
     let store = Store::memory_with_key([118; 32]);
     let (proxy, upstream, _sessions) = pipeline_with(
         short_ttl_config(),
@@ -1160,7 +1160,7 @@ async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground
                 status: StatusCode::OK,
                 headers: vec![],
                 chunks: vec![
-                    br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1,"input_tokens_details":{"cached_tokens":4352}}}"#.to_vec(),
+                    br#"{"output":[],"usage":{"input_tokens":6000,"output_tokens":1,"input_tokens_details":{"cached_tokens":4352}}}"#.to_vec(),
                 ],
                 delay: Duration::ZERO,
             },
@@ -1168,7 +1168,7 @@ async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground
                 status: StatusCode::OK,
                 headers: vec![],
                 chunks: vec![
-                    br#"{"output":[],"usage":{"input_tokens":2100,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec(),
+                    br#"{"output":[],"usage":{"input_tokens":6100,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec(),
                 ],
                 delay: Duration::ZERO,
             },
@@ -1176,7 +1176,7 @@ async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground
                 status: StatusCode::OK,
                 headers: vec![],
                 chunks: vec![
-                    br#"{"output":[{"type":"message","content":"unchanged"}],"usage":{"input_tokens":2200,"output_tokens":2}}"#.to_vec(),
+                    br#"{"output":[{"type":"message","content":"unchanged"}],"usage":{"input_tokens":6200,"output_tokens":2}}"#.to_vec(),
                 ],
                 delay: Duration::ZERO,
             },
@@ -1210,8 +1210,8 @@ async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground
     let client_bytes = response.bytes().await.unwrap();
     assert_eq!(
         client_bytes.as_ref(),
-        br#"{"output":[{"type":"message","content":"unchanged"}],"usage":{"input_tokens":2200,"output_tokens":2}}"#,
-        "native compaction must not rewrite the provider response"
+        br#"{"output":[{"type":"message","content":"unchanged"}],"usage":{"input_tokens":6200,"output_tokens":2}}"#,
+        "Adaptive must not change the provider response before its temporal boundary"
     );
 
     eventually_seen(&upstream, 3).await;
@@ -1220,7 +1220,7 @@ async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground
     assert_eq!(
         seen.len(),
         3,
-        "adaptive must use only the three foreground requests"
+        "Adaptive must use only the three foreground requests before one hour"
     );
     assert_eq!(seen[0], long_responses_request());
     assert_eq!(
@@ -1230,16 +1230,14 @@ async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground
         ))
         .unwrap()
     );
-    let injected: serde_json::Value = serde_json::from_slice(&seen[2]).unwrap();
-    let context_management = injected["context_management"]
-        .as_array()
-        .expect("native compaction context_management array");
-    assert_eq!(context_management.len(), 1);
-    assert_eq!(context_management[0]["type"], "compaction");
-    assert!(context_management[0]["compact_threshold"].as_u64().unwrap() > 0);
+    let untouched: serde_json::Value = serde_json::from_slice(&seen[2]).unwrap();
+    assert!(
+        untouched.get("context_management").is_none(),
+        "provider cache telemetry must not inject a foreground compaction request"
+    );
     assert_eq!(
-        injected["input"], third_value["input"],
-        "native compaction must preserve the genuine client transcript"
+        untouched["input"], third_value["input"],
+        "the untouched foreground transcript must remain exact"
     );
     let paths = upstream.paths.lock().await.clone();
     assert_eq!(paths, vec!["/v1/responses".to_owned(); 3]);
@@ -1251,121 +1249,7 @@ async fn adaptive_native_compaction_uses_provider_cache_burst_on_next_foreground
 }
 
 #[tokio::test]
-async fn adaptive_selects_standalone_compaction_after_observed_reuse() {
-    let store = Store::memory_with_key([123; 32]);
-    let (proxy, upstream, sessions) = pipeline_with(
-        short_ttl_config(),
-        store.clone(),
-        vec![
-            Fixture {
-                status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![
-                    br#"{"output":[],"usage":{"input_tokens":5000,"output_tokens":1,"input_tokens_details":{"cached_tokens":2000}}}"#.to_vec(),
-                ],
-                delay: Duration::ZERO,
-            },
-            Fixture {
-                status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![
-                    br#"{"output":[],"usage":{"input_tokens":5200,"output_tokens":1,"input_tokens_details":{"cached_tokens":2000}}}"#.to_vec(),
-                ],
-                delay: Duration::ZERO,
-            },
-            Fixture {
-                status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![
-                    br#"{"output":[],"usage":{"input_tokens":5200,"output_tokens":1,"input_tokens_details":{"cached_tokens":2000}}}"#.to_vec(),
-                ],
-                delay: Duration::ZERO,
-            },
-            Fixture {
-                status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![
-                    br#"{"output":[],"usage":{"input_tokens":5200,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec(),
-                ],
-                delay: Duration::ZERO,
-            },
-            Fixture {
-                status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![
-                    br#"{"output":[{"type":"compaction","encrypted_content":"opaque-chatgpt"}],"usage":{"input_tokens":5200,"output_tokens":8}}"#.to_vec(),
-                ],
-                delay: Duration::ZERO,
-            },
-        ],
-    )
-    .await;
-    let mut current = long_responses_request();
-    assert_eq!(
-        post_chatgpt(
-            &proxy,
-            "/v1/responses",
-            "chatgpt-standalone",
-            current.clone(),
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    // The adaptive admission is deliberately conservative: two completed
-    // provider-accounted resumes after an authenticated idle boundary are
-    // required before a paid standalone compaction can be selected.
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
-    for label in ["observed reuse one", "observed reuse two"] {
-        current = append_responses_turn(&current, label);
-        assert_eq!(
-            post_chatgpt(
-                &proxy,
-                "/v1/responses",
-                "chatgpt-standalone",
-                current.clone(),
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
-    }
-    current = append_responses_turn(&current, "chatgpt cache burst");
-    assert_eq!(
-        post_chatgpt(&proxy, "/v1/responses", "chatgpt-standalone", current,)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    // Let the scheduler's authenticated idle boundary select the one-shot
-    // standalone route after the verified hit -> explicit zero-read burst.
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
-    eventually_seen(&upstream, 5).await;
-    eventually_events(&store, 5).await;
-    eventually_checkpoint(&sessions, "chatgpt-standalone").await;
-    let paths = upstream.paths.lock().await.clone();
-    assert_eq!(
-        paths,
-        vec![
-            "/responses".to_owned(),
-            "/responses".to_owned(),
-            "/responses".to_owned(),
-            "/responses".to_owned(),
-            "/responses/compact".to_owned()
-        ]
-    );
-    let report = store.stats(StatsFilter::default()).unwrap();
-    assert!(
-        report
-            .background_outcomes
-            .iter()
-            .any(|outcome| outcome.event_kind == "checkpoint" && outcome.outcome == "success")
-    );
-}
-
-#[tokio::test]
-async fn adaptive_standalone_requires_observed_reuse() {
+async fn adaptive_cache_counters_do_not_admit_standalone_compaction_early() {
     let store = Store::memory_with_key([124; 32]);
     let (proxy, upstream, sessions) = pipeline_with(
         short_ttl_config(),
@@ -1399,17 +1283,11 @@ async fn adaptive_standalone_requires_observed_reuse() {
     }
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     eventually_seen(&upstream, 2).await;
-    eventually_events(&store, 3).await;
+    eventually_events(&store, 2).await;
     assert!(sessions.checkpoint("chatgpt-no-reuse").await.is_none());
     assert_eq!(upstream.paths.lock().await.len(), 2);
     let report = store.stats(StatsFilter::default()).unwrap();
-    assert!(
-        report
-            .background_outcomes
-            .iter()
-            .any(|outcome| outcome.event_kind == "checkpoint"
-                && outcome.outcome == "economic_reject")
-    );
+    assert!(report.background_outcomes.is_empty());
 }
 
 #[tokio::test]
@@ -1613,143 +1491,6 @@ async fn adaptive_native_compaction_preserves_caller_context_management() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&seen[2]).unwrap()["context_management"],
         serde_json::json!({"mode":"caller-owned","compact_threshold":99})
-    );
-    assert!(
-        store
-            .stats(StatsFilter::default())
-            .unwrap()
-            .background_outcomes
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn adaptive_native_compaction_installs_opaque_state_for_next_stateless_request() {
-    let store = Store::memory_with_key([122; 32]);
-    let (proxy, upstream, sessions) = pipeline_with(
-        short_ttl_config(),
-        store.clone(),
-        vec![
-            Fixture {
-                status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2000,"output_tokens":1,"input_tokens_details":{"cached_tokens":7}}}"#.to_vec()],
-                delay: Duration::ZERO,
-            },
-            Fixture {
-                status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![br#"{"output":[],"usage":{"input_tokens":2100,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}"#.to_vec()],
-                delay: Duration::ZERO,
-            },
-            Fixture {
-                status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![
-                    br#"{"output":[{"type":"compaction","encrypted_content":"opaque-native"},{"type":"message","content":"reply"}],"usage":{"input_tokens":2200,"output_tokens":2}}"#.to_vec(),
-                ],
-                delay: Duration::ZERO,
-            },
-            Fixture {
-                status: StatusCode::OK,
-                headers: vec![],
-                chunks: vec![br#"{"output":[],"usage":{"input_tokens":240,"output_tokens":1}}"#.to_vec()],
-                delay: Duration::ZERO,
-            },
-        ],
-    )
-    .await;
-
-    let first = long_responses_request();
-    let second = extended_long_responses_request("cache burst");
-    let mut third_value: serde_json::Value = serde_json::from_slice(&second).unwrap();
-    third_value["input"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({"role":"user","content":"trigger native"}));
-    let third = serde_json::to_vec(&third_value).unwrap();
-
-    assert_eq!(
-        post(&proxy, "/v1/responses", "adaptive-install", first)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        post(&proxy, "/v1/responses", "adaptive-install", second)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    let third_response = post(&proxy, "/v1/responses", "adaptive-install", third.clone()).await;
-    assert_eq!(third_response.status(), StatusCode::OK);
-    let third_bytes = third_response.bytes().await.unwrap();
-    assert_eq!(
-        third_bytes.as_ref(),
-        br#"{"output":[{"type":"compaction","encrypted_content":"opaque-native"},{"type":"message","content":"reply"}],"usage":{"input_tokens":2200,"output_tokens":2}}"#,
-        "the native response must reach the client unchanged"
-    );
-    eventually_seen(&upstream, 3).await;
-    eventually_events(&store, 3).await;
-    eventually_checkpoint(&sessions, "adaptive-install").await;
-
-    let checkpoint = sessions
-        .checkpoint("adaptive-install")
-        .await
-        .expect("native checkpoint installed");
-    assert_eq!(
-        checkpoint.value.provider_native_output,
-        vec![serde_json::json!({
-            "type":"compaction",
-            "encrypted_content":"opaque-native"
-        })],
-        "only the validated opaque native item may be persisted"
-    );
-
-    // A stateless client may append the provider output to its local input.
-    // The proxy must bind the source prefix, install the opaque item once, and
-    // retain only the new client-owned suffix.
-    let mut fourth_value = third_value;
-    fourth_value["input"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({
-            "type":"compaction",
-            "encrypted_content":"opaque-native"
-        }));
-    fourth_value["input"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({"role":"user","content":"after compact"}));
-    let fourth = serde_json::to_vec(&fourth_value).unwrap();
-    assert_eq!(
-        post(&proxy, "/v1/responses", "adaptive-install", fourth)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    eventually_seen(&upstream, 4).await;
-    eventually_events(&store, 4).await;
-    let seen = upstream.seen.lock().await.clone();
-    let rewritten: serde_json::Value = serde_json::from_slice(&seen[3]).unwrap();
-    assert_eq!(
-        rewritten["input"],
-        serde_json::json!([
-            {"type":"compaction","encrypted_content":"opaque-native"},
-            {"role":"user","content":"after compact"}
-        ])
-    );
-    assert!(
-        seen[3].len() < seen[2].len() / 2,
-        "compacted request is materially smaller"
-    );
-    assert!(
-        upstream
-            .paths
-            .lock()
-            .await
-            .iter()
-            .all(|path| path == "/v1/responses")
     );
     assert!(
         store

@@ -28,6 +28,54 @@ pub struct Usage {
     pub pricing_semantics: UsagePricingSemantics,
 }
 
+/// Cumulative provider-reported bins for one authenticated session lineage.
+///
+/// These counters are observations, not a promise about future turns.  The
+/// adaptive economics path uses their aggregate cache/non-cache mix to price
+/// a bounded future horizon; a missing cache-read bin makes the aggregate
+/// unusable rather than silently treating the request as a miss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ObservedProviderUsage {
+    pub observation_count: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub pricing_semantics: UsagePricingSemantics,
+}
+
+impl ObservedProviderUsage {
+    pub fn from_usage(usage: &Usage) -> Option<Self> {
+        if !usage.cache_read_reported
+            || usage.input_tokens < 0
+            || usage.cache_read_tokens < 0
+            || usage.cache_write_tokens < 0
+        {
+            return None;
+        }
+        Some(Self {
+            observation_count: 1,
+            input_tokens: usage.input_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            pricing_semantics: usage.pricing_semantics,
+        })
+    }
+
+    pub fn checked_add_usage(&mut self, usage: &Usage) -> Option<()> {
+        let next = Self::from_usage(usage)?;
+        if self.pricing_semantics != next.pricing_semantics {
+            return None;
+        }
+        self.observation_count = self.observation_count.checked_add(next.observation_count)?;
+        self.input_tokens = self.input_tokens.checked_add(next.input_tokens)?;
+        self.cache_read_tokens = self.cache_read_tokens.checked_add(next.cache_read_tokens)?;
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .checked_add(next.cache_write_tokens)?;
+        Some(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UsagePricingSemantics {
     /// `input_tokens`, cache reads, and cache writes are separate billable bins.

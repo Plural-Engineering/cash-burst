@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { appendFileSync, chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { binaryName, detectLibc, isMain, run, SUPPORTED_TARGETS, target } from '../bin/cash-burst.js';
 import { args, assemble, assertFormat, verify } from '../../../scripts/build-npm-packages.mjs';
@@ -20,6 +23,32 @@ function command(command, args, options = {}) {
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
+}
+function commandAsync(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { ...options }); let stdout = ''; let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; }); child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (status) => status === 0 ? resolve(stdout.trim()) : reject(new Error(stderr || `${command} exited ${status}`)));
+  });
+}
+async function localRegistry(packages) {
+  const entries = Object.values(packages);
+  const server = createServer((request, response) => {
+    const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+    const found = entries.find(({ name, tarball }) => pathname === `/${name}` || pathname === `/${name}/-/${tarball.name}`);
+    if (!found) { response.writeHead(404).end(); return; }
+    if (pathname === `/${found.name}`) {
+      const port = server.address().port;
+      const version = found.manifest.version;
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ name: found.name, 'dist-tags': { latest: version }, versions: { [version]: { ...found.manifest, dist: { tarball: `http://127.0.0.1:${port}/${found.name}/-/${found.tarball.name}`, integrity: `sha512-${createHash('sha512').update(readFileSync(found.tarball.path)).digest('base64')}` } } } }));
+      return;
+    }
+    response.setHeader('content-type', 'application/octet-stream'); response.end(readFileSync(found.tarball.path));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  return { url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
 test('maps every supported OS, CPU, and libc combination', () => {
@@ -93,6 +122,40 @@ test('packed install executes direct, npm-bin, and npx launchers from paths with
   assert.equal(command(npx, ['--no-install', 'cash-burst', 'doctor', '--json'], { cwd: work }), '["doctor","--json"]');
   const failed = spawnSync(process.execPath, [linked, 'exit', '17'], { cwd: work, encoding: 'utf8' });
   assert.equal(failed.status, 17);
+});
+
+test('npx -y resolves the optional native package from a clean cache', { skip: process.platform === 'win32' }, async () => {
+  const temp = mkdtempSync(path.join(tmpdir(), 'cash burst npx registry '));
+  let registry;
+  try {
+    const source = path.resolve(new URL('..', import.meta.url).pathname);
+    const tarballs = path.join(temp, 'tarballs'); mkdirSync(tarballs);
+    const npm = 'npm'; const npx = 'npx';
+    const packageManifest = JSON.parse(readFileSync(path.join(source, 'package.json')));
+    const launcherTarball = command(npm, ['pack', '--pack-destination', tarballs], { cwd: source });
+    const packages = {
+      'cash-burst': { name: 'cash-burst', manifest: packageManifest, tarball: { name: launcherTarball, path: path.join(tarballs, launcherTarball) } },
+    };
+    const native = target(); assert.ok(native);
+    for (const name of Object.keys(packageManifest.optionalDependencies)) {
+      const platform = name.slice('cash-burst-'.length);
+      const directory = path.join(temp, platform); cpSync(path.resolve(new URL(`../../platform/${platform}`, import.meta.url).pathname), directory, { recursive: true });
+      if (name === native) {
+        const bin = path.join(directory, 'bin'); mkdirSync(bin, { recursive: true });
+        writeFileSync(path.join(bin, binaryName()), '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)));\n'); chmodSync(path.join(bin, binaryName()), 0o755);
+      }
+      const tarball = command(npm, ['pack', '--pack-destination', tarballs], { cwd: directory });
+      packages[name] = { name, manifest: JSON.parse(readFileSync(path.join(directory, 'package.json'))), tarball: { name: tarball, path: path.join(tarballs, tarball) } };
+    }
+    registry = await localRegistry(packages);
+    const work = path.join(temp, 'empty work'); mkdirSync(work);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toLowerCase().startsWith('npm_')));
+    Object.assign(env, { npm_config_registry: registry.url, npm_config_cache: path.join(temp, 'cache'), npm_config_userconfig: path.join(temp, 'npmrc'), npm_config_audit: 'false', npm_config_fund: 'false' });
+    assert.equal(await commandAsync(npx, ['-y', 'cash-burst', 'install', '--client', 'codex'], { cwd: work, env }), '["install","--client","codex"]');
+  } finally {
+    if (registry) await registry.close();
+    rmSync(temp, { recursive: true, force: true });
+  }
 });
 
 test('package metadata, plugin, and skill have the public contract', () => {

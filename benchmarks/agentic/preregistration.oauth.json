@@ -1,0 +1,202 @@
+{
+  "schema_version": 10,
+  "registered_before_outcomes": true,
+  "registration_note": "Schema 10 is a new preregistration for the supported ChatGPT OAuth standalone compaction route. Schema 8 and schema 9 artifacts remain historical and are not reinterpreted or included.",
+  "supersedes": {
+    "schema8": "preregistration.json",
+    "schema9": "preregistration.native.json",
+    "outcomes_reused": false
+  },
+  "claim_boundary": "This plan is limited to the authenticated ChatGPT OAuth Codex route, the pinned BFCL multi-task session, and the registered controlled marker fault. It makes no claim about natural provider TTLs, the OpenAI Platform API, other providers, or broad workloads.",
+  "primary_question": "Across one persistent authenticated session containing BFCL tasks 109, 110, and 131 (20 official turns and 19 authenticated boundaries), can Adaptive use one supported standalone /responses/compact checkpoint to preserve exact official task scores and lower provider-reported raw tokens plus the normalized API-price-equivalent estimate versus none?",
+  "model": "gpt-5.6-terra",
+  "conditions": [
+    {
+      "name": "forced_cache_burst",
+      "description": "A no-log loopback relay keeps one caller-supplied OAuth prompt cache key stable and changes a fixed-length inert prefix marker to a fresh same-length phase at each authenticated outer-turn boundary. The marker is stable for all requests within that turn. This is a controlled fault injection, not a natural provider TTL claim."
+    }
+  ],
+  "policies": ["none", "adaptive"],
+  "primary_policies": ["adaptive"],
+  "repetitions": 3,
+  "seeds": [17, 42, 73],
+  "policy_latin_square": [["none", "adaptive"], ["adaptive", "none"]],
+  "registered_trajectory_count": 6,
+  "smoke": {
+    "repeat": 0,
+    "trajectory_count": 2,
+    "command": "python3 benchmarks/agentic/oauth_standalone_campaign.py --smoke --execute --run-id <run-id>",
+    "extension_rule": "Run the extension only when the smoke pair validator returns valid=true and the adaptive total estimate is lower with exact task-score parity."
+  },
+  "extension": {
+    "repetitions": 3,
+    "repeat_indices": [0, 1, 2],
+    "trajectory_count": 6,
+    "command": "python3 benchmarks/agentic/oauth_standalone_campaign.py --extend --smoke-run benchmarks/agentic/results/<passing-smoke-run> --execute --run-id <run-id>",
+    "required_pairs": 3,
+    "minimum_lower_cost_pairs": 2
+  },
+  "idle_mechanism": {
+    "idle_seconds": 5,
+    "cash_burst_ttl_seconds": 3,
+    "cash_burst_safety_margin_seconds": 1,
+    "background_settle_seconds": 15,
+    "upstream_timeout_seconds": 180,
+    "arm_timeout_seconds": 3600,
+    "idle_clock_anchor": "authenticated pinned-driver outer-turn boundary after the registered idle and bounded settle wait; relay elapsed time is not user intent",
+    "natural_provider_ttl_claim": false
+  },
+  "installer_retry": {
+    "max_attempts": 2,
+    "delay_seconds": 1.0,
+    "rule": "retry once only when the failed supported install left no launchd service, workflow journal, receipt, or service plist; otherwise fail closed"
+  },
+  "explicit_boundary_control": {
+    "transport": "per-trajectory random loopback endpoint plus bounded random secret; neither is retained in evidence",
+    "admission": "only the pinned BFCL driver signals after each completed official turn and the registered idle and settle waits",
+    "expected_signals": {"bfcl_v4_multi_turn_long_horizon": 19},
+    "expected_boundary_sequences": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+    "relay_rule": "ordinary foreground resumes consume exactly one pending authenticated boundary; standalone checkpoint traffic cannot consume it; malformed, replayed, or out-of-order signals fail closed"
+  },
+  "controlled_cache_burst": {
+    "location": "loopback relay after Cash Burst and before the authenticated ChatGPT OAuth endpoint",
+    "marker": "fixed-size inert HTML comment plus an ignore directive in the earliest safe instructions/developer prefix",
+    "marker_phase_mode": "per_boundary",
+    "stable_prompt_cache_key": true,
+    "same_length_phase_rule": "every phase uses a fresh lowercase-hex marker with identical byte and registered ASCII codepoint lengths",
+    "all_policy_overhead": "every relayed request carries one marker and every provider-reported token remains in accounting",
+    "natural_ttl_claim": false,
+    "scope_statement": "the marker proves only the registered controlled cache-burst behavior"
+  },
+  "cache_controls": {
+    "profile": "chatgpt_oauth_key_only",
+    "model": "gpt-5.6-terra",
+    "prompt_cache_key": "caller-supplied stable per-trajectory key; raw values never enter artifacts",
+    "prompt_cache_options": null,
+    "breakpoint": null,
+    "route_probe": {
+      "prompt_cache_key": "accepted",
+      "prompt_cache_options": "rejected",
+      "prompt_cache_breakpoint": "rejected"
+    },
+    "key_rotation": "none",
+    "cache_write_accounting": "provider-reported when exposed; zero/not-exposed is valid on the subscription route"
+  },
+  "standalone_compaction": {
+    "main_implementation": true,
+    "request_path": "/responses/compact",
+    "provider_route": "ChatGPT OAuth Responses-lite standalone endpoint",
+    "successful_compactions_at_most": 1,
+    "background_requests_forbidden_for_none": true,
+    "native_context_management": "not sent; schema 9 native probe rejected unsupported_value and is not part of this plan",
+    "round_trip_proof": "adaptive must expose one successful provider checkpoint and later foreground requests must structurally contain the opaque compaction item without retaining its bytes"
+  },
+  "accounting": {
+    "primary_source": "provider-reported usage counters and the registered API price table",
+    "raw_tokens": "sum provider input_tokens plus output_tokens across all successful /responses and standalone /responses/compact requests; cache reads remain part of raw input",
+    "cache_ratios": "cache_read_tokens/raw_input_tokens and cache_read_tokens/ordinary_uncached_input_tokens; ratios are descriptive only",
+    "normalized_api_price_equivalent_estimate": "ordinary uncached input at the ordinary input rate plus cache reads/writes at their registered rates plus output; checkpoint overhead is added separately",
+    "estimate_semantics": "subscription_route_normalized_api_price_equivalent_estimate_not_provider_charged_dollars",
+    "net_delta": "adaptive total estimate minus matched none; negative means estimated savings",
+    "all_events_required": true,
+    "economic_cost_gate": "adaptive must be strictly lower after standalone checkpoint overhead",
+    "unknown_usage_rejected": true
+  },
+  "comparison_gates": {
+    "exact_task_score_parity": "all three task score vectors and aggregate official success must exactly match none",
+    "provider_cache_accounting": "every provider event has raw input/output/cache-read/cache-write bins and deterministic estimate reconciliation",
+    "provider_request_alignment": "relay structural events align one-for-one with provider events, with standalone checkpoint path explicitly accounted",
+    "per_boundary_marker_phases": "each authenticated boundary has one fresh phase, phase lengths are equal, and phases never revert",
+    "in_turn_reuse": "when a turn has a second provider request, its stable phase must permit a positive provider cache read",
+    "standalone_compaction": "adaptive has at most one successful standalone compaction, with opaque item round-trip and a strictly smaller later foreground input",
+    "raw_provider_tokens": "adaptive raw provider input plus output tokens are strictly lower than none",
+    "normalized_api_price_equivalent_estimate": "adaptive input estimate and total estimate including checkpoint overhead are strictly lower than none",
+    "extension_decision": "support only when all three pairs pass every fail-closed gate, exact score parity holds, aggregate adaptive estimates are lower, and at least two pairs are lower"
+  },
+  "analysis": {
+    "required_complete_pairs": 3,
+    "minimum_lower_cost_pairs": 2,
+    "successful_compactions_required": 2,
+    "decision_rule": "A valid smoke is one complete pair with exact score parity, one adaptive standalone compaction, a verified controlled marker fault, and lower adaptive total estimate. The extension is supported only if all three registered pairs complete and the aggregate and pair-count economics gates pass; otherwise report NOT_SUPPORTED or INCONCLUSIVE without generalization."
+  },
+  "prices_nano_usd_per_token": {
+    "openai:gpt-5.6-terra": {
+      "input": 2500,
+      "output": 15000,
+      "cache_read": 250,
+      "cache_write": 3125,
+      "input_includes_cache_subsets": true,
+      "source_version": "openai-gpt-5.6-2026-07-29"
+    }
+  },
+  "suites": [
+    {
+      "name": "bfcl_v4_multi_turn_long_horizon",
+      "source_suite": "bfcl_v4_multi_turn",
+      "official_repository": "https://github.com/ShishirPatil/gorilla.git",
+      "revision": "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8",
+      "release": "bfcl-eval 2026.3.23",
+      "task_category": "multi_task_bfcl_session",
+      "task_selectors": [
+        "multi_turn_long_context/multi_turn_long_context_109",
+        "multi_turn_long_context/multi_turn_long_context_110",
+        "multi_turn_base/multi_turn_base_131"
+      ],
+      "expected_turn_count": 20,
+      "expected_boundary_count": 19,
+      "ground_truth_call_count": 22,
+      "long_context": true,
+      "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+      "wheel_sha256": "3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a",
+      "executor_semantics": {
+        "function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call",
+        "persistent_thread": true,
+        "state_scope": "each official task initial_config is deep-copied and reused for that task's turns"
+      },
+      "task_locks": {
+        "multi_turn_long_context/multi_turn_long_context_109": {
+          "category": "multi_turn_long_context",
+          "dataset": {"path": "bfcl_eval/data/BFCL_v4_multi_turn_long_context.json", "sha256": "78c3268c5cc8e97c0f4ec6c811b3b9a2bba14323b1830b7a874b06d822749324"},
+          "ground_truth": {"path": "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_long_context.json", "sha256": "e82aa0e839c39d23c64a05834f7ae024d7c9738ec21738ecee78dc876e3d0d18"},
+          "task_canonical_sha256": "d7d66016af3e62698cce6d276e54f2b4c577d270e6bd7116b7075badb1f5ce62",
+          "ground_truth_canonical_sha256": "6b0271f0d5b9a26011d19bd5118ac209c91e190a5bdeca4fd531eae21f713a38",
+          "function_docs": {"posting_api.json": "87f9fc404a06e4107d7c366f1399c596440e84c16cb119faf374b2f532d86e8b", "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d"},
+          "long_context": true,
+          "turn_count": 7,
+          "ground_truth_call_count": 7,
+          "expected_boundary_count": 6,
+          "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+          "executor_semantics": {"function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call", "argument": "long_context", "value": true, "state_scope": "initial_config is deep-copied on first instance and reused across official turns"}
+        },
+        "multi_turn_long_context/multi_turn_long_context_110": {
+          "category": "multi_turn_long_context",
+          "dataset": {"path": "bfcl_eval/data/BFCL_v4_multi_turn_long_context.json", "sha256": "78c3268c5cc8e97c0f4ec6c811b3b9a2bba14323b1830b7a874b06d822749324"},
+          "ground_truth": {"path": "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_long_context.json", "sha256": "e82aa0e839c39d23c64a05834f7ae024d7c9738ec21738ecee78dc876e3d0d18"},
+          "task_canonical_sha256": "7ada8f90b17df0aa3a23c2e4a074cb53f9ded1de48ed55606997182a28237283",
+          "ground_truth_canonical_sha256": "fa7f5bbd1393a6bd4bc0fe0e4cf7f5e71626d40f1123f79a58b714347242c51a",
+          "function_docs": {"ticket_api.json": "31324e0380782664fe82ba05bd23517808ad55692b45a5fe7c3d4d395fe4f0f8", "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d"},
+          "long_context": true,
+          "turn_count": 6,
+          "ground_truth_call_count": 8,
+          "expected_boundary_count": 5,
+          "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+          "executor_semantics": {"function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call", "argument": "long_context", "value": true, "state_scope": "initial_config is deep-copied on first instance and reused across official turns"}
+        },
+        "multi_turn_base/multi_turn_base_131": {
+          "category": "multi_turn_base",
+          "dataset": {"path": "bfcl_eval/data/BFCL_v4_multi_turn_base.json", "sha256": "1a21a995d06fd6f20ba55de7bced30ef953ec35e998f502ec2ecf4d66ef1c43a"},
+          "ground_truth": {"path": "bfcl_eval/data/possible_answer/BFCL_v4_multi_turn_base.json", "sha256": "1fee67823b317571649177dd89d63969feaae4e810cc7448ee55ba797fb7c8fc"},
+          "task_canonical_sha256": "2ea49766caea244141271da82b335db701f5b9a7474235bec651da4406a5f169",
+          "ground_truth_canonical_sha256": "86bc8dfa29c85ce915fe77f46854c21737410ccb69d14a81acae3889137fbff8",
+          "function_docs": {"message_api.json": "4d58ea933a5d2b280d7a52366617fb47fecd333d7b0e08e724db6fa12fb5f847", "trading_bot.json": "1a7933fd8f0cb8fbec38aeae05cb8c24132747cad4904fe1c13ac3d01fc22c2d"},
+          "long_context": false,
+          "turn_count": 7,
+          "ground_truth_call_count": 7,
+          "expected_boundary_count": 6,
+          "official_scorer": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker.multi_turn_checker",
+          "executor_semantics": {"function": "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call", "argument": "long_context", "value": false, "state_scope": "initial_config is deep-copied on first instance and reused across official turns"}
+        }
+      }
+    }
+  ]
+}

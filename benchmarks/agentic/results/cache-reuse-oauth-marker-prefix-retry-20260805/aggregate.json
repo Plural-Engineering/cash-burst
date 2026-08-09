@@ -1,0 +1,51 @@
+{
+  "claim_boundary": "Official task scores are unchanged upstream rewards/verifiers. The forced condition proves only the registered controlled-marker fault, not natural provider TTL expiry or general workload performance.",
+  "comparisons": [
+    {
+      "adaptive_successful_checkpoint_repeats": 0,
+      "baseline": "none",
+      "charged_cost_ratio": null,
+      "complete_pairs": 0,
+      "condition": "forced_cache_burst",
+      "exact_score_parity_pairs": 0,
+      "expected_pairs": 3,
+      "lower_cost_pairs": 0,
+      "missing_pairs": 3,
+      "policy": "adaptive",
+      "raw_token_ratio": null,
+      "registered_primary": true,
+      "success_difference": null,
+      "suite_breakdowns": {},
+      "support": "INCONCLUSIVE"
+    }
+  ],
+  "completed_official_trajectories": 0,
+  "decision": "INCONCLUSIVE: the complete preregistered 6-trajectory campaign and all fail-closed proof gates were not satisfied.",
+  "full_campaign": false,
+  "incomplete_status_counts": {
+    "incomplete_official_adapter": 2
+  },
+  "incomplete_trajectories": 2,
+  "interrupted": false,
+  "policy_totals": {
+    "forced_cache_burst": {
+      "adaptive": {
+        "charged_cost_nano_usd": 0,
+        "completed_count": 0,
+        "official_successes": 0,
+        "raw_total_input_plus_output_tokens": 0,
+        "trajectory_count": 1
+      },
+      "none": {
+        "charged_cost_nano_usd": 0,
+        "completed_count": 0,
+        "official_successes": 0,
+        "raw_total_input_plus_output_tokens": 0,
+        "trajectory_count": 1
+      }
+    }
+  },
+  "run_id": "cache-reuse-oauth-marker-prefix-retry-20260805",
+  "schema_version": 5,
+  "trajectory_count": 2
+}

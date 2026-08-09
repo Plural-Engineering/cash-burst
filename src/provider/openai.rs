@@ -8,6 +8,129 @@ use serde_json::{Value, json};
 
 const CHECKPOINT_INSTRUCTION: &str = "Return only a JSON object with required fields facts, decisions, constraints, open_tasks, artifacts, recent_context. Do not include credentials, secrets, hidden reasoning, or claims unsupported by the conversation.";
 
+fn is_gpt_5_6(model: &str) -> bool {
+    matches!(model, "gpt-5.6-terra" | "gpt-5.6-sol" | "gpt-5.6")
+}
+
+fn validate_prompt_cache_key(value: Option<&Value>) -> Result<Option<&str>, String> {
+    let Some(value) = value else { return Ok(None) };
+    let key = value
+        .as_str()
+        .filter(|key| !key.is_empty())
+        .ok_or("prompt_cache_key must be a non-empty string")?;
+    if key.len() > 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(
+            "prompt_cache_key must use at most 64 ASCII letters, digits, '_' or '-'".into(),
+        );
+    }
+    Ok(Some(key))
+}
+
+fn validate_prompt_cache_options(
+    value: Option<&Value>,
+    model: &str,
+) -> Result<Option<String>, String> {
+    let Some(value) = value else { return Ok(None) };
+    if !is_gpt_5_6(model) {
+        return Err("prompt_cache_options is supported only for GPT-5.6".into());
+    }
+    let options = value
+        .as_object()
+        .ok_or("prompt_cache_options must be an object")?;
+    if options
+        .keys()
+        .any(|key| !matches!(key.as_str(), "mode" | "ttl"))
+    {
+        return Err("prompt_cache_options contains an unsupported field".into());
+    }
+    if let Some(ttl) = options.get("ttl") {
+        if ttl.as_str() != Some("30m") {
+            return Err("GPT-5.6 prompt_cache_options.ttl must be 30m".into());
+        }
+    }
+    let mode = options.get("mode").map(|mode| {
+        mode.as_str()
+            .ok_or("prompt_cache_options.mode must be implicit or explicit")
+    });
+    let mode = match mode {
+        None => None,
+        Some(Ok(mode @ ("implicit" | "explicit"))) => Some(mode.to_owned()),
+        Some(Ok(_)) => return Err("prompt_cache_options.mode must be implicit or explicit".into()),
+        Some(Err(error)) => return Err(error.into()),
+    };
+    Ok(mode)
+}
+
+fn validate_prompt_cache_breakpoints(value: &Value) -> Result<bool, String> {
+    match value {
+        Value::Array(values) => values.iter().try_fold(false, |found, value| {
+            Ok(found || validate_prompt_cache_breakpoints(value)?)
+        }),
+        Value::Object(object) => {
+            let own = if let Some(breakpoint) = object.get("prompt_cache_breakpoint") {
+                let breakpoint = breakpoint
+                    .as_object()
+                    .ok_or("prompt_cache_breakpoint must be an object")?;
+                if breakpoint.keys().any(|key| key != "mode")
+                    || breakpoint.get("mode").and_then(Value::as_str) != Some("explicit")
+                {
+                    return Err(
+                        "prompt_cache_breakpoint.mode must be explicit and contain no other fields"
+                            .into(),
+                    );
+                }
+                true
+            } else {
+                false
+            };
+            object.values().try_fold(own, |found, value| {
+                Ok(found || validate_prompt_cache_breakpoints(value)?)
+            })
+        }
+        _ => Ok(false),
+    }
+}
+
+fn breakpoint_supported(value: &Value) -> bool {
+    matches!(
+        value.get("type").and_then(Value::as_str),
+        Some(
+            "input_text"
+                | "input_image"
+                | "input_file"
+                | "text"
+                | "image_url"
+                | "input_audio"
+                | "audio"
+                | "file"
+        )
+    )
+}
+
+fn mark_breakpoint(value: &mut Value) -> bool {
+    if let Some(content) = value.get_mut("content") {
+        if let Some(parts) = content.as_array_mut() {
+            if let Some(part) = parts
+                .iter_mut()
+                .rev()
+                .find(|part| breakpoint_supported(part))
+            {
+                part["prompt_cache_breakpoint"] = json!({"mode": "explicit"});
+                return true;
+            }
+        }
+    }
+    if breakpoint_supported(value) {
+        value["prompt_cache_breakpoint"] = json!({"mode": "explicit"});
+        return true;
+    }
+    false
+}
+
 fn is_native_compaction_item(item: &Value) -> bool {
     matches!(
         item.get("type").and_then(Value::as_str),
@@ -201,13 +324,11 @@ impl OpenAi {
 impl ProviderAdapter for OpenAi {
     fn inspect_request(&self, body: &Value, headers: &HeaderMap) -> Result<RequestFacts, String> {
         let header = explicit_header(headers)?;
-        let native = if self.allow_prompt_cache_key {
-            body.get("prompt_cache_key")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        } else {
-            None
-        };
+        let native_value = validate_prompt_cache_key(body.get("prompt_cache_key"))?;
+        let native = self
+            .allow_prompt_cache_key
+            .then(|| native_value.map(str::to_owned))
+            .flatten();
         if let (Some(a), Some(b)) = (&header, &native) {
             if a != b {
                 return Err("conflicting explicit session identities".into());
@@ -242,17 +363,9 @@ impl ProviderAdapter for OpenAi {
         if current_options.is_some() && legacy_retention.is_some() {
             return Err("prompt_cache_options and prompt_cache_retention are incompatible".into());
         }
-        let is_gpt_5_6 = matches!(model.as_str(), "gpt-5.6-terra" | "gpt-5.6-sol" | "gpt-5.6");
-        let ttl = if let Some(options) = current_options {
-            if !is_gpt_5_6 {
-                return Err("prompt_cache_options is supported only for GPT-5.6".into());
-            }
-            let value = options
-                .get("ttl")
-                .ok_or("prompt_cache_options.ttl is required")?;
-            if value.as_str() != Some("30m") {
-                return Err("GPT-5.6 prompt_cache_options.ttl must be 30m".into());
-            }
+        let is_gpt_5_6 = is_gpt_5_6(&model);
+        let ttl = if current_options.is_some() {
+            validate_prompt_cache_options(current_options, &model)?;
             Some(1800)
         } else if let Some(retention) = legacy_retention {
             if is_gpt_5_6 {
@@ -286,6 +399,79 @@ impl ProviderAdapter for OpenAi {
         };
         self.refresh_estimates(&mut facts)?;
         Ok(facts)
+    }
+    fn prepare_prompt_cache(
+        &self,
+        facts: &RequestFacts,
+        body: &Value,
+        stable_key: &str,
+    ) -> Result<Value, String> {
+        // GPT-5.6 is the only supported model family with explicit cache
+        // controls. Older models keep their caller-owned wire shape intact.
+        if !is_gpt_5_6(&facts.model) {
+            return Ok(body.clone());
+        }
+        validate_prompt_cache_key(body.get("prompt_cache_key"))?;
+        if stable_key.is_empty()
+            || stable_key.len() > 64
+            || !stable_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err("derived prompt cache key is invalid".into());
+        }
+        let caller_options_present = body.get("prompt_cache_options").is_some();
+        let caller_mode =
+            validate_prompt_cache_options(body.get("prompt_cache_options"), &facts.model)?;
+        let mut prepared = body.clone();
+        let object = prepared
+            .as_object_mut()
+            .ok_or("OpenAI request must be an object")?;
+        if !object.contains_key("prompt_cache_key") {
+            object.insert("prompt_cache_key".into(), Value::String(stable_key.into()));
+        }
+
+        let (existing_breakpoint, marked) = {
+            let input = object
+                .get_mut(self.key())
+                .ok_or("OpenAI request is missing conversation input")?;
+            let existing_breakpoint = validate_prompt_cache_breakpoints(input)?;
+            // Caller-owned options/breakpoints are never overwritten.  In
+            // particular, implicit mode remains implicit: adding a breakpoint
+            // there would create an extra paid cache write and change semantics.
+            if caller_options_present
+                || caller_mode.is_some()
+                || existing_breakpoint
+                || facts.cacheable_prefix_tokens < facts.profile.minimum_cacheable_tokens
+            {
+                (existing_breakpoint, false)
+            } else {
+                let items = input
+                    .as_array_mut()
+                    .ok_or("OpenAI conversation input must be an array")?;
+                let tail = facts.recent_turns.min(items.len());
+                if items.len() <= tail {
+                    (existing_breakpoint, false)
+                } else {
+                    let stable_index = items.len() - tail - 1;
+                    (
+                        existing_breakpoint,
+                        mark_breakpoint(&mut items[stable_index]),
+                    )
+                }
+            }
+        };
+        // Caller-owned options/breakpoints are never overwritten.  In
+        // particular, implicit mode remains implicit: adding a breakpoint
+        // there would create an extra paid cache write and change semantics.
+        if caller_options_present || caller_mode.is_some() || existing_breakpoint || !marked {
+            return Ok(prepared);
+        }
+        object.insert(
+            "prompt_cache_options".into(),
+            json!({"mode": "explicit", "ttl": "30m"}),
+        );
+        Ok(prepared)
     }
     fn usage_from_json(&self, body: &Value) -> Option<Usage> {
         let u = body
@@ -514,12 +700,12 @@ impl ProviderAdapter for OpenAi {
         if self.chat || !matches!(facts.provider, ProviderKind::OpenAiResponses) {
             return Ok(NativeCompactionRequest::Unsupported);
         }
-        // The ChatGPT OAuth backend is a distinct Responses route.  It
-        // accepts the request envelope but, in the currently deployed
-        // Responses-lite mode, silently returns an ordinary response instead
-        // of the required opaque compaction item.  Do not spend a real user
-        // turn on a requested-only negotiation: the proxy will use its
-        // provider compaction endpoint after the same cache-burst evidence.
+        // The ChatGPT OAuth backend is a distinct Responses route. The
+        // recorded native probe returned `unsupported_value` for
+        // `compact_threshold`, so this route has no usable foreground native
+        // contract. Do not spend a real user turn on a requested-only
+        // negotiation: the supported provider compaction endpoint is selected
+        // after the same cache-burst evidence.
         // The account-id header is the explicit route discriminator already
         // required by `openai_route`; it never contains a credential value.
         if headers.contains_key("chatgpt-account-id") {
@@ -672,6 +858,95 @@ mod tests {
         ] {
             assert!(adapter.inspect_request(&request, &headers()).is_err());
         }
+    }
+
+    #[test]
+    fn gpt_5_6_injects_stable_key_and_explicit_prefix_breakpoint() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let request = json!({
+            "model":"gpt-5.6-terra",
+            "input":[
+                {"role":"user","content":[{"type":"input_text","text":"x".repeat(5000)}]},
+                {"role":"assistant","content":[{"type":"output_text","text":"old"}]},
+                {"role":"user","content":[{"type":"input_text","text":"changing suffix"}]}
+            ]
+        });
+        let facts = adapter.inspect_request(&request, &headers()).unwrap();
+        let prepared = adapter
+            .prepare_prompt_cache(&facts, &request, "stable-session-key")
+            .unwrap();
+        assert_eq!(prepared["prompt_cache_key"], "stable-session-key");
+        assert_eq!(
+            prepared["prompt_cache_options"],
+            json!({"mode":"explicit", "ttl":"30m"})
+        );
+        assert_eq!(
+            prepared["input"][0]["content"][0]["prompt_cache_breakpoint"],
+            json!({"mode":"explicit"})
+        );
+        assert!(
+            prepared["input"][2]["content"][0]
+                .get("prompt_cache_breakpoint")
+                .is_none()
+        );
+        assert_eq!(
+            prepared["input"][2]["content"][0]["text"],
+            "changing suffix"
+        );
+    }
+
+    #[test]
+    fn gpt_5_6_preserves_caller_cache_controls_and_rejects_incompatible_fields() {
+        let adapter = OpenAi {
+            chat: false,
+            allow_prompt_cache_key: false,
+        };
+        let caller = json!({
+            "model":"gpt-5.6-terra",
+            "prompt_cache_key":"caller-key",
+            "prompt_cache_options":{"mode":"implicit","ttl":"30m"},
+            "input":[
+                {"role":"user","content":[{"type":"input_text","text":"x".repeat(5000),"prompt_cache_breakpoint":{"mode":"explicit"}}]},
+                {"role":"assistant","content":[{"type":"output_text","text":"old"}]},
+                {"role":"user","content":[{"type":"input_text","text":"suffix"}]}
+            ]
+        });
+        let facts = adapter.inspect_request(&caller, &headers()).unwrap();
+        let prepared = adapter
+            .prepare_prompt_cache(&facts, &caller, "derived-key")
+            .unwrap();
+        assert_eq!(prepared, caller);
+        assert!(
+            adapter
+                .inspect_request(
+                    &json!({
+                        "model":"gpt-5.6-terra",
+                        "prompt_cache_options":{"mode":"explicit","unexpected":true},
+                        "input":[]
+                    }),
+                    &headers()
+                )
+                .is_err()
+        );
+        let malformed_breakpoint = json!({
+            "model":"gpt-5.6-terra",
+            "input":[
+                {"role":"user","content":[{"type":"input_text","text":"x".repeat(5000),"prompt_cache_breakpoint":{"mode":"implicit"}}]},
+                {"role":"assistant","content":[{"type":"output_text","text":"old"}]},
+                {"role":"user","content":[{"type":"input_text","text":"suffix"}]}
+            ]
+        });
+        let malformed_facts = adapter
+            .inspect_request(&malformed_breakpoint, &headers())
+            .unwrap();
+        assert!(
+            adapter
+                .prepare_prompt_cache(&malformed_facts, &malformed_breakpoint, "derived-key")
+                .is_err()
+        );
     }
 
     #[test]

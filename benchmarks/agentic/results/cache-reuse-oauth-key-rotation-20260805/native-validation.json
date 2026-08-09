@@ -1,0 +1,378 @@
+{
+  "aggregate": {
+    "arm_metrics": {
+      "adaptive": {
+        "background_cost_nano_usd": 0,
+        "cache_hit_ratio": null,
+        "cache_to_non_cache_ratio": null,
+        "cache_write_tokens": 0,
+        "cached_input_tokens": 0,
+        "cached_tokens": 0,
+        "checkpoint_cost_nano_usd": 0,
+        "derived": {
+          "background_cost_nano_usd": 0,
+          "cache_hit_ratio": null,
+          "cache_to_non_cache_ratio": null,
+          "checkpoint_cost_nano_usd": 0,
+          "normalized_api_price_equivalent_estimate_input_nano_usd": 0,
+          "normalized_api_price_equivalent_estimate_output_nano_usd": 0,
+          "normalized_api_price_equivalent_estimate_total_nano_usd": 0,
+          "ordinary_uncached_input_tokens": 0
+        },
+        "estimate_semantics": "subscription_route_normalized_api_price_equivalent_estimate_not_provider_charged_dollars",
+        "legacy_compatibility_aliases": {
+          "charged_cost_nano_usd": 0,
+          "normalized_cost_equivalent_input_nano_usd": 0,
+          "total_cost_with_overhead_nano_usd": 0
+        },
+        "normalized_api_price_equivalent_estimate_input_nano_usd": 0,
+        "normalized_api_price_equivalent_estimate_output_nano_usd": 0,
+        "normalized_api_price_equivalent_estimate_total_nano_usd": 0,
+        "ordinary_uncached_input_tokens": 0,
+        "pricing_table_nano_usd_per_token": null,
+        "provider_reported": {
+          "cache_write_tokens": 0,
+          "cached_input_tokens": 0,
+          "cached_tokens": 0,
+          "raw_input_tokens": 0,
+          "raw_output_tokens": 0
+        },
+        "raw_input_tokens": 0,
+        "raw_output_tokens": 0,
+        "raw_total_input_plus_output_tokens": 0
+      },
+      "none": {
+        "background_cost_nano_usd": 0,
+        "cache_hit_ratio": 0.9027972441424115,
+        "cache_to_non_cache_ratio": 9.287774160077284,
+        "cache_write_tokens": 0,
+        "cached_input_tokens": 519168,
+        "cached_tokens": 519168,
+        "checkpoint_cost_nano_usd": 0,
+        "derived": {
+          "background_cost_nano_usd": 0,
+          "cache_hit_ratio": 0.9027972441424115,
+          "cache_to_non_cache_ratio": 9.287774160077284,
+          "checkpoint_cost_nano_usd": 0,
+          "normalized_api_price_equivalent_estimate_input_nano_usd": 269537000,
+          "normalized_api_price_equivalent_estimate_output_nano_usd": 10185000,
+          "normalized_api_price_equivalent_estimate_total_nano_usd": 279722000,
+          "ordinary_uncached_input_tokens": 55898
+        },
+        "estimate_semantics": "subscription_route_normalized_api_price_equivalent_estimate_not_provider_charged_dollars",
+        "legacy_compatibility_aliases": {
+          "charged_cost_nano_usd": 279722000,
+          "normalized_cost_equivalent_input_nano_usd": 269537000,
+          "total_cost_with_overhead_nano_usd": 279722000
+        },
+        "normalized_api_price_equivalent_estimate_input_nano_usd": 269537000,
+        "normalized_api_price_equivalent_estimate_output_nano_usd": 10185000,
+        "normalized_api_price_equivalent_estimate_total_nano_usd": 279722000,
+        "ordinary_uncached_input_tokens": 55898,
+        "pricing_table_nano_usd_per_token": {
+          "openai:gpt-5.6-terra": {
+            "cache_read": 250,
+            "cache_write": 3125,
+            "input": 2500,
+            "input_includes_cache_subsets": true,
+            "output": 15000,
+            "source_version": "openai-gpt-5.6-2026-07-29"
+          }
+        },
+        "provider_reported": {
+          "cache_write_tokens": 0,
+          "cached_input_tokens": 519168,
+          "cached_tokens": 519168,
+          "raw_input_tokens": 575066,
+          "raw_output_tokens": 679
+        },
+        "raw_input_tokens": 575066,
+        "raw_output_tokens": 679,
+        "raw_total_input_plus_output_tokens": 575745
+      }
+    },
+    "background_cost_nano_usd_adaptive": 0,
+    "background_cost_nano_usd_none": 0,
+    "cache_hit_ratio_adaptive": null,
+    "cache_hit_ratio_none": 0.9027972441424115,
+    "cache_to_non_cache_ratio_adaptive": null,
+    "cache_to_non_cache_ratio_none": 9.287774160077284,
+    "cache_write_tokens_adaptive": 0,
+    "cache_write_tokens_none": 0,
+    "cached_input_tokens_adaptive": 0,
+    "cached_input_tokens_none": 519168,
+    "cached_tokens_adaptive": 0,
+    "cached_tokens_none": 519168,
+    "checkpoint_cost_nano_usd_adaptive": 0,
+    "checkpoint_cost_nano_usd_none": 0,
+    "derived": {
+      "adaptive": {
+        "background_cost_nano_usd": 0,
+        "cache_hit_ratio": null,
+        "cache_to_non_cache_ratio": null,
+        "checkpoint_cost_nano_usd": 0,
+        "normalized_api_price_equivalent_estimate_input_nano_usd": 0,
+        "normalized_api_price_equivalent_estimate_output_nano_usd": 0,
+        "normalized_api_price_equivalent_estimate_total_nano_usd": 0,
+        "ordinary_uncached_input_tokens": 0
+      },
+      "none": {
+        "background_cost_nano_usd": 0,
+        "cache_hit_ratio": 0.9027972441424115,
+        "cache_to_non_cache_ratio": 9.287774160077284,
+        "checkpoint_cost_nano_usd": 0,
+        "normalized_api_price_equivalent_estimate_input_nano_usd": 269537000,
+        "normalized_api_price_equivalent_estimate_output_nano_usd": 10185000,
+        "normalized_api_price_equivalent_estimate_total_nano_usd": 279722000,
+        "ordinary_uncached_input_tokens": 55898
+      }
+    },
+    "economic_meaning": "Cached tokens remain part of provider-reported raw input. Savings require adaptive normalized API price-equivalent estimate total to be lower after ordinary uncached input, cache-read/cache-write charges, and checkpoint/background overhead. Cache ratios alone are not savings.",
+    "legacy_compatibility_aliases": {
+      "charged_cost_nano_usd_adaptive": 0,
+      "charged_cost_nano_usd_none": 279722000,
+      "net_cost_delta_nano_usd": -279722000,
+      "net_cost_delta_percent": -100.0,
+      "total_cost_with_overhead_nano_usd_adaptive": 0,
+      "total_cost_with_overhead_nano_usd_none": 279722000
+    },
+    "normalized_api_price_equivalent_estimate_delta_nano_usd": -279722000,
+    "normalized_api_price_equivalent_estimate_delta_percent": -100.0,
+    "normalized_api_price_equivalent_estimate_input_nano_usd_adaptive": 0,
+    "normalized_api_price_equivalent_estimate_input_nano_usd_none": 269537000,
+    "normalized_api_price_equivalent_estimate_output_nano_usd_adaptive": 0,
+    "normalized_api_price_equivalent_estimate_output_nano_usd_none": 10185000,
+    "normalized_api_price_equivalent_estimate_total_nano_usd_adaptive": 0,
+    "normalized_api_price_equivalent_estimate_total_nano_usd_none": 279722000,
+    "ordinary_uncached_input_tokens_adaptive": 0,
+    "ordinary_uncached_input_tokens_none": 55898,
+    "pricing_table_nano_usd_per_token": {
+      "openai:gpt-5.6-terra": {
+        "cache_read": 250,
+        "cache_write": 3125,
+        "input": 2500,
+        "input_includes_cache_subsets": true,
+        "output": 15000,
+        "source_version": "openai-gpt-5.6-2026-07-29"
+      }
+    },
+    "pricing_table_nano_usd_per_token_adaptive": null,
+    "pricing_table_nano_usd_per_token_none": {
+      "openai:gpt-5.6-terra": {
+        "cache_read": 250,
+        "cache_write": 3125,
+        "input": 2500,
+        "input_includes_cache_subsets": true,
+        "output": 15000,
+        "source_version": "openai-gpt-5.6-2026-07-29"
+      }
+    },
+    "provider_reported": {
+      "adaptive": {
+        "cache_write_tokens": 0,
+        "cached_input_tokens": 0,
+        "cached_tokens": 0,
+        "raw_input_tokens": 0,
+        "raw_output_tokens": 0
+      },
+      "none": {
+        "cache_write_tokens": 0,
+        "cached_input_tokens": 519168,
+        "cached_tokens": 519168,
+        "raw_input_tokens": 575066,
+        "raw_output_tokens": 679
+      }
+    },
+    "raw_input_tokens_adaptive": 0,
+    "raw_input_tokens_none": 575066,
+    "raw_output_tokens_adaptive": 0,
+    "raw_output_tokens_none": 679,
+    "raw_total_input_plus_output_tokens_adaptive": 0,
+    "raw_total_input_plus_output_tokens_none": 575745
+  },
+  "comparisons": [
+    {
+      "arm_metrics": {
+        "adaptive": {
+          "background_cost_nano_usd": null,
+          "cache_hit_ratio": null,
+          "cache_to_non_cache_ratio": null,
+          "cache_write_tokens": null,
+          "cached_input_tokens": null,
+          "cached_tokens": null,
+          "checkpoint_cost_nano_usd": null,
+          "derived": {
+            "background_cost_nano_usd": null,
+            "cache_hit_ratio": null,
+            "cache_to_non_cache_ratio": null,
+            "checkpoint_cost_nano_usd": null,
+            "estimate_semantics": null,
+            "normalized_api_price_equivalent_estimate_input_nano_usd": null,
+            "normalized_api_price_equivalent_estimate_output_nano_usd": null,
+            "normalized_api_price_equivalent_estimate_total_nano_usd": null,
+            "ordinary_uncached_input_tokens": null
+          },
+          "estimate_semantics": null,
+          "legacy_compatibility_aliases": {},
+          "normalized_api_price_equivalent_estimate_input_nano_usd": null,
+          "normalized_api_price_equivalent_estimate_output_nano_usd": null,
+          "normalized_api_price_equivalent_estimate_total_nano_usd": null,
+          "ordinary_uncached_input_tokens": null,
+          "pricing_table_nano_usd_per_token": null,
+          "provider_reported": {
+            "cache_write_tokens": null,
+            "cached_input_tokens": null,
+            "cached_tokens": null,
+            "raw_input_tokens": null,
+            "raw_output_tokens": null
+          },
+          "raw_input_tokens": null,
+          "raw_output_tokens": null,
+          "raw_total_input_plus_output_tokens": null
+        },
+        "none": {
+          "background_cost_nano_usd": 0,
+          "cache_hit_ratio": 0.9027972441424115,
+          "cache_to_non_cache_ratio": 9.287774160077284,
+          "cache_write_tokens": 0,
+          "cached_input_tokens": 519168,
+          "cached_tokens": 519168,
+          "checkpoint_cost_nano_usd": 0,
+          "derived": {
+            "background_cost_nano_usd": 0,
+            "cache_hit_ratio": 0.9027972441424115,
+            "cache_to_non_cache_ratio": 9.287774160077284,
+            "checkpoint_cost_nano_usd": 0,
+            "estimate_semantics": "subscription_route_normalized_api_price_equivalent_estimate_not_provider_charged_dollars",
+            "normalized_api_price_equivalent_estimate_input_nano_usd": 269537000,
+            "normalized_api_price_equivalent_estimate_output_nano_usd": 10185000,
+            "normalized_api_price_equivalent_estimate_total_nano_usd": 279722000,
+            "ordinary_uncached_input_tokens": 55898
+          },
+          "estimate_semantics": "subscription_route_normalized_api_price_equivalent_estimate_not_provider_charged_dollars",
+          "legacy_compatibility_aliases": {
+            "charged_cost_nano_usd": 279722000,
+            "normalized_charged_input_nano_usd": 269537000,
+            "normalized_cost_equivalent_input_nano_usd": 269537000,
+            "total_cost_with_overhead_nano_usd": 279722000
+          },
+          "normalized_api_price_equivalent_estimate_input_nano_usd": 269537000,
+          "normalized_api_price_equivalent_estimate_output_nano_usd": 10185000,
+          "normalized_api_price_equivalent_estimate_total_nano_usd": 279722000,
+          "ordinary_uncached_input_tokens": 55898,
+          "pricing_table_nano_usd_per_token": {
+            "openai:gpt-5.6-terra": {
+              "cache_read": 250,
+              "cache_write": 3125,
+              "input": 2500,
+              "input_includes_cache_subsets": true,
+              "output": 15000,
+              "source_version": "openai-gpt-5.6-2026-07-29"
+            }
+          },
+          "provider_reported": {
+            "cache_write_tokens": 0,
+            "cached_input_tokens": 519168,
+            "cached_tokens": 519168,
+            "raw_input_tokens": 575066,
+            "raw_output_tokens": 679
+          },
+          "raw_input_tokens": 575066,
+          "raw_output_tokens": 679,
+          "raw_total_input_plus_output_tokens": 575745
+        }
+      },
+      "background_cost_nano_usd_adaptive": null,
+      "background_cost_nano_usd_none": 0,
+      "cache_hit_ratio_adaptive": null,
+      "cache_hit_ratio_none": 0.9027972441424115,
+      "cache_to_non_cache_ratio_adaptive": null,
+      "cache_to_non_cache_ratio_none": 9.287774160077284,
+      "cache_write_tokens_adaptive": null,
+      "cache_write_tokens_none": 0,
+      "cached_input_tokens_adaptive": null,
+      "cached_input_tokens_none": 519168,
+      "cached_tokens_adaptive": null,
+      "cached_tokens_none": 519168,
+      "checkpoint_cost_nano_usd_adaptive": null,
+      "checkpoint_cost_nano_usd_none": 0,
+      "key": "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst",
+      "legacy_compatibility_aliases": {
+        "charged_cost_nano_usd_adaptive": 0,
+        "charged_cost_nano_usd_none": 279722000,
+        "charged_cost_saving_nano_usd": 279722000,
+        "net_cost_delta_nano_usd": -279722000,
+        "net_cost_delta_percent": -100.0,
+        "normalized_input_cost_nano_usd_adaptive": 0,
+        "normalized_input_cost_nano_usd_none": 269537000,
+        "total_cost_saving_nano_usd": 279722000,
+        "total_cost_with_overhead_nano_usd_adaptive": 0,
+        "total_cost_with_overhead_nano_usd_none": 279722000
+      },
+      "native_event_index": null,
+      "net_normalized_api_price_equivalent_estimate_delta_nano_usd": -279722000,
+      "net_normalized_api_price_equivalent_estimate_delta_percent": -100.0,
+      "normalized_api_price_equivalent_estimate_input_nano_usd_adaptive": null,
+      "normalized_api_price_equivalent_estimate_input_nano_usd_none": 269537000,
+      "normalized_api_price_equivalent_estimate_input_saving_nano_usd": 269537000,
+      "normalized_api_price_equivalent_estimate_output_nano_usd_adaptive": null,
+      "normalized_api_price_equivalent_estimate_output_nano_usd_none": 10185000,
+      "normalized_api_price_equivalent_estimate_saving_nano_usd": 279722000,
+      "normalized_api_price_equivalent_estimate_total_nano_usd_adaptive": null,
+      "normalized_api_price_equivalent_estimate_total_nano_usd_none": 279722000,
+      "official_score_parity": true,
+      "ordinary_uncached_input_tokens_adaptive": null,
+      "ordinary_uncached_input_tokens_none": 55898,
+      "post_compaction_rewrite_index": null,
+      "raw_input_tokens_adaptive": null,
+      "raw_input_tokens_none": 575066,
+      "raw_output_tokens_adaptive": null,
+      "raw_output_tokens_none": 679,
+      "raw_token_saving": 575745,
+      "raw_tokens_adaptive": 0,
+      "raw_tokens_none": 575745,
+      "subsequent_input_tokens_adaptive": 0,
+      "subsequent_input_tokens_none": 0
+    }
+  ],
+  "decision": "INCONCLUSIVE",
+  "economic_meaning": "Cached tokens remain part of provider-reported raw input. Savings require adaptive normalized API price-equivalent estimate total to be lower after ordinary uncached input, cache-read/cache-write charges, and checkpoint/background overhead. Cache ratios alone are not savings.",
+  "errors": [
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: official trajectory did not complete all existing gates",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: official BFCL success is not true",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: pinned official source proof is missing",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: traffic did not route through Cash Burst",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: BFCL driver did not emit six authenticated boundaries",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: BFCL provider turn count is below the registered task turns",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: relay proof is not safe for outcomes",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: provider-reported cache burst was not verified",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: relay/provider event alignment is incomplete",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: provider did not report a zero-read burst at OAuth key rotation",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: OAuth key rotation did not strictly collapse cache-hit ratio",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none: none policy did not expose the registered cache burst",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: official trajectory did not complete all existing gates",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: official BFCL success is not true",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: pinned official source proof is missing",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: traffic did not route through Cash Burst",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: BFCL driver did not emit six authenticated boundaries",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: provider metrics unavailable",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: BFCL provider turn count is below the registered task turns",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: provider ledger has fewer requests than the registered task turns",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: relay proof is not safe for outcomes",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: provider-reported cache burst was not verified",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: authenticated idle boundary sequence drifted",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: relay ledger is missing",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: provider never reported a reusable cache read",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: adaptive requires exactly one observed native compaction",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive: native compaction was not armed after a verified burst",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst: provider request counts differ",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst: adaptive subsequent provider input is not lower than matched none",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst: adaptive has no post-compaction rewritten foreground context"
+  ],
+  "mode": "smoke",
+  "route": "codex_app_server -> cash_burst -> chatgpt_oauth_responses",
+  "schema_version": 9,
+  "trajectory_count": 2,
+  "valid": false,
+  "validator_returncode": 2
+}

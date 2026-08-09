@@ -1,9 +1,9 @@
 # Cash Burst
 
 Cash Burst is a local loopback proxy for explicitly identified OpenAI and
-Anthropic conversations. Before a provider prompt-cache window expires, its
-daemon can make one useful, validated checkpoint. It never sends throwaway
-keepalives and never edits the client transcript.
+Anthropic conversations. After one hour without successful session activity,
+its daemon makes one useful, validated checkpoint. It never waits to observe a
+cache miss, sends throwaway keepalives, or edits the client transcript.
 
 ```text
 client -> loopback Cash Burst proxy -> OpenAI or Anthropic
@@ -19,9 +19,9 @@ idempotent:
 
 ```sh
 npx -y cash-burst install --client codex
-cash-burst status
-cash-burst doctor --json
-cash-burst stats --since 7d --provider openai
+npx -y cash-burst status
+npx -y cash-burst doctor --json
+npx -y cash-burst stats --since 7d --provider openai
 ```
 
 The daemon, not the npm package or Codex skill, performs automatic idle
@@ -55,10 +55,10 @@ making a provider request. Re-run `install --client codex` to upgrade. Use
 `uninstall` to stop and remove the service while keeping metrics, or
 `uninstall --purge-data` only when you explicitly intend to delete metrics.
 
-Known limitations: unknown models require an explicit policy profile; provider
-cache retention is a policy input rather than a guarantee. CI only verifies the
-integrated local executable and package behavior; it does not claim live
-provider-cache proof.
+Known limitations: provider cache retention is not guaranteed. A provider may
+retain a cheap cached prefix beyond one hour, so compaction can reduce raw
+context tokens while increasing API cost. CI verifies the integrated local
+executable and package behavior; it does not claim live provider-cache proof.
 
 ## Local development and mock quickstart
 

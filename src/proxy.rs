@@ -1,14 +1,9 @@
 //! Loopback reverse proxy. Streaming bodies are forwarded byte-for-byte.
 use crate::{
-    checkpoint::{
-        checkpoint_cost_micro_usd, observed_reuse_economic_decision, request_economic_decision,
-        validate,
-    },
+    checkpoint::{checkpoint_cost_micro_usd, request_economic_decision, validate},
     config::{CompactionPolicy, Config},
     model::{Checkpoint, RequestFacts, Usage},
-    provider::{
-        NativeCompactionRequest, adapter, contains_sensitive_state_for_provider, kind_for_path,
-    },
+    provider::{adapter, contains_sensitive_state_for_provider, kind_for_path},
     scheduler::Scheduler,
     sessions::{CacheObservation, SessionRegistry},
     store::{CheckpointRecoveryRequest, Store, metrics::MetricEvent},
@@ -35,6 +30,11 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+
+/// Adaptive's cache-expiry policy is deliberately temporal. Provider cache
+/// counters are outcome accounting only and cannot shorten, postpone, or veto
+/// this one-hour boundary.
+pub const ADAPTIVE_IDLE_COMPACTION_SECS: u64 = 60 * 60;
 
 #[derive(Clone)]
 pub struct ProxyState {
@@ -104,6 +104,14 @@ fn checkpoint_target<'a>(
         },
         _ => upstream_target(kind, headers, config),
     }
+}
+
+fn api_prompt_cache_controls_allowed(
+    kind: crate::model::ProviderKind,
+    headers: &HeaderMap,
+) -> bool {
+    matches!(kind, crate::model::ProviderKind::OpenAiResponses)
+        && matches!(openai_route(headers), Ok(OpenAiRoute::Api))
 }
 
 pub fn router(state: ProxyState) -> Router {
@@ -378,45 +386,39 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
         },
         None => json,
     };
-    let mut native_compaction_requested = false;
-    // Adaptive policy never schedules a paid background request. Once a
-    // completed foreground usage record proves a cache burst, arm only this
-    // next real client turn through the provider-native wire contract.
-    if guard.active_checkpoint().is_none()
-        && matches!(state.config.compaction_policy, CompactionPolicy::Adaptive)
-        && guard.native_compaction_pending()
+    // Adaptive never changes a foreground request to probe, preserve, or
+    // infer cache state. Its one provider operation is the standalone
+    // compaction scheduled after a full idle hour.
+    let native_compaction_requested = false;
+    // GPT-5.6 explicit prompt caching is metadata-only: derive a stable,
+    // keyed session cache key and mark one reusable prefix breakpoint on the
+    // official API route. The ChatGPT OAuth Responses-lite route is a
+    // different provider surface: the smallest accepted control is its
+    // caller-supplied `prompt_cache_key`; it rejects API-only options and
+    // breakpoints. Preserve that native key untouched rather than injecting
+    // fields the route cannot accept.
+    let mut cache_controls_changed = false;
+    // Generic clients' private header is deliberately not promoted to a
+    // provider-visible cache key: doing so would rewrite otherwise untouched
+    // traffic. Codex/explicit callers already carry the native key and opt in
+    // to these GPT-5.6 controls.
+    if !sensitive_state
+        && api_prompt_cache_controls_allowed(kind, &request_headers)
+        && upstream_json.get("prompt_cache_key").is_some()
     {
-        match provider.prepare_native_compaction(&facts, &headers) {
-            Ok(NativeCompactionRequest::Injected {
-                body,
-                headers: native_headers,
-            }) => {
-                upstream_json = body;
-                headers = native_headers;
-                guard.consume_native_compaction();
-                native_compaction_requested = true;
+        let stable_key = state.store.session_hash(&facts.session_id);
+        let prepared = match provider.prepare_prompt_cache(&facts, &upstream_json, &stable_key) {
+            Ok(value) => value,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "invalid prompt cache controls").into_response();
             }
-            Ok(NativeCompactionRequest::CallerConfigured)
-            | Ok(NativeCompactionRequest::Unsupported)
-            | Err(_) => {
-                // Caller-owned or malformed negotiation is not ours to
-                // override. Drop the one-shot admission so a later branch
-                // cannot inherit stale cache evidence.
-                guard.consume_native_compaction();
-            }
-            Ok(NativeCompactionRequest::StandaloneOnly) => {
-                // This route has a first-class standalone endpoint but no
-                // foreground native response contract. Select it directly
-                // after the verified hit -> explicit zero-read burst; never
-                // emit a synthetic keepalive or requested-only turn.
-                if guard.select_background_compaction() {
-                    guard.consume_native_compaction();
-                }
-            }
-        }
+        };
+        cache_controls_changed = prepared != upstream_json;
+        upstream_json = prepared;
     }
     // Parsing is only for inspection.  An unrewritten client request must
-    // retain its exact bytes (whitespace, key ordering, and numeric spelling).
+    // retain its exact bytes (whitespace, key ordering, and numeric spelling)
+    // when no provider-native cache metadata was added.
     let rewritten = guard.active_checkpoint().is_some();
     if rewritten {
         let mut forwarded_facts = facts.clone();
@@ -431,7 +433,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
                 .into_response();
         }
     }
-    let upstream_body = if !rewritten && !native_compaction_requested {
+    let upstream_body = if !rewritten && !native_compaction_requested && !cache_controls_changed {
         body
     } else {
         match serde_json::to_vec(&upstream_json) {
@@ -443,7 +445,7 @@ async fn handle(State(state): State<ProxyState>, request: Request<Body>) -> Resp
     };
     // Rewriting changes the byte length; reqwest must generate a fresh
     // Content-Length rather than forwarding the client's original value.
-    if rewritten || native_compaction_requested {
+    if rewritten || native_compaction_requested || cache_controls_changed {
         headers.remove(http::header::CONTENT_LENGTH);
     }
     let (base, upstream_path) = match upstream_target(kind, &request_headers, &state.config) {
@@ -558,23 +560,10 @@ async fn complete_success(
     let cache_observation = usage.as_ref().map_or(CacheObservation::None, |usage| {
         guard.observe_cache_usage(usage)
     });
-    if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive)
-        && matches!(cache_observation, CacheObservation::VerifiedBurst)
-        && guard.chatgpt_oauth_route()
-    {
-        // The ChatGPT OAuth Responses-lite route has no usable foreground
-        // native compaction response. Arm the real provider compaction
-        // endpoint immediately from the same verified burst, then consume the
-        // one-shot foreground admission so a later user turn is never spent
-        // on a requested-only negotiation.
-        if guard.select_background_compaction() {
-            guard.consume_native_compaction();
-        }
-    }
     if let Some(usage) = usage.as_ref() {
-        if guard.record_provider_usage(usage) && usage.cache_read_reported {
-            guard.record_post_idle_reuse();
-        }
+        // Preserve provider bins for the ordinary outcome ledger. They are
+        // intentionally not an Adaptive admission input.
+        let _ = guard.record_provider_usage(usage);
     }
     // Provider bins are only known after the response completes. Use the
     // generation's current facts for accounting; the decoder snapshot passed
@@ -654,16 +643,7 @@ async fn schedule_checkpoint(state: ProxyState, id: String, generation: u64) {
     let Some((scheduled_facts, _)) = state.sessions.idle_snapshot(&id, generation).await else {
         return;
     };
-    let ttl = scheduled_facts.ttl_secs;
-    let margin = if matches!(
-        scheduled_facts.provider,
-        crate::model::ProviderKind::AnthropicMessages
-    ) {
-        state.config.safety_margin_anthropic_secs
-    } else {
-        state.config.safety_margin_openai_secs
-    };
-    let after = Duration::from_secs(ttl.saturating_sub(margin));
+    let after = checkpoint_delay(&state.config, &scheduled_facts);
     if after.is_zero() {
         return;
     }
@@ -677,6 +657,22 @@ async fn schedule_checkpoint(state: ProxyState, id: String, generation: u64) {
         })
         .await;
 }
+
+fn checkpoint_delay(config: &Config, facts: &RequestFacts) -> Duration {
+    if matches!(config.compaction_policy, CompactionPolicy::Adaptive) {
+        return Duration::from_secs(ADAPTIVE_IDLE_COMPACTION_SECS);
+    }
+    let margin = if matches!(
+        facts.provider,
+        crate::model::ProviderKind::AnthropicMessages
+    ) {
+        config.safety_margin_anthropic_secs
+    } else {
+        config.safety_margin_openai_secs
+    };
+    Duration::from_secs(facts.ttl_secs.saturating_sub(margin))
+}
+
 async fn checkpoint_once(
     state: ProxyState,
     id: String,
@@ -702,35 +698,6 @@ async fn checkpoint_once(
         // while the scheduler observes this blocked generation.
         return;
     }
-    let observed_post_idle_reuses =
-        if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive) {
-            // Reaching the authenticated idle boundary is itself evidence for a
-            // future resume, even when no burst admission is pending. A later
-            // completed foreground turn is what increments the exact-session
-            // provider-accounted reuse count.
-            let _ = state.sessions.mark_idle_boundary(&id, generation).await;
-            if !state
-                .sessions
-                .background_compaction_ready(&id, generation)
-                .await
-            {
-                return;
-            }
-            let Some(adaptive_state) = state
-                .sessions
-                .adaptive_checkpoint_state(&id, generation)
-                .await
-            else {
-                return;
-            };
-            let crate::sessions::AdaptiveCheckpointState::ObservedReuse(reuses) = adaptive_state
-            else {
-                return;
-            };
-            reuses
-        } else {
-            0
-        };
     if matches!(state.config.compaction_policy, CompactionPolicy::KeepWarm) {
         if !facts.keep_warm_safe {
             record_background(&state, &facts, "keep_warm", "unsafe_stateful_skip", None).await;
@@ -749,19 +716,16 @@ async fn checkpoint_once(
     let profile = &facts.profile;
     let economic_estimate = if matches!(state.config.compaction_policy, CompactionPolicy::Adaptive)
     {
-        let decision = observed_reuse_economic_decision(&facts, observed_post_idle_reuses);
-        if !decision.as_ref().is_some_and(|decision| decision.accepted) {
-            record_background(&state, &facts, "checkpoint", "economic_reject", None).await;
-            return;
-        }
+        // Exactly one attempt is admitted at the temporal boundary. Cache
+        // usage and projected savings remain ledger data, never a live veto.
         if !state
             .sessions
-            .take_background_compaction(&id, generation)
+            .take_adaptive_idle_compaction(&id, generation)
             .await
         {
             return;
         }
-        decision
+        None
     } else {
         let decision = request_economic_decision(&facts);
         if matches!(state.config.compaction_policy, CompactionPolicy::Always) {
@@ -1845,13 +1809,14 @@ impl Stream for Tee {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackgroundResponseExpectation, OpenAiRoute, SseParser, background_response_success,
+        ADAPTIVE_IDLE_COMPACTION_SECS, BackgroundResponseExpectation, OpenAiRoute, SseParser,
+        api_prompt_cache_controls_allowed, background_response_success, checkpoint_delay,
         estimates, forward_headers, native_openai_compaction_envelope, openai_route,
         upstream_client, upstream_target,
     };
     use crate::{
         checkpoint::estimated_gross_savings_from_usage,
-        config::Config,
+        config::{CompactionPolicy, Config},
         model::{ProviderKind, RequestFacts, Usage, UsagePricingSemantics},
         provider::{adapter, model_profile},
     };
@@ -1897,6 +1862,68 @@ mod tests {
         chatgpt.insert("x-api-key", http::HeaderValue::from_static("redacted"));
         assert!(openai_route(&chatgpt).is_err());
         assert!(openai_route(&http::HeaderMap::new()).is_err());
+    }
+    #[test]
+    fn api_only_prompt_cache_controls_never_target_chatgpt_oauth() {
+        let mut api = http::HeaderMap::new();
+        api.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer redacted"),
+        );
+        assert!(api_prompt_cache_controls_allowed(
+            ProviderKind::OpenAiResponses,
+            &api
+        ));
+        api.insert(
+            "chatgpt-account-id",
+            http::HeaderValue::from_static("account"),
+        );
+        assert!(!api_prompt_cache_controls_allowed(
+            ProviderKind::OpenAiResponses,
+            &api
+        ));
+        assert!(!api_prompt_cache_controls_allowed(
+            ProviderKind::OpenAiChat,
+            &api
+        ));
+    }
+    #[test]
+    fn adaptive_idle_delay_is_fixed_at_one_hour_not_the_provider_ttl() {
+        let mut config = Config::default();
+        config.compaction_policy = CompactionPolicy::Adaptive;
+        config.safety_margin_openai_secs = 59;
+        let facts = RequestFacts {
+            provider: ProviderKind::OpenAiResponses,
+            model: "gpt-5.6-terra".into(),
+            session_id: "one-hour".into(),
+            stream: false,
+            ttl_secs: 60,
+            whole_request_tokens: 4096,
+            cacheable_prefix_tokens: 4096,
+            estimated_compacted_input_tokens: 128,
+            observed_total_input_tokens: None,
+            observed_cache_read_tokens: None,
+            observed_cache_write_tokens: None,
+            cache_write_price_known: true,
+            profile: model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", Some(60))
+                .expect("known model"),
+            canonical: serde_json::json!({"input": "stable"}),
+            recent_turns: 0,
+            source_lineage: crate::model::SourceLineage {
+                digest: [7; 32],
+                item_count: 1,
+            },
+            keep_warm_safe: false,
+        };
+        assert_eq!(
+            checkpoint_delay(&config, &facts),
+            std::time::Duration::from_secs(ADAPTIVE_IDLE_COMPACTION_SECS)
+        );
+        config.compaction_policy = CompactionPolicy::Always;
+        assert_eq!(
+            checkpoint_delay(&config, &facts),
+            std::time::Duration::from_secs(1)
+        );
     }
     #[test]
     fn fragmented_crlf_and_eof_require_terminal_event() {

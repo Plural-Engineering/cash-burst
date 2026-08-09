@@ -41,6 +41,29 @@ def _provenance() -> dict:
 
 def _record(before: list[str], after: list[str], *, provenance: bool = True) -> dict:
     raw = fixed.long_horizon.campaign.reconcile_process_snapshots(before, after)
+    # The v4 normalizer receives the broad pre-scope snapshot from an arm and
+    # then applies the relay/session proof before handing ownership to the
+    # campaign reconciler.  The campaign reconciler intentionally ignores
+    # external desktop processes, so restore only that ambient drift here for
+    # the normalizer contract tests; owned-process evidence stays untouched.
+    ambient_before = [line for line in before if fixed._ambient_process(line)]
+    ambient_after = [line for line in after if fixed._ambient_process(line)]
+    if ambient_before != ambient_after and raw.get("complete") is True:
+        new_ambient = [line for line in ambient_after if line not in ambient_before]
+        missing_ambient = [line for line in ambient_before if line not in ambient_after]
+        raw = {
+            **raw,
+            "baseline": list(before),
+            "after": list(after),
+            "new_processes": [*raw.get("new_processes", []), *new_ambient],
+            "missing_processes": [
+                *raw.get("missing_processes", []),
+                *[{"before": line} for line in missing_ambient],
+            ],
+            "residual_processes": [*raw.get("residual_processes", []), *new_ambient],
+            "complete": False,
+            "blocker": "process snapshot drifted during trajectory",
+        }
     record = {
         "process_isolation": raw,
         "cleanup": {
@@ -189,8 +212,8 @@ class FixedNV4ProcessScopeTests(unittest.TestCase):
         self.assertFalse(record["process_isolation"]["complete"])
 
     def test_changed_nonambient_process_is_not_ignored(self) -> None:
-        before = ["123 /tmp/benchmark-owned-worker --v1"]
-        after = ["123 /tmp/benchmark-owned-worker --v2", AMBIENT]
+        before = [f"123 {fixed.BIN} daemon --v1"]
+        after = [f"123 {fixed.BIN} daemon --v2", AMBIENT]
         record = _record(before, after)
         self.assertFalse(fixed._normalize_process_isolation(record))
 

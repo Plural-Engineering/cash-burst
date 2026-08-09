@@ -1,0 +1,13 @@
+{
+  "condition": "one_hour_idle_boundary",
+  "mode": "smoke",
+  "plan_sha256": "73445bf9775975d6645a36b47d50bf736257459a72aa75b28430d72246a251c9",
+  "policies": [
+    "none",
+    "adaptive"
+  ],
+  "provider_scope": "supported ChatGPT OAuth standalone route only",
+  "route": "codex_app_server -> cash_burst -> chatgpt_oauth_responses",
+  "run_id": "oauth-schema15-smoke-20260808-onehour",
+  "schema_version": 15
+}

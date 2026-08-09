@@ -28,6 +28,7 @@ from adapters.bfcl.driver import (
     app_server_environment,
     app_server_runtime_provenance,
 )
+import adapters.bfcl_adapter as bfcl_adapter
 from adapters.bfcl_adapter import clone_commands
 
 
@@ -181,6 +182,46 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(commands[0], ["git", "init", "/tmp/registered-bfcl"])
         self.assertIn(SOURCE_REVISION, commands[2])
         self.assertEqual(commands[-1][-1], "FETCH_HEAD")
+
+    def test_long_horizon_preserves_registered_boundary_waits(self) -> None:
+        waits = [65, 65, 660, 65] + [20] * 9
+        captured: dict[str, object] = {}
+        original_invoke = bfcl_adapter._invoke
+        try:
+            bfcl_adapter._invoke = lambda **kwargs: captured.update(kwargs) or kwargs
+            bfcl_adapter.run_long_horizon_official(
+                runtime_dir="/tmp/runtime",
+                artifact_dir="/tmp/artifacts",
+                endpoint="http://127.0.0.1:21111/v1",
+                codex_home="/tmp/codex-home",
+                boundary_wait_seconds=waits,
+                task_selectors=[
+                    "multi_turn_long_context/multi_turn_long_context_109",
+                    "multi_turn_base/multi_turn_base_131",
+                ],
+            )
+        finally:
+            bfcl_adapter._invoke = original_invoke
+        self.assertEqual(captured["config"]["boundary_wait_seconds"], waits)  # type: ignore[index]
+
+    def test_long_horizon_accepts_registered_timeout(self) -> None:
+        captured: dict[str, object] = {}
+        original_invoke = bfcl_adapter._invoke
+        try:
+            bfcl_adapter._invoke = lambda **kwargs: captured.update(kwargs) or kwargs
+            bfcl_adapter.run_long_horizon_official(
+                runtime_dir="/tmp/runtime",
+                artifact_dir="/tmp/artifacts",
+                endpoint="http://127.0.0.1:21111/v1",
+                codex_home="/tmp/codex-home",
+                timeout_seconds=5875,
+                task_selectors=[
+                    "multi_turn_long_context/multi_turn_long_context_109",
+                ],
+            )
+        finally:
+            bfcl_adapter._invoke = original_invoke
+        self.assertEqual(captured["timeout"], 5875)
 
     def test_scrubber_redacts_credentials_and_bounds_output(self) -> None:
         value = scrub("password=fixture-secret api_key:other-secret")

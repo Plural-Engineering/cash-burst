@@ -56,6 +56,11 @@
     "idle_clock_anchor": "authenticated pinned-driver outer-turn boundary after the registered idle and checkpoint-settle waits; relay elapsed time is not user intent",
     "label": "accelerated Cash Burst scheduler plus explicit registered-user-idle control fault; not a claim about provider cache TTL"
   },
+  "installer_retry": {
+    "max_attempts": 2,
+    "delay_seconds": 1.0,
+    "rule": "retry once only when the failed supported install left no launchd service, workflow journal, receipt, or service plist; otherwise fail closed"
+  },
   "explicit_boundary_control": {
     "transport": "per-trajectory random loopback endpoint plus bounded random secret; neither is retained in evidence",
     "admission": "only the pinned BFCL driver signals after each completed official user turn and the registered idle and checkpoint-settle waits",

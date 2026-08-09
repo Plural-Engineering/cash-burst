@@ -1,5 +1,7 @@
 //! Per-session serialization and volatile state.  No transcript or auth escapes this module.
-use crate::model::{ActiveCheckpoint, ProviderKind, RequestFacts, SourceLineage, Usage};
+use crate::model::{
+    ActiveCheckpoint, ObservedProviderUsage, ProviderKind, RequestFacts, SourceLineage, Usage,
+};
 use http::HeaderMap;
 use std::{
     collections::HashMap,
@@ -47,6 +49,15 @@ struct Session {
     /// turns must never erase or inflate admission evidence.
     observed_cache_read_max: Option<i64>,
     observed_cache_write_max: Option<i64>,
+    /// Cumulative provider bins for this exact authenticated transcript
+    /// lineage. These are outcome accounting only; Adaptive never reads them
+    /// for live temporal-compaction admission.
+    observed_provider_usage: Option<ObservedProviderUsage>,
+    /// Provider-reported total input from the most recent completed
+    /// foreground generation on this lineage, retained for accounting only.
+    observed_total_input_tokens: Option<i64>,
+    observed_provider_usage_invalid: bool,
+    observed_provider_usage_lineage: Option<SourceLineage>,
     reuse_provider: Option<crate::model::ProviderKind>,
     reuse_model: Option<String>,
     idle_boundary_generation: Option<u64>,
@@ -54,15 +65,11 @@ struct Session {
     /// lineage. A later explicit zero read can arm native compaction, but a
     /// missing counter never counts as a miss.
     verified_cache_hit_lineage: Option<SourceLineage>,
-    native_compaction_pending: bool,
-    native_compaction_lineage: Option<SourceLineage>,
-    /// A provider-native foreground request may be unavailable on an
-    /// authenticated route (for example the ChatGPT Responses-lite backend).
-    /// In that case Adaptive can select one real provider compaction request,
-    /// but only after the same hit -> explicit zero-read evidence used by the
-    /// foreground native path. The lineage is retained so a branch or replay
-    /// cannot consume the admission.
-    background_compaction_lineage: Option<SourceLineage>,
+    /// The fixed one-hour Adaptive timer consumes one provider compaction for
+    /// this exact completed generation.  A later successful foreground turn
+    /// receives a new generation and may schedule its own idle-boundary
+    /// attempt; retries of this generation must never create a second one.
+    adaptive_idle_compaction_taken_generation: Option<u64>,
     /// Adaptive compaction is disabled for a generation whose exact request
     /// contains credential- or secret-bearing state.  The flag is volatile
     /// and replaced on every new request; the durable checkpoint is deleted
@@ -73,6 +80,21 @@ struct Session {
     activation_lease: Option<u64>,
     activation_notify: Arc<Notify>,
     last_used: u64,
+}
+
+impl Session {
+    fn clear_observed_provider_usage(&mut self) {
+        self.observed_provider_usage = None;
+        self.observed_total_input_tokens = None;
+        self.observed_provider_usage_invalid = false;
+        self.observed_provider_usage_lineage = None;
+    }
+
+    fn invalidate_observed_provider_usage(&mut self) {
+        self.observed_provider_usage = None;
+        self.observed_total_input_tokens = None;
+        self.observed_provider_usage_invalid = true;
+    }
 }
 
 pub struct GenerationGuard {
@@ -214,16 +236,33 @@ impl SessionRegistry {
             guard.observed_post_idle_reuses = 0;
             guard.observed_cache_read_max = None;
             guard.observed_cache_write_max = None;
+            guard.clear_observed_provider_usage();
             facts.observed_cache_read_tokens = None;
             facts.observed_cache_write_tokens = None;
+            facts.observed_total_input_tokens = None;
             guard.reuse_provider = Some(facts.provider);
             guard.reuse_model = Some(facts.model.clone());
             guard.idle_boundary_generation = None;
             guard.verified_cache_hit_lineage = None;
-            guard.native_compaction_pending = false;
-            guard.native_compaction_lineage = None;
-            guard.background_compaction_lineage = None;
             guard.sensitive_state = false;
+        }
+        if let Some(lineage) = guard.observed_provider_usage_lineage.clone() {
+            if facts.source_lineage == lineage {
+                // A retry of the same transcript remains in the same
+                // observation lineage.
+            } else if crate::provider::request_extends_checkpoint(&facts, &lineage) {
+                // Advance the lineage as the transcript grows while keeping
+                // the cumulative provider bins for this exact branch.
+                guard.observed_provider_usage_lineage = Some(facts.source_lineage.clone());
+            } else {
+                // Rewinds, branches, and changed request identity cannot
+                // inherit cache economics from the old transcript.
+                guard.clear_observed_provider_usage();
+                facts.observed_total_input_tokens = None;
+                guard.observed_provider_usage_lineage = Some(facts.source_lineage.clone());
+            }
+        } else {
+            guard.observed_provider_usage_lineage = Some(facts.source_lineage.clone());
         }
         // Sensitivity is sticky for one provider/model lineage.  Once a
         // credential-bearing transcript item has entered a session, later
@@ -240,13 +279,12 @@ impl SessionRegistry {
             guard.observed_post_idle_reuses = 0;
             guard.observed_cache_read_max = None;
             guard.observed_cache_write_max = None;
+            guard.clear_observed_provider_usage();
             guard.idle_boundary_generation = None;
             guard.verified_cache_hit_lineage = None;
-            guard.native_compaction_pending = false;
-            guard.native_compaction_lineage = None;
-            guard.background_compaction_lineage = None;
             facts.observed_cache_read_tokens = None;
             facts.observed_cache_write_tokens = None;
+            facts.observed_total_input_tokens = None;
         }
         if let Some(maximum) = guard.observed_cache_read_max {
             facts.observed_cache_read_tokens = Some(
@@ -262,35 +300,22 @@ impl SessionRegistry {
                     .map_or(maximum, |observed| observed.max(maximum)),
             );
         }
+        if let Some(total) = guard.observed_total_input_tokens {
+            facts.observed_total_input_tokens = Some(total);
+        }
         if guard
             .verified_cache_hit_lineage
             .as_ref()
             .is_some_and(|lineage| !crate::provider::request_extends_checkpoint(&facts, lineage))
         {
             guard.verified_cache_hit_lineage = None;
-            guard.native_compaction_pending = false;
-            guard.native_compaction_lineage = None;
-            guard.background_compaction_lineage = None;
             guard.observed_post_idle_reuses = 0;
             guard.observed_cache_read_max = None;
             guard.observed_cache_write_max = None;
+            guard.clear_observed_provider_usage();
             facts.observed_cache_read_tokens = None;
             facts.observed_cache_write_tokens = None;
-        }
-        if guard
-            .native_compaction_lineage
-            .as_ref()
-            .is_some_and(|lineage| !crate::provider::request_extends_checkpoint(&facts, lineage))
-        {
-            guard.native_compaction_pending = false;
-            guard.native_compaction_lineage = None;
-        }
-        if guard
-            .background_compaction_lineage
-            .as_ref()
-            .is_some_and(|lineage| !crate::provider::request_extends_checkpoint(&facts, lineage))
-        {
-            guard.background_compaction_lineage = None;
+            facts.observed_total_input_tokens = None;
         }
         if guard.checkpoint.as_ref().is_some_and(|checkpoint| {
             !crate::provider::request_extends_checkpoint(&facts, &checkpoint.source_lineage)
@@ -302,8 +327,10 @@ impl SessionRegistry {
             guard.observed_post_idle_reuses = 0;
             guard.observed_cache_read_max = None;
             guard.observed_cache_write_max = None;
+            guard.clear_observed_provider_usage();
             facts.observed_cache_read_tokens = None;
             facts.observed_cache_write_tokens = None;
+            facts.observed_total_input_tokens = None;
             guard.idle_boundary_generation = None;
         }
         let recovered = (!sensitive_state)
@@ -451,60 +478,35 @@ impl SessionRegistry {
             .flatten()
     }
 
-    /// Consume one Adaptive background-compaction admission only while the
-    /// exact authenticated transcript lineage is still idle and either matches
-    /// or extends the cache-burst source.  Consumption is atomic with the idle check, so
-    /// a concurrent foreground request cannot race a second compaction.
-    pub async fn take_background_compaction(&self, id: &str, generation: u64) -> bool {
+    /// Consume the fixed-time Adaptive admission only while the exact
+    /// successful generation is still idle.  This is intentionally unrelated
+    /// to provider cache bins or projected economics: those are recorded as
+    /// outcome accounting, never used to decide whether the one-hour attempt
+    /// is allowed.
+    pub async fn take_adaptive_idle_compaction(&self, id: &str, generation: u64) -> bool {
         let Some(cell) = self.sessions.lock().ok().and_then(|m| m.get(id).cloned()) else {
             return false;
         };
         let mut state = cell.lock().await;
-        if state.generation != generation || state.active {
-            return false;
-        }
-        let eligible = state
+        let sensitive_identity = state
             .facts
             .as_ref()
-            .zip(state.background_compaction_lineage.as_ref())
-            .is_some_and(|(facts, lineage)| {
-                // A provider compaction request summarizes the current
-                // transcript, so the request that proved the burst may be
-                // an exact lineage match.  A later appended transcript is
-                // also safe when the same source remains its exact prefix.
-                facts.source_lineage == *lineage
-                    || crate::provider::request_extends_checkpoint(facts, lineage)
-            });
-        if eligible {
-            state.background_compaction_lineage = None;
-        }
-        eligible
-    }
-
-    /// Read-only form of the one-shot standalone compaction admission. The
-    /// caller must still consume it with `take_background_compaction` after
-    /// all economic checks pass.
-    pub async fn background_compaction_ready(&self, id: &str, generation: u64) -> bool {
-        let Some(cell) = self.sessions.lock().ok().and_then(|m| m.get(id).cloned()) else {
-            return false;
-        };
-        let state = cell.lock().await;
-        if state.generation != generation || state.active {
+            .is_some_and(|facts| self.sensitive_intent(id, facts.provider, &facts.model));
+        if state.generation != generation
+            || state.active
+            || state.checkpoint.is_some()
+            || state.sensitive_state
+            || sensitive_identity
+            || state.adaptive_idle_compaction_taken_generation == Some(generation)
+        {
             return false;
         }
-        state
-            .facts
-            .as_ref()
-            .zip(state.background_compaction_lineage.as_ref())
-            .is_some_and(|(facts, lineage)| {
-                facts.source_lineage == *lineage
-                    || crate::provider::request_extends_checkpoint(facts, lineage)
-            })
+        state.adaptive_idle_compaction_taken_generation = Some(generation);
+        true
     }
 
-    /// Records that the scheduler reached the provider-cache idle boundary
-    /// while this generation was inactive. A later successful request is the
-    /// only event that can turn this into reuse evidence.
+    /// Legacy cache-accounting marker retained for offline measurements. The
+    /// temporal Adaptive path does not consult it for admission.
     pub async fn mark_idle_boundary(&self, id: &str, generation: u64) -> bool {
         let Some(cell) = self.sessions.lock().ok().and_then(|m| m.get(id).cloned()) else {
             return false;
@@ -517,9 +519,8 @@ impl SessionRegistry {
         true
     }
 
-    /// Returns only evidence safe for adaptive admission. An active checkpoint
-    /// always wins over historical reuse, preventing repeated compaction along
-    /// a still-valid conversation lineage.
+    /// Legacy cache-accounting state retained for offline measurements. The
+    /// temporal Adaptive path does not consult it for admission.
     pub async fn adaptive_checkpoint_state(
         &self,
         id: &str,
@@ -536,6 +537,29 @@ impl SessionRegistry {
         Some(AdaptiveCheckpointState::ObservedReuse(
             state.observed_post_idle_reuses,
         ))
+    }
+
+    /// Returns cumulative provider bins for accounting on an idle,
+    /// exact-generation lineage. This is never a live Adaptive gate.
+    pub async fn observed_provider_usage(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Option<ObservedProviderUsage> {
+        let cell = self.sessions.lock().ok()?.get(id)?.clone();
+        let state = cell.lock().await;
+        if state.generation != generation
+            || state.active
+            || state.sensitive_state
+            || state.observed_provider_usage_invalid
+        {
+            return None;
+        }
+        let facts = state.facts.as_ref()?;
+        if state.observed_provider_usage_lineage.as_ref()? != &facts.source_lineage {
+            return None;
+        }
+        state.observed_provider_usage
     }
 
     pub async fn activate_if_current(
@@ -555,6 +579,7 @@ impl SessionRegistry {
             return Err("stale checkpoint activation".into());
         }
         state.checkpoint = Some(checkpoint);
+        state.clear_observed_provider_usage();
         state.facts = None;
         state.headers.clear();
         Ok(())
@@ -614,6 +639,7 @@ impl SessionRegistry {
         }
         if let Some(checkpoint) = checkpoint {
             state.checkpoint = Some(checkpoint);
+            state.clear_observed_provider_usage();
             state.facts = None;
             state.headers.clear();
         }
@@ -697,16 +723,21 @@ impl GenerationGuard {
     pub fn facts(&self) -> Option<&RequestFacts> {
         self.guard.facts.as_ref()
     }
+    /// Snapshot cumulative provider bins for this exact authenticated
+    /// transcript lineage. The value is accounting only.
+    pub fn observed_provider_usage(&self) -> Option<ObservedProviderUsage> {
+        self.guard.observed_provider_usage
+    }
     pub fn authorization(&self) -> Option<&str> {
         self.guard
             .headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
     }
-    /// The explicit ChatGPT OAuth route discriminator.  This is metadata, not
-    /// a credential value; it lets Adaptive choose the real `/responses/compact`
-    /// standalone endpoint immediately after a burst instead of wasting a
-    /// later user turn on a foreground negotiation the route cannot honor.
+    /// The explicit ChatGPT OAuth route discriminator. This is metadata, not
+    /// a credential value; the current Responses-lite route is a supported
+    /// standalone-compaction surface, while native `context_management` was
+    /// rejected by the recorded route probe.
     pub fn chatgpt_oauth_route(&self) -> bool {
         self.guard.headers.contains_key("chatgpt-account-id")
     }
@@ -747,9 +778,7 @@ impl GenerationGuard {
         Ok(())
     }
     /// Propagate one successful provider usage record into the exact-session
-    /// facts. Cache-bin admission evidence is staged until
-    /// [`GenerationGuard::record_post_idle_reuse`] confirms that this was a
-    /// completed resume after the scheduler's idle boundary.
+    /// outcome-accounting facts. Cache bins never gate temporal admission.
     pub fn record_provider_usage(&mut self, usage: &Usage) -> bool {
         self.post_idle_cache_evidence = false;
         self.post_idle_cache_read_tokens = None;
@@ -794,6 +823,7 @@ impl GenerationGuard {
                             }
                     }))
         {
+            self.guard.invalidate_observed_provider_usage();
             if self.post_idle_resume {
                 // Do not let stale reuse observations admit a checkpoint after
                 // a resumed turn with malformed provider accounting.
@@ -818,6 +848,7 @@ impl GenerationGuard {
                 .unwrap_or(0),
         };
         if total <= 0 {
+            self.guard.invalidate_observed_provider_usage();
             if self.post_idle_resume {
                 self.guard.observed_post_idle_reuses = 0;
                 self.guard.observed_cache_read_max = None;
@@ -829,6 +860,7 @@ impl GenerationGuard {
             }
             return false;
         }
+        self.guard.observed_total_input_tokens = Some(total);
         if self.post_idle_resume && !usage.cache_read_reported {
             // A resumed provider turn without a cache bin cannot support a
             // new exact-session reuse count. Discard prior post-idle count
@@ -840,6 +872,24 @@ impl GenerationGuard {
             if let Some(facts) = self.guard.facts.as_mut() {
                 facts.observed_cache_read_tokens = None;
                 facts.observed_cache_write_tokens = None;
+            }
+        }
+        if !usage.cache_read_reported {
+            // A missing cache-read bin is not an observed miss. The
+            // cumulative mix is therefore unusable for fail-closed economics
+            // until this transcript lineage changes.
+            self.guard.invalidate_observed_provider_usage();
+        } else if !self.guard.observed_provider_usage_invalid {
+            let added = match self.guard.observed_provider_usage.as_mut() {
+                Some(observed) => observed.checked_add_usage(usage).is_some(),
+                None => ObservedProviderUsage::from_usage(usage)
+                    .map(|observed| {
+                        self.guard.observed_provider_usage = Some(observed);
+                    })
+                    .is_some(),
+            };
+            if !added {
+                self.guard.invalidate_observed_provider_usage();
             }
         }
         self.post_idle_cache_evidence = usage.cache_read_reported;
@@ -857,31 +907,9 @@ impl GenerationGuard {
         facts.observed_cache_write_tokens = write_max;
         true
     }
-    pub fn native_compaction_pending(&self) -> bool {
-        self.guard.native_compaction_pending
-    }
-    pub fn consume_native_compaction(&mut self) -> bool {
-        if !self.guard.native_compaction_pending {
-            return false;
-        }
-        self.guard.native_compaction_pending = false;
-        self.guard.native_compaction_lineage = None;
-        true
-    }
-    /// Select a single real standalone provider compaction request for this
-    /// lineage. The caller must have already observed a verified cache burst
-    /// and determined that foreground native negotiation is unavailable. This
-    /// method does not send a request or retain transcript/auth data.
-    pub fn select_background_compaction(&mut self) -> bool {
-        let Some(lineage) = self.guard.native_compaction_lineage.clone() else {
-            return false;
-        };
-        self.guard.background_compaction_lineage = Some(lineage);
-        true
-    }
-    /// Record provider cache evidence and arm the next genuine foreground
-    /// request only for an explicit zero read after a prior verified hit on
-    /// the same authenticated transcript lineage.
+    /// Record provider cache evidence for accounting only.  Cache hits and
+    /// explicit zero reads may be labeled as a verified burst, but never arm
+    /// or veto the time-based Adaptive compaction path.
     pub fn observe_cache_usage(&mut self, usage: &Usage) -> CacheObservation {
         if self.guard.sensitive_state {
             // Provider cache observations from a credential-bearing request
@@ -894,8 +922,6 @@ impl GenerationGuard {
         let lineage = facts.source_lineage.clone();
         if usage.cache_read_reported && usage.cache_read_tokens > 0 {
             self.guard.verified_cache_hit_lineage = Some(lineage);
-            self.guard.native_compaction_pending = false;
-            self.guard.native_compaction_lineage = None;
             return CacheObservation::Hit;
         }
         if usage.cache_read_reported
@@ -907,14 +933,12 @@ impl GenerationGuard {
                 .is_some_and(|hit| crate::provider::request_extends_checkpoint(facts, hit))
         {
             self.guard.verified_cache_hit_lineage = None;
-            self.guard.native_compaction_pending = true;
-            self.guard.native_compaction_lineage = Some(lineage);
             return CacheObservation::VerifiedBurst;
         }
         CacheObservation::None
     }
-    /// Counts only a completed post-idle resume with provider usage. Missing
-    /// usage must not bootstrap the adaptive policy from a local estimate.
+    /// Retains completed post-idle cache observations for offline accounting.
+    /// Missing usage never creates an accounting observation.
     pub fn record_post_idle_reuse(&mut self) {
         if self.post_idle_resume
             && self.post_idle_cache_evidence
@@ -958,6 +982,7 @@ impl GenerationGuard {
             return Err("stale checkpoint activation".into());
         }
         self.guard.checkpoint = Some(checkpoint);
+        self.guard.clear_observed_provider_usage();
         self.guard.facts = None;
         self.guard.headers.clear();
         Ok(())
@@ -1406,6 +1431,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema12_two_warm_reuses_precede_natural_miss() {
+        let sessions = SessionRegistry::default();
+        let facts_for_turn = |turn: usize| {
+            let mut facts = admission_facts();
+            let mut input = vec![serde_json::json!({
+                "role": "user",
+                "content": "schema12 base"
+            })];
+            for index in 0..turn {
+                input.push(serde_json::json!({
+                    "role": "assistant",
+                    "content": format!("schema12 turn {index}")
+                }));
+            }
+            let canonical = serde_json::json!({
+                "model": "gpt-5.6-terra",
+                "input": input
+            });
+            facts.source_lineage = source_lineage(ProviderKind::OpenAiResponses, &canonical)
+                .expect("schema12 test lineage");
+            facts.canonical = canonical;
+            facts
+        };
+        let mut initial = sessions
+            .begin("schema12".into(), facts_for_turn(0), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            initial.observe_cache_usage(&openai_usage(0)),
+            CacheObservation::None
+        );
+        assert!(initial.record_provider_usage(&openai_usage(0)));
+        let mut completed = initial.complete();
+
+        for expected_reuses in 1..=2 {
+            assert!(
+                sessions
+                    .mark_idle_boundary("schema12", completed.generation)
+                    .await
+            );
+            let mut resumed = sessions
+                .begin(
+                    "schema12".into(),
+                    facts_for_turn(expected_reuses),
+                    HeaderMap::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let usage = openai_usage(30_000);
+            assert_eq!(resumed.observe_cache_usage(&usage), CacheObservation::Hit);
+            assert!(resumed.record_provider_usage(&usage));
+            resumed.record_post_idle_reuse();
+            completed = resumed.complete();
+            assert_eq!(
+                sessions
+                    .adaptive_checkpoint_state("schema12", completed.generation)
+                    .await,
+                Some(AdaptiveCheckpointState::ObservedReuse(
+                    expected_reuses as i64,
+                ))
+            );
+        }
+
+        // The third registered boundary is the natural-expiry probe. It must
+        // arm only after the two positive post-idle cache-hit reuses above.
+        assert!(
+            sessions
+                .mark_idle_boundary("schema12", completed.generation)
+                .await
+        );
+        let mut miss = sessions
+            .begin("schema12".into(), facts_for_turn(3), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        let usage = openai_usage(0);
+        assert_eq!(
+            miss.observe_cache_usage(&usage),
+            CacheObservation::VerifiedBurst
+        );
+        assert!(miss.record_provider_usage(&usage));
+        miss.record_post_idle_reuse();
+        let miss = miss.complete();
+        assert_eq!(
+            sessions
+                .adaptive_checkpoint_state("schema12", miss.generation)
+                .await,
+            Some(AdaptiveCheckpointState::ObservedReuse(3))
+        );
+    }
+
+    #[tokio::test]
     async fn initial_cache_miss_does_not_erase_post_idle_cache_evidence() {
         let sessions = SessionRegistry::default();
         let mut initial = sessions
@@ -1467,6 +1584,78 @@ mod tests {
                 .adaptive_checkpoint_state("admission", resumed.generation)
                 .await,
             Some(AdaptiveCheckpointState::ObservedReuse(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn cumulative_provider_bins_are_idle_exact_lineage_evidence() {
+        let sessions = SessionRegistry::default();
+        let mut first = sessions
+            .begin("mix".into(), admission_facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        assert!(first.record_provider_usage(&openai_usage(0)));
+        let first = first.complete();
+        let observed = sessions
+            .observed_provider_usage("mix", first.generation)
+            .await
+            .expect("completed provider bins should be retained");
+        assert_eq!(observed.observation_count, 1);
+        assert_eq!(observed.input_tokens, 40_000);
+        assert_eq!(observed.cache_read_tokens, 0);
+
+        let mut second = sessions
+            .begin("mix".into(), admission_facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        assert!(second.record_provider_usage(&openai_usage(30_000)));
+        let second = second.complete();
+        let observed = sessions
+            .observed_provider_usage("mix", second.generation)
+            .await
+            .expect("same lineage keeps cumulative bins");
+        assert_eq!(observed.observation_count, 2);
+        assert_eq!(observed.input_tokens, 80_000);
+        assert_eq!(observed.cache_read_tokens, 30_000);
+
+        // A branch cannot inherit the old session's cache economics.
+        let branch = serde_json::json!({
+            "model":"gpt-5.6-terra",
+            "input":[
+                {"role":"user","content":"different branch"},
+                {"role":"assistant","content":"new"}
+            ]
+        });
+        let branch = sessions
+            .begin("mix".into(), facts_for(branch), HeaderMap::new(), None)
+            .await
+            .unwrap()
+            .complete();
+        assert!(
+            sessions
+                .observed_provider_usage("mix", branch.generation)
+                .await
+                .is_none()
+        );
+
+        // A missing cache-read field permanently invalidates this lineage;
+        // it is not silently treated as an observed zero.
+        let mut missing = sessions
+            .begin("mix".into(), admission_facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        assert!(missing.record_provider_usage(&Usage {
+            input_tokens: 40_000,
+            cache_read_reported: false,
+            pricing_semantics: crate::model::UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
+            ..Usage::default()
+        }));
+        let missing = missing.complete();
+        assert!(
+            sessions
+                .observed_provider_usage("mix", missing.generation)
+                .await
+                .is_none()
         );
     }
 
@@ -1580,6 +1769,46 @@ mod tests {
                 .adaptive_checkpoint_state("checkpointed", completed.generation)
                 .await,
             Some(AdaptiveCheckpointState::ActiveCheckpoint)
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_idle_admission_is_one_shot_and_skips_an_active_checkpoint() {
+        let sessions = SessionRegistry::default();
+        let first = sessions
+            .begin("one-hour".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap()
+            .complete();
+
+        assert!(
+            sessions
+                .take_adaptive_idle_compaction("one-hour", first.generation)
+                .await
+        );
+        assert!(
+            !sessions
+                .take_adaptive_idle_compaction("one-hour", first.generation)
+                .await
+        );
+
+        let mut checkpointed = sessions
+            .begin("one-hour".into(), facts(), HeaderMap::new(), None)
+            .await
+            .unwrap();
+        let generation = checkpointed.generation();
+        checkpointed
+            .activate(ActiveCheckpoint {
+                generation,
+                value: recovered(checkpointed.facts().unwrap().source_lineage.clone()).value,
+                source_lineage: checkpointed.facts().unwrap().source_lineage.clone(),
+            })
+            .unwrap();
+        let checkpointed = checkpointed.complete();
+        assert!(
+            !sessions
+                .take_adaptive_idle_compaction("one-hour", checkpointed.generation)
+                .await
         );
     }
 }

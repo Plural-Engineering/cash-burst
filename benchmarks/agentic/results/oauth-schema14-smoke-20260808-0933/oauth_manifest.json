@@ -1,0 +1,13 @@
+{
+  "condition": "natural_expiry_probe",
+  "mode": "smoke",
+  "plan_sha256": "6489e31dde35990c9b184c62088fd58ab1b34e764f4c2158cdcf808c0d3cd6e3",
+  "policies": [
+    "none",
+    "adaptive"
+  ],
+  "provider_scope": "supported ChatGPT OAuth standalone route only",
+  "route": "codex_app_server -> cash_burst -> chatgpt_oauth_responses",
+  "run_id": "oauth-schema14-smoke-20260808-0933",
+  "schema_version": 14
+}

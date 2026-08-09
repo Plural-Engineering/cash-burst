@@ -1,0 +1,180 @@
+{
+  "campaign_schema_version": 8,
+  "cash_burst_binary": {
+    "available": true,
+    "path": "/Users/tusharchopra/.codex/worktrees/31b2/cash-burst/target/debug/cash-burst",
+    "sha256": "7d726df6d6aff3b75009c44df72b140a38d710e2009a3b18d92ac0ddaa60b332",
+    "version": "cash-burst 0.1.0",
+    "version_returncode": 0
+  },
+  "cash_burst_binary_freshness": {
+    "binary": "/Users/tusharchopra/.codex/worktrees/31b2/cash-burst/target/debug/cash-burst",
+    "binary_mtime_ns": 1785951778864801894,
+    "build_inputs": [
+      {
+        "mtime_ns": 1785950081202306112,
+        "path": "Cargo.lock"
+      },
+      {
+        "mtime_ns": 1785950081202654483,
+        "path": "Cargo.toml"
+      },
+      {
+        "mtime_ns": 1785950081239559915,
+        "path": "src/checkpoint.rs"
+      },
+      {
+        "mtime_ns": 1785950081239865536,
+        "path": "src/cli.rs"
+      },
+      {
+        "mtime_ns": 1785950081240449321,
+        "path": "src/config.rs"
+      },
+      {
+        "mtime_ns": 1785950081240670360,
+        "path": "src/error.rs"
+      },
+      {
+        "mtime_ns": 1785950081241152146,
+        "path": "src/integrations/codex.rs"
+      },
+      {
+        "mtime_ns": 1785950081241452767,
+        "path": "src/integrations/mod.rs"
+      },
+      {
+        "mtime_ns": 1785950081241675390,
+        "path": "src/lib.rs"
+      },
+      {
+        "mtime_ns": 1785950081241996052,
+        "path": "src/main.rs"
+      },
+      {
+        "mtime_ns": 1785950081242729335,
+        "path": "src/model.rs"
+      },
+      {
+        "mtime_ns": 1785950081243420035,
+        "path": "src/provider/anthropic.rs"
+      },
+      {
+        "mtime_ns": 1785950421103220184,
+        "path": "src/provider/mod.rs"
+      },
+      {
+        "mtime_ns": 1785950939500446648,
+        "path": "src/provider/openai.rs"
+      },
+      {
+        "mtime_ns": 1785951763977851967,
+        "path": "src/proxy.rs"
+      },
+      {
+        "mtime_ns": 1785950081245954005,
+        "path": "src/scheduler.rs"
+      },
+      {
+        "mtime_ns": 1785950081246348750,
+        "path": "src/service/linux.rs"
+      },
+      {
+        "mtime_ns": 1785950081246686413,
+        "path": "src/service/macos.rs"
+      },
+      {
+        "mtime_ns": 1785950081247365363,
+        "path": "src/service/mod.rs"
+      },
+      {
+        "mtime_ns": 1785950081247726067,
+        "path": "src/service/windows.rs"
+      },
+      {
+        "mtime_ns": 1785950081248282435,
+        "path": "src/sessions.rs"
+      },
+      {
+        "mtime_ns": 1785950081248975719,
+        "path": "src/store/metrics.rs"
+      },
+      {
+        "mtime_ns": 1785950081250481242,
+        "path": "src/store/mod.rs"
+      },
+      {
+        "mtime_ns": 1785950081251193150,
+        "path": "tests/checkpoint_integration.rs"
+      },
+      {
+        "mtime_ns": 1785950081251604145,
+        "path": "tests/cli_integration.rs"
+      },
+      {
+        "mtime_ns": 1785950081252602425,
+        "path": "tests/proxy_integration.rs"
+      },
+      {
+        "mtime_ns": 1785950081252888630,
+        "path": "tests/scheduler_integration.rs"
+      },
+      {
+        "mtime_ns": 1785950081253210543,
+        "path": "tests/service_integration.rs"
+      },
+      {
+        "mtime_ns": 1785950081253870618,
+        "path": "tests/store_integration.rs"
+      }
+    ],
+    "checked": true,
+    "fresh": true,
+    "newest_build_input": {
+      "mtime_ns": 1785951763977851967,
+      "path": "src/proxy.rs"
+    },
+    "remediation": "cd /Users/tusharchopra/.codex/worktrees/31b2/cash-burst && cargo build --bin cash-burst"
+  },
+  "codex_binary": {
+    "available": true,
+    "path": "/Applications/ChatGPT.app/Contents/Resources/codex",
+    "sha256": "9f6748b4ab10ffc92c28b9ccedae89e61a302bbc011df7d276ee38f55906e481",
+    "version": "codex-cli 0.147.0-alpha.1.2",
+    "version_returncode": 0
+  },
+  "execute": true,
+  "preregistration_sha256": "63ee3f3f5a4e4a4d5ad80dca619ea2a3ac69cf9f58b952faeb1607858c5bdd60",
+  "processes_before": [],
+  "python": {
+    "executable": "/opt/homebrew/opt/python@3.14/bin/python3.14",
+    "platform": "macOS-26.6-arm64-arm-64bit-Mach-O",
+    "version": "3.14.3"
+  },
+  "registered_trajectory_count": 6,
+  "relay_sha256": "a0e8ffdcff5a287a800da3b53c25143a91594d246cad9821e498e9dbb5ad892f",
+  "repository_head": "31ffb2776694177707fe33c5d7136a4f843d6bfd",
+  "repository_status": [
+    " M benchmarks/agentic/native_foreground_validate.py",
+    " M benchmarks/agentic/preregistration.native.json",
+    " M benchmarks/agentic/relay.py",
+    " M benchmarks/agentic/run.py",
+    " M benchmarks/agentic/test_campaign.py",
+    " M benchmarks/agentic/test_native_foreground.py",
+    " M src/provider/mod.rs",
+    " M src/provider/openai.rs",
+    " M src/proxy.rs",
+    "?? benchmarks/agentic/results/cache-reuse-smoke-20260805/"
+  ],
+  "run_id": "cache-reuse-oauth-key-only-20260805",
+  "runner_sha256": "87d42b0f9c6d91503edb4137f8250e0671cc676562d22c3c945593c1d86e855c",
+  "schema_version": 3,
+  "selected_trajectory_count": 2,
+  "selected_trajectory_ids": [
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.none",
+    "bfcl_v4_multi_turn_long_context.r0.forced_cache_burst.adaptive"
+  ],
+  "smoke": true,
+  "source_lock_sha256": "455ad20f23eb2aa1375cd075a04e030c01ae535409ec4d3155ce428a4d61ec04",
+  "started_at_unix": 1785951784.9914858
+}

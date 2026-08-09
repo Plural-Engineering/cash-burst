@@ -25,6 +25,9 @@ NATIVE_SCHEMA_VERSION = 9
 SUITE = "bfcl_v4_multi_turn_long_context"
 CONDITION = "forced_cache_burst"
 POLICIES = ("none", "adaptive")
+ESTIMATE_SEMANTICS = (
+    "subscription_route_normalized_api_price_equivalent_estimate_not_provider_charged_dollars"
+)
 
 
 def _load(path: Path) -> Any:
@@ -33,6 +36,42 @@ def _load(path: Path) -> Any:
 
 def _error(errors: list[str], trajectory: str, message: str) -> None:
     errors.append(f"{trajectory}: {message}")
+
+
+def _counter(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed >= 0 else 0
+
+
+def _is_local_economic_reject(event: Any) -> bool:
+    """Allow only zero-cost local admission telemetry, never a provider call."""
+    if not isinstance(event, dict):
+        return False
+    if event.get("event_kind") != "checkpoint" or event.get("outcome") != "economic_reject":
+        return False
+    if any(
+        event.get(field) != 0
+        for field in (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "ordinary_uncached_input_tokens",
+            "checkpoint_cost_nano_usd",
+            "background_cost_nano_usd",
+            "normalized_api_price_equivalent_estimate_input_nano_usd",
+            "normalized_api_price_equivalent_estimate_output_nano_usd",
+            "normalized_api_price_equivalent_estimate_total_nano_usd",
+        )
+    ):
+        return False
+    counting_method = str(event.get("counting_method", ""))
+    return "usage_unavailable" in counting_method and "background_operation" in counting_method
 
 
 def _expected_ids(repeats: list[int]) -> list[str]:
@@ -75,6 +114,30 @@ def verify_plan(plan: dict[str, Any], source_lock: dict[str, Any]) -> None:
         raise ValueError("native compaction cap must be one per trajectory")
     if native.get("forbidden_paths") != ["/responses/compact"]:
         raise ValueError("native background path gate drifted")
+    cache = plan.get("cache_controls", {})
+    if cache.get("profile") != "chatgpt_oauth_key_only":
+        raise ValueError("native cache-control route profile drifted")
+    if cache.get("model") != "gpt-5.6-terra":
+        raise ValueError("native cache-control model drifted")
+    if cache.get("prompt_cache_options") is not None or cache.get("breakpoint") is not None:
+        raise ValueError("ChatGPT OAuth cache controls must omit API-only fields")
+    if cache.get("route_probe") != {
+        "prompt_cache_key": "accepted",
+        "prompt_cache_options": "rejected",
+        "prompt_cache_breakpoint": "rejected",
+    }:
+        raise ValueError("ChatGPT OAuth cache-control probe is missing")
+    comparison = plan.get("comparison_gates", {})
+    for key in (
+        "provider_cache_accounting",
+        "pre_burst_reuse",
+        "post_burst_rewrite",
+        "normalized_api_price_equivalent_estimate",
+        "cache_ratio_reporting",
+        "economic_cost_gate",
+    ):
+        if not comparison.get(key):
+            raise ValueError(f"native comparison gate {key} is missing")
     suite = plan.get("suite", {})
     source = next(
         (
@@ -126,6 +189,89 @@ def _event_cost(event: dict[str, Any], plan: dict[str, Any]) -> int:
     )
 
 
+def _event_input_cost(event: dict[str, Any], plan: dict[str, Any]) -> int:
+    return campaign.event_input_cost_nano_usd(
+        event, plan["prices_nano_usd_per_token"]
+    )
+
+
+def _ratio(numerator: int, denominator: int) -> float | None:
+    if numerator < 0 or denominator < 0:
+        raise ValueError("ratio counters must be non-negative")
+    return numerator / denominator if denominator else None
+
+
+def _same_ratio(actual: Any, expected: float | None) -> bool:
+    if actual is None or expected is None:
+        return actual is None and expected is None
+    try:
+        return abs(float(actual) - expected) <= 1e-12
+    except (TypeError, ValueError):
+        return False
+
+
+def _legacy_aliases(value: dict[str, Any]) -> dict[str, Any]:
+    """Read compatibility aliases without making them canonical accounting."""
+    nested = value.get("legacy_compatibility_aliases")
+    aliases = dict(nested) if isinstance(nested, dict) else {}
+    for name in (
+        "charged_input_nano_usd",
+        "charged_cost_nano_usd",
+        "normalized_charged_input_nano_usd",
+        "normalized_cost_equivalent_input_nano_usd",
+        "total_cost_with_overhead_nano_usd",
+    ):
+        if name not in aliases and name in value:
+            aliases[name] = value[name]
+    return aliases
+
+
+def _legacy_value(value: dict[str, Any], name: str, default: Any = None) -> Any:
+    return _legacy_aliases(value).get(name, default)
+
+
+def _metric_summary(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Expose provider-reported bins and derived economics with provenance."""
+    provider = {
+        "raw_input_tokens": metrics.get("raw_input_tokens"),
+        "raw_output_tokens": metrics.get("raw_output_tokens"),
+        "cached_input_tokens": metrics.get("cached_input_tokens"),
+        "cached_tokens": metrics.get("cached_tokens"),
+        "cache_write_tokens": metrics.get("cache_write_tokens"),
+    }
+    derived = {
+        "ordinary_uncached_input_tokens": metrics.get("ordinary_uncached_input_tokens"),
+        "cache_hit_ratio": metrics.get("cache_hit_ratio"),
+        "cache_to_non_cache_ratio": metrics.get("cache_to_non_cache_ratio"),
+        "normalized_api_price_equivalent_estimate_input_nano_usd": metrics.get(
+            "normalized_api_price_equivalent_estimate_input_nano_usd"
+        ),
+        "normalized_api_price_equivalent_estimate_output_nano_usd": metrics.get(
+            "normalized_api_price_equivalent_estimate_output_nano_usd"
+        ),
+        "normalized_api_price_equivalent_estimate_total_nano_usd": metrics.get(
+            "normalized_api_price_equivalent_estimate_total_nano_usd"
+        ),
+        "checkpoint_cost_nano_usd": metrics.get("checkpoint_cost_nano_usd"),
+        "background_cost_nano_usd": metrics.get("background_cost_nano_usd"),
+        "estimate_semantics": metrics.get("estimate_semantics"),
+    }
+    aliases = _legacy_aliases(metrics)
+    return {
+        "pricing_table_nano_usd_per_token": metrics.get(
+            "pricing_table_nano_usd_per_token"
+        ),
+        "provider_reported": provider,
+        "derived": derived,
+        **provider,
+        **derived,
+        "raw_total_input_plus_output_tokens": metrics.get(
+            "raw_total_input_plus_output_tokens"
+        ),
+        "legacy_compatibility_aliases": aliases,
+    }
+
+
 def _validate_metrics(
     record: dict[str, Any], plan: dict[str, Any], errors: list[str]
 ) -> list[dict[str, Any]]:
@@ -140,6 +286,28 @@ def _validate_metrics(
     if not isinstance(events, list) or not events:
         _error(errors, trajectory, "provider event ledger is empty")
         return []
+    required_metrics = {
+        "raw_input_tokens",
+        "raw_output_tokens",
+        "cached_input_tokens",
+        "cached_tokens",
+        "cache_write_tokens",
+        "ordinary_uncached_input_tokens",
+        "cache_hit_ratio",
+        "cache_to_non_cache_ratio",
+        "normalized_api_price_equivalent_estimate_input_nano_usd",
+        "normalized_api_price_equivalent_estimate_output_nano_usd",
+        "normalized_api_price_equivalent_estimate_total_nano_usd",
+        "checkpoint_cost_nano_usd",
+        "background_cost_nano_usd",
+        "estimate_semantics",
+        "pricing_table_nano_usd_per_token",
+    }
+    missing_metrics = sorted(required_metrics - metrics.keys())
+    if missing_metrics:
+        _error(errors, trajectory, f"provider metrics omit accounting fields: {', '.join(missing_metrics)}")
+    if metrics.get("pricing_table_nano_usd_per_token") != plan["prices_nano_usd_per_token"]:
+        _error(errors, trajectory, "provider pricing table is not the registered authoritative table")
     required = {
         "provider",
         "model",
@@ -149,16 +317,42 @@ def _validate_metrics(
         "output_tokens",
         "cache_read_tokens",
         "cache_write_tokens",
-        "charged_cost_nano_usd",
+        "provider_reported",
+        "derived_accounting",
+        "ordinary_uncached_input_tokens",
+        "cached_tokens",
+        "cache_hit_ratio",
+        "cache_to_non_cache_ratio",
+        "normalized_api_price_equivalent_estimate_input_nano_usd",
+        "normalized_api_price_equivalent_estimate_output_nano_usd",
+        "normalized_api_price_equivalent_estimate_total_nano_usd",
+        "checkpoint_cost_nano_usd",
+        "background_cost_nano_usd",
     }
     raw_total = 0
+    raw_input_total = 0
+    raw_output_total = 0
     charged_total = 0
+    charged_input_total = 0
+    estimate_output_total = 0
+    cache_read_total = 0
+    cache_write_total = 0
+    ordinary_uncached_total = 0
+    checkpoint_total = 0
+    background_total = 0
+    provider_events: list[dict[str, Any]] = []
+    local_rejects: list[dict[str, Any]] = []
     for index, event in enumerate(events):
         if not isinstance(event, dict) or not required <= event.keys():
             _error(errors, trajectory, f"provider event {index} lacks registered counters")
             continue
+        if _is_local_economic_reject(event):
+            local_rejects.append(event)
+            continue
         if event.get("event_kind") != "request":
             _error(errors, trajectory, "background/checkpoint provider event is forbidden")
+            continue
+        provider_events.append(event)
         if event.get("outcome") == "native_compaction_requested":
             _error(errors, trajectory, "native requested-only outcome is not admissible")
         try:
@@ -173,25 +367,176 @@ def _validate_metrics(
             ]
             if any(value < 0 for value in values):
                 raise ValueError("negative provider counter")
-            raw_total += values[0] + values[1]
+            provider_reported = event["provider_reported"]
+            if not isinstance(provider_reported, dict):
+                raise ValueError("provider-reported provenance is missing")
+            if {
+                "raw_input_tokens": provider_reported.get("raw_input_tokens"),
+                "raw_output_tokens": provider_reported.get("raw_output_tokens"),
+                "cached_input_tokens": provider_reported.get("cached_input_tokens"),
+                "cached_tokens": provider_reported.get("cached_tokens"),
+                "cache_write_tokens": provider_reported.get("cache_write_tokens"),
+            } != {
+                "raw_input_tokens": values[0],
+                "raw_output_tokens": values[1],
+                "cached_input_tokens": values[2],
+                "cached_tokens": values[2],
+                "cache_write_tokens": values[3],
+            }:
+                raise ValueError("provider-reported bins drift from event counters")
+            ordinary_uncached = int(event["ordinary_uncached_input_tokens"])
+            if int(event["cached_tokens"]) != values[2]:
+                raise ValueError("cached-token alias drift")
+            expected_uncached = campaign._event_uncached_input_tokens(
+                event, plan["prices_nano_usd_per_token"]
+            )
+            if ordinary_uncached != expected_uncached:
+                raise ValueError("derived ordinary uncached input drift")
+            if not _same_ratio(
+                event["cache_hit_ratio"], _ratio(values[2], values[0])
+            ):
+                raise ValueError("cache-read to raw-input ratio drift")
+            if not _same_ratio(
+                event["cache_to_non_cache_ratio"],
+                _ratio(values[2], ordinary_uncached),
+            ):
+                raise ValueError("cache-read to ordinary-input ratio drift")
+            derived = event["derived_accounting"]
+            if not isinstance(derived, dict):
+                raise ValueError("derived accounting provenance is missing")
+            if derived.get("ordinary_uncached_input_tokens") != ordinary_uncached:
+                raise ValueError("derived provenance ordinary input drift")
+            if not _same_ratio(derived.get("cache_hit_ratio"), event["cache_hit_ratio"]):
+                raise ValueError("derived provenance cache-hit ratio drift")
+            if not _same_ratio(
+                derived.get("cache_to_non_cache_ratio"), event["cache_to_non_cache_ratio"]
+            ):
+                raise ValueError("derived provenance cache ratio drift")
+            checkpoint_cost = int(event["checkpoint_cost_nano_usd"])
+            background_cost = int(event["background_cost_nano_usd"])
+            if checkpoint_cost < 0 or background_cost < 0:
+                raise ValueError("checkpoint/background cost must be non-negative")
+            expected_input_cost = _event_input_cost(event, plan)
             expected_cost = _event_cost(event, plan)
-            if int(event["charged_cost_nano_usd"]) != expected_cost:
-                raise ValueError("provider charged-cost counter drift")
+            expected_background = expected_cost if event["event_kind"] != "request" else 0
+            if background_cost != expected_background:
+                raise ValueError("background estimate does not reconcile to provider usage")
+            expected_output_estimate = int(event["output_tokens"]) * int(
+                campaign._event_price(event, plan["prices_nano_usd_per_token"])["output"]
+            )
+            if event["normalized_api_price_equivalent_estimate_input_nano_usd"] != expected_input_cost:
+                raise ValueError("normalized API price-equivalent input estimate drift")
+            if event["normalized_api_price_equivalent_estimate_output_nano_usd"] != expected_output_estimate:
+                raise ValueError("normalized API price-equivalent output estimate drift")
+            if event["normalized_api_price_equivalent_estimate_total_nano_usd"] != int(
+                expected_cost
+            ) + checkpoint_cost:
+                raise ValueError("normalized API price-equivalent total estimate drift")
+            if derived.get(
+                "normalized_api_price_equivalent_estimate_input_nano_usd"
+            ) != event["normalized_api_price_equivalent_estimate_input_nano_usd"]:
+                raise ValueError("derived API price-equivalent input provenance drift")
+            if derived.get(
+                "normalized_api_price_equivalent_estimate_output_nano_usd"
+            ) != event["normalized_api_price_equivalent_estimate_output_nano_usd"]:
+                raise ValueError("derived API price-equivalent output provenance drift")
+            if derived.get(
+                "normalized_api_price_equivalent_estimate_total_nano_usd"
+            ) != event["normalized_api_price_equivalent_estimate_total_nano_usd"]:
+                raise ValueError("derived API price-equivalent total provenance drift")
+            if derived.get("checkpoint_cost_nano_usd") != checkpoint_cost:
+                raise ValueError("derived checkpoint cost provenance drift")
+            if derived.get("background_cost_nano_usd") != background_cost:
+                raise ValueError("derived background cost provenance drift")
+            raw_total += values[0] + values[1]
+            raw_input_total += values[0]
+            raw_output_total += values[1]
+            aliases = _legacy_aliases(event)
+            if aliases.get("charged_input_nano_usd") is not None and int(
+                aliases["charged_input_nano_usd"]
+            ) != expected_input_cost:
+                raise ValueError("legacy charged-input alias drift")
+            if aliases.get("charged_cost_nano_usd") is not None and int(
+                aliases["charged_cost_nano_usd"]
+            ) != expected_cost:
+                raise ValueError("legacy charged-cost alias drift")
             charged_total += expected_cost
+            charged_input_total += expected_input_cost
+            estimate_output_total += expected_output_estimate
+            cache_read_total += values[2]
+            cache_write_total += values[3]
+            ordinary_uncached_total += ordinary_uncached
+            checkpoint_total += checkpoint_cost
+            background_total += background_cost
         except (TypeError, ValueError, KeyError) as exc:
             _error(errors, trajectory, f"provider event {index} accounting invalid: {exc}")
     if raw_total != metrics.get("raw_total_input_plus_output_tokens"):
         _error(errors, trajectory, "raw provider token total drift")
-    if charged_total != metrics.get("charged_cost_nano_usd"):
-        _error(errors, trajectory, "provider charged-cost total drift")
-    if metrics.get("foreground_event_count") != len(events):
+    metric_aliases = _legacy_aliases(metrics)
+    if metric_aliases.get("charged_cost_nano_usd") is not None and charged_total != int(
+        metric_aliases["charged_cost_nano_usd"]
+    ):
+        _error(errors, trajectory, "legacy charged-cost total drift")
+    if metric_aliases.get("normalized_charged_input_nano_usd") is not None and charged_input_total != int(
+        metric_aliases["normalized_charged_input_nano_usd"]
+    ):
+        _error(errors, trajectory, "legacy normalized charged-input total drift")
+    if raw_input_total != metrics.get("raw_input_tokens"):
+        _error(errors, trajectory, "raw provider input total drift")
+    if raw_output_total != metrics.get("raw_output_tokens"):
+        _error(errors, trajectory, "raw provider output total drift")
+    if cache_read_total != metrics.get("cached_input_tokens"):
+        _error(errors, trajectory, "cached-input total drift")
+    if cache_read_total != metrics.get("cached_tokens"):
+        _error(errors, trajectory, "cached-token total drift")
+    if cache_read_total != metrics.get("cache_read_tokens"):
+        _error(errors, trajectory, "provider cache-read total drift")
+    if cache_write_total != metrics.get("cache_write_tokens"):
+        _error(errors, trajectory, "provider cache-write total drift")
+    if ordinary_uncached_total != metrics.get("ordinary_uncached_input_tokens"):
+        _error(errors, trajectory, "ordinary uncached input total drift")
+    if ordinary_uncached_total != metrics.get("uncached_input_tokens"):
+        _error(errors, trajectory, "legacy uncached input total drift")
+    if not _same_ratio(
+        metrics.get("cache_hit_ratio"), _ratio(cache_read_total, raw_input_total)
+    ):
+        _error(errors, trajectory, "aggregate cache-hit ratio drift")
+    if not _same_ratio(
+        metrics.get("cache_to_non_cache_ratio"),
+        _ratio(cache_read_total, ordinary_uncached_total),
+    ):
+        _error(errors, trajectory, "aggregate cache-to-non-cache ratio drift")
+    if charged_input_total != metrics.get(
+        "normalized_api_price_equivalent_estimate_input_nano_usd"
+    ):
+        _error(errors, trajectory, "normalized API price-equivalent input estimate total drift")
+    if estimate_output_total != metrics.get(
+        "normalized_api_price_equivalent_estimate_output_nano_usd"
+    ):
+        _error(errors, trajectory, "normalized API price-equivalent output estimate total drift")
+    if checkpoint_total != metrics.get("checkpoint_cost_nano_usd"):
+        _error(errors, trajectory, "checkpoint-cost total drift")
+    if background_total != metrics.get("background_cost_nano_usd"):
+        _error(errors, trajectory, "background-cost total drift")
+    expected_total_with_overhead = charged_total + checkpoint_total
+    if metric_aliases.get("total_cost_with_overhead_nano_usd") is not None and expected_total_with_overhead != int(
+        metric_aliases["total_cost_with_overhead_nano_usd"]
+    ):
+        _error(errors, trajectory, "legacy total-with-overhead estimate drift")
+    if expected_total_with_overhead != metrics.get(
+        "normalized_api_price_equivalent_estimate_total_nano_usd"
+    ):
+        _error(errors, trajectory, "normalized API price-equivalent total estimate drift")
+    if metrics.get("estimate_semantics") != ESTIMATE_SEMANTICS:
+        _error(errors, trajectory, "provider estimate semantics are not explicitly labeled")
+    if metrics.get("foreground_event_count") != len(provider_events):
         _error(errors, trajectory, "foreground event count drift")
-    if metrics.get("background_event_count") != 0:
-        _error(errors, trajectory, "background event count is nonzero")
-    for event in events:
+    if metrics.get("background_event_count") != len(local_rejects):
+        _error(errors, trajectory, "background event count drift")
+    for event in provider_events:
         if "provider_reported_usage" not in str(event.get("counting_method", "")):
             _error(errors, trajectory, "event is not explicitly provider-usage accounted")
-    return events
+    return provider_events
 
 
 def _validate_relay(
@@ -220,6 +565,12 @@ def _validate_relay(
     if not isinstance(relay_events, list) or len(relay_events) != len(events):
         _error(errors, trajectory, "relay/provider event alignment is incomplete")
         return ledger
+    oauth_marker_fault = plan["cache_controls"].get("profile") == "chatgpt_oauth_key_only"
+    marker_flip_indexes: list[int] = []
+    marker_phase_digests: dict[str, str] = {}
+    marker_phase_lengths: dict[str, tuple[int, int]] = {}
+    key_digests: set[str] = set()
+    saw_marker_phase_b = False
     for index, event in enumerate(relay_events):
         if event.get("upstream_path") != "/responses":
             _error(errors, trajectory, f"relay event {index} used /responses/compact or another path")
@@ -227,9 +578,106 @@ def _validate_relay(
             _error(errors, trajectory, f"relay event {index} is background traffic")
         if event.get("complete") is not True or event.get("upstream_status", 0) not in range(200, 300):
             _error(errors, trajectory, f"relay event {index} is incomplete or unsuccessful")
+        if oauth_marker_fault:
+            phase = event.get("control_marker_phase")
+            marker_digest = event.get("control_marker_digest")
+            key_digest = event.get("prompt_cache_key_digest")
+            if not isinstance(key_digest, str):
+                _error(errors, trajectory, f"relay event {index} lacks stable prompt cache key proof")
+            else:
+                key_digests.add(key_digest)
+            if phase not in {"A", "B"} or not isinstance(marker_digest, str):
+                _error(errors, trajectory, f"relay event {index} lacks marker phase proof")
+            else:
+                if phase == "B":
+                    saw_marker_phase_b = True
+                elif saw_marker_phase_b:
+                    _error(errors, trajectory, f"relay event {index} reverted to marker phase A")
+                prior_digest = marker_phase_digests.setdefault(phase, marker_digest)
+                if prior_digest != marker_digest:
+                    _error(errors, trajectory, f"relay event {index} changed marker within phase {phase}")
+                try:
+                    lengths = (
+                        int(event["control_marker_byte_length"]),
+                        int(event["control_marker_token_length"]),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    _error(errors, trajectory, f"relay event {index} lacks marker length proof")
+                else:
+                    prior_lengths = marker_phase_lengths.setdefault(phase, lengths)
+                    if prior_lengths != lengths:
+                        _error(errors, trajectory, f"relay event {index} changed marker length within phase {phase}")
+            if event.get("prompt_content_preserved") is not True:
+                _error(errors, trajectory, f"relay event {index} did not prove prompt content preservation")
+            if event.get("prompt_cache_key_rotated") is True:
+                _error(errors, trajectory, f"relay event {index} rotated the stable prompt cache key")
+            if event.get("control_marker_changed") is True:
+                marker_flip_indexes.append(index)
+            if not isinstance(event.get("task_payload_digest"), str) or not isinstance(
+                event.get("tool_relationship_digest"), str
+            ):
+                _error(errors, trajectory, f"relay event {index} lacks task/tool relationship proof")
         count = event.get("native_compaction_items_in_request", 0)
         if not isinstance(count, int) or count < 0:
             _error(errors, trajectory, f"relay event {index} native item count is invalid")
+        cache = event.get("cache_control_proof")
+        if not isinstance(cache, dict) or cache.get("available") is not True:
+            _error(errors, trajectory, f"relay event {index} cache-control proof is missing")
+            continue
+        if cache.get("prompt_cache_key_present") is not True:
+            _error(errors, trajectory, f"relay event {index} has no provider cache key")
+        if oauth_marker_fault and cache.get("prompt_cache_key_digest") != event.get(
+            "prompt_cache_key_digest"
+        ):
+            _error(errors, trajectory, f"relay event {index} cache-key digest proof drifted")
+        if oauth_marker_fault:
+            if cache.get("prompt_cache_options_mode") is not None:
+                _error(errors, trajectory, f"relay event {index} sent OAuth-unsupported cache options")
+            if cache.get("prompt_cache_options_ttl") is not None:
+                _error(errors, trajectory, f"relay event {index} sent an OAuth-unsupported TTL")
+            if cache.get("prompt_cache_breakpoint_count") != 0:
+                _error(errors, trajectory, f"relay event {index} sent an OAuth-unsupported breakpoint")
+            if cache.get("control_marker_present") is not True:
+                _error(errors, trajectory, f"relay event {index} lacks the inert prefix marker")
+            if cache.get("control_marker_location") not in {
+                "instructions", "developer", "input.developer", "messages.developer"
+            }:
+                _error(errors, trajectory, f"relay event {index} marker is not in the earliest safe prefix")
+            if cache.get("suffix_marker_present") is not False:
+                _error(errors, trajectory, f"relay event {index} retained a suffix marker")
+            if cache.get("control_marker_byte_length") != event.get("control_marker_byte_length"):
+                _error(errors, trajectory, f"relay event {index} marker byte proof drifted")
+            if cache.get("control_marker_token_length") != event.get("control_marker_token_length"):
+                _error(errors, trajectory, f"relay event {index} marker token-length proof drifted")
+        else:
+            if cache.get("prompt_cache_options_mode") != "explicit":
+                _error(errors, trajectory, f"relay event {index} is not explicit-cache controlled")
+            if cache.get("prompt_cache_options_ttl") != "30m":
+                _error(errors, trajectory, f"relay event {index} is not on the registered 30m TTL")
+            if not isinstance(cache.get("prompt_cache_breakpoint_count"), int) or cache.get(
+                "prompt_cache_breakpoint_count", 0
+            ) < 1:
+                _error(errors, trajectory, f"relay event {index} has no explicit cache breakpoint")
+            if cache.get("control_marker_present") is not True:
+                _error(errors, trajectory, f"relay event {index} lacks the inert marker")
+    if oauth_marker_fault:
+        after_idle_indexes = [
+            index
+            for index, event in enumerate(relay_events)
+            if event.get("classification") == "foreground_resume_after_idle"
+        ]
+        if len(marker_flip_indexes) != 1:
+            _error(errors, trajectory, "OAuth marker did not flip exactly once")
+        elif not after_idle_indexes or marker_flip_indexes[0] != after_idle_indexes[0]:
+            _error(errors, trajectory, "OAuth marker flip was not the first post-boundary foreground request")
+        if len(marker_phase_digests) != 2 or marker_phase_digests.get("A") == marker_phase_digests.get("B"):
+            _error(errors, trajectory, "OAuth marker phases are not distinct and stable")
+        if marker_phase_lengths.get("A") != marker_phase_lengths.get("B"):
+            _error(errors, trajectory, "OAuth marker phases do not have equal byte/token lengths")
+        if len(key_digests) != 1:
+            _error(errors, trajectory, "OAuth prompt cache key was not stable")
+        if proof.get("control_marker_flip_verified") is not True:
+            _error(errors, trajectory, "relay did not verify OAuth marker flip")
     return ledger
 
 
@@ -289,16 +737,85 @@ def _validate_record(
         if event.get("outcome") == "verified_cache_burst"
         or "verified_cache_burst" in str(event.get("counting_method", ""))
     ]
+    cache_reads = sum(_counter(event.get("cache_read_tokens")) for event in events)
+    cache_writes = sum(_counter(event.get("cache_write_tokens")) for event in events)
+    if cache_reads <= 0:
+        _error(errors, trajectory, "provider never reported a reusable cache read")
+    oauth_marker_fault = plan["cache_controls"].get("profile") == "chatgpt_oauth_key_only"
+    if cache_writes <= 0 and not oauth_marker_fault:
+        _error(errors, trajectory, "provider never reported a cache write")
+    if oauth_marker_fault and cache_writes == 0:
+        record.setdefault("provider_metrics", {})[
+            "cache_write_accounting"
+        ] = "not_exposed_or_zero"
+    elif oauth_marker_fault:
+        record.setdefault("provider_metrics", {})[
+            "cache_write_accounting"
+        ] = "provider_reported_positive"
+    if oauth_marker_fault and ledger is not None:
+        relay_events = ledger.get("events", [])
+        marker_flip_indexes = [
+            index
+            for index, event in enumerate(relay_events)
+            if event.get("control_marker_changed") is True
+        ]
+        if len(marker_flip_indexes) == 1 and marker_flip_indexes[0] < len(events):
+            marker_index = marker_flip_indexes[0]
+            burst_event = events[marker_index]
+            prior_reads = [
+                _counter(event.get("cache_read_tokens"))
+                for event in events[:marker_index]
+            ]
+            if _counter(burst_event.get("cache_read_tokens")) != 0:
+                _error(errors, trajectory, "provider did not report a zero-read burst at OAuth marker flip")
+            if not prior_reads or max(prior_reads) <= 0:
+                _error(errors, trajectory, "OAuth marker flip lacks pre-burst provider cache reuse")
+            prior_ratio = next(
+                (
+                    event.get("cache_hit_ratio")
+                    for event in reversed(events[:marker_index])
+                    if event.get("cache_hit_ratio") is not None
+                ),
+                None,
+            )
+            burst_ratio = burst_event.get("cache_hit_ratio")
+            try:
+                ratio_collapsed = (
+                    prior_ratio is not None
+                    and burst_ratio is not None
+                    and float(burst_ratio) < float(prior_ratio)
+                )
+            except (TypeError, ValueError):
+                ratio_collapsed = False
+            if not ratio_collapsed:
+                _error(errors, trajectory, "OAuth marker flip did not strictly collapse cache-hit ratio")
+            if not any(
+                _counter(event.get("cache_read_tokens")) > 0
+                for event in events[marker_index + 1 :]
+            ):
+                _error(errors, trajectory, "OAuth marker phase B did not prove subsequent cache reuse")
+        elif len(marker_flip_indexes) != 1:
+            _error(errors, trajectory, "OAuth marker did not flip exactly once")
     if policy == "none":
         if native_indexes:
             _error(errors, trajectory, "none policy observed native compaction")
         if len(burst_indexes) != 1:
             _error(errors, trajectory, "none policy did not expose the registered cache burst")
+        elif not any(
+            _counter(event.get("cache_read_tokens")) > 0
+            for event in events[: burst_indexes[0]]
+        ):
+            _error(errors, trajectory, "none policy lacks pre-burst cache reuse")
     if policy == "adaptive":
         if len(native_indexes) != 1:
             _error(errors, trajectory, "adaptive requires exactly one observed native compaction")
         if len(burst_indexes) != 1 or (native_indexes and burst_indexes[0] >= native_indexes[0]):
             _error(errors, trajectory, "native compaction was not armed after a verified burst")
+        elif not any(
+            _counter(event.get("cache_read_tokens")) > 0
+            for event in events[: burst_indexes[0]]
+        ):
+            _error(errors, trajectory, "adaptive lacks pre-burst cache reuse")
         if ledger is not None and native_indexes:
             relay_events = ledger.get("events", [])
             round_trips = [
@@ -321,8 +838,16 @@ def _pair(
         _error(errors, key, "official success differs between none and adaptive")
     if baseline.get("official_score") != adaptive.get("official_score"):
         _error(errors, key, "exact official score differs between none and adaptive")
-    base_events = baseline.get("provider_metrics", {}).get("events", [])
-    adaptive_events = adaptive.get("provider_metrics", {}).get("events", [])
+    base_events = [
+        event
+        for event in baseline.get("provider_metrics", {}).get("events", [])
+        if not _is_local_economic_reject(event)
+    ]
+    adaptive_events = [
+        event
+        for event in adaptive.get("provider_metrics", {}).get("events", [])
+        if not _is_local_economic_reject(event)
+    ]
     if len(base_events) != len(adaptive_events):
         _error(errors, key, "provider request counts differ")
     native_index = next(
@@ -330,38 +855,326 @@ def _pair(
         None,
     )
     subsequent_adaptive = (
-        sum(int(event["input_tokens"]) for event in adaptive_events[native_index + 1 :])
+        sum(_counter(event.get("input_tokens")) for event in adaptive_events[native_index + 1 :])
         if native_index is not None
         else 0
     )
     subsequent_none = (
-        sum(int(event["input_tokens"]) for event in base_events[native_index + 1 :])
+        sum(_counter(event.get("input_tokens")) for event in base_events[native_index + 1 :])
         if native_index is not None
         else 0
     )
     if native_index is None or subsequent_adaptive >= subsequent_none:
         _error(errors, key, "adaptive subsequent provider input is not lower than matched none")
-    base_raw = int(baseline["provider_metrics"]["raw_total_input_plus_output_tokens"])
-    adaptive_raw = int(adaptive["provider_metrics"]["raw_total_input_plus_output_tokens"])
-    base_cost = int(baseline["provider_metrics"]["charged_cost_nano_usd"])
-    adaptive_cost = int(adaptive["provider_metrics"]["charged_cost_nano_usd"])
+    adaptive_proof = adaptive.get("relay_proof", {})
+    adaptive_ledger = (
+        adaptive_proof.get("ledger", {})
+        if isinstance(adaptive_proof, dict)
+        else {}
+    )
+    relay_events = (
+        adaptive_ledger.get("events", [])
+        if isinstance(adaptive_ledger, dict)
+        else []
+    )
+    rewrite_index = next(
+        (
+            index
+            for index, event in enumerate(relay_events)
+            if native_index is not None
+            and index > native_index
+            and isinstance(event, dict)
+            and _counter(event.get("native_compaction_items_in_request")) > 0
+        ),
+        None,
+    )
+    if rewrite_index is None:
+        _error(errors, key, "adaptive has no post-compaction rewritten foreground context")
+    elif rewrite_index >= len(base_events) or rewrite_index >= len(adaptive_events) or _counter(
+        adaptive_events[rewrite_index].get("input_tokens")
+    ) >= _counter(base_events[rewrite_index].get("input_tokens")):
+        _error(errors, key, "adaptive rewritten foreground context is not strictly smaller")
+    base_metrics = baseline.get("provider_metrics", {})
+    adaptive_metrics = adaptive.get("provider_metrics", {})
+    base_raw = _counter(base_metrics.get("raw_total_input_plus_output_tokens"))
+    adaptive_raw = _counter(adaptive_metrics.get("raw_total_input_plus_output_tokens"))
+    base_input_cost = _counter(
+        base_metrics.get("normalized_api_price_equivalent_estimate_input_nano_usd")
+    )
+    adaptive_input_cost = _counter(
+        adaptive_metrics.get("normalized_api_price_equivalent_estimate_input_nano_usd")
+    )
+    base_cost = _counter(_legacy_value(base_metrics, "charged_cost_nano_usd"))
+    adaptive_cost = _counter(_legacy_value(adaptive_metrics, "charged_cost_nano_usd"))
+    base_total_cost = _counter(
+        base_metrics.get("normalized_api_price_equivalent_estimate_total_nano_usd")
+    )
+    adaptive_total_cost = _counter(
+        adaptive_metrics.get("normalized_api_price_equivalent_estimate_total_nano_usd")
+    )
     if adaptive_raw >= base_raw:
         _error(errors, key, "adaptive total raw provider tokens are not lower")
-    if adaptive_cost >= base_cost:
-        _error(errors, key, "adaptive total provider cost is not lower")
+    if adaptive_input_cost >= base_input_cost:
+        _error(errors, key, "adaptive normalized API price-equivalent input estimate is not lower")
+    if adaptive_total_cost >= base_total_cost:
+        _error(errors, key, "adaptive normalized API price-equivalent estimate after overhead is not lower")
+    base_summary = _metric_summary(base_metrics)
+    adaptive_summary = _metric_summary(adaptive_metrics)
+    net_cost_delta = adaptive_total_cost - base_total_cost
+    net_cost_delta_percent = (
+        (net_cost_delta / base_total_cost) * 100 if base_total_cost else None
+    )
+    legacy_aliases = {
+        "charged_cost_nano_usd_none": base_cost,
+        "charged_cost_nano_usd_adaptive": adaptive_cost,
+        "total_cost_with_overhead_nano_usd_none": base_total_cost,
+        "total_cost_with_overhead_nano_usd_adaptive": adaptive_total_cost,
+        "normalized_input_cost_nano_usd_none": base_input_cost,
+        "normalized_input_cost_nano_usd_adaptive": adaptive_input_cost,
+        "net_cost_delta_nano_usd": net_cost_delta,
+        "net_cost_delta_percent": net_cost_delta_percent,
+        "charged_cost_saving_nano_usd": base_cost - adaptive_cost,
+        "total_cost_saving_nano_usd": base_total_cost - adaptive_total_cost,
+    }
     return {
         "key": key,
         "official_score_parity": baseline.get("official_score") == adaptive.get("official_score"),
         "native_event_index": native_index,
+        "post_compaction_rewrite_index": rewrite_index,
         "subsequent_input_tokens_none": subsequent_none,
         "subsequent_input_tokens_adaptive": subsequent_adaptive,
         "raw_tokens_none": base_raw,
         "raw_tokens_adaptive": adaptive_raw,
-        "charged_cost_nano_usd_none": base_cost,
-        "charged_cost_nano_usd_adaptive": adaptive_cost,
+        "normalized_api_price_equivalent_estimate_total_nano_usd_none": base_total_cost,
+        "normalized_api_price_equivalent_estimate_total_nano_usd_adaptive": adaptive_total_cost,
+        "arm_metrics": {"none": base_summary, "adaptive": adaptive_summary},
+        "raw_input_tokens_none": base_summary["raw_input_tokens"],
+        "raw_input_tokens_adaptive": adaptive_summary["raw_input_tokens"],
+        "raw_output_tokens_none": base_summary["raw_output_tokens"],
+        "raw_output_tokens_adaptive": adaptive_summary["raw_output_tokens"],
+        "cached_input_tokens_none": base_summary["cached_input_tokens"],
+        "cached_input_tokens_adaptive": adaptive_summary["cached_input_tokens"],
+        "cached_tokens_none": base_summary["cached_tokens"],
+        "cached_tokens_adaptive": adaptive_summary["cached_tokens"],
+        "cache_write_tokens_none": base_summary["cache_write_tokens"],
+        "cache_write_tokens_adaptive": adaptive_summary["cache_write_tokens"],
+        "ordinary_uncached_input_tokens_none": base_summary[
+            "ordinary_uncached_input_tokens"
+        ],
+        "ordinary_uncached_input_tokens_adaptive": adaptive_summary[
+            "ordinary_uncached_input_tokens"
+        ],
+        "cache_hit_ratio_none": base_summary["cache_hit_ratio"],
+        "cache_hit_ratio_adaptive": adaptive_summary["cache_hit_ratio"],
+        "cache_to_non_cache_ratio_none": base_summary["cache_to_non_cache_ratio"],
+        "cache_to_non_cache_ratio_adaptive": adaptive_summary[
+            "cache_to_non_cache_ratio"
+        ],
+        "checkpoint_cost_nano_usd_none": base_summary["checkpoint_cost_nano_usd"],
+        "checkpoint_cost_nano_usd_adaptive": adaptive_summary[
+            "checkpoint_cost_nano_usd"
+        ],
+        "background_cost_nano_usd_none": base_summary["background_cost_nano_usd"],
+        "background_cost_nano_usd_adaptive": adaptive_summary[
+            "background_cost_nano_usd"
+        ],
+        "normalized_api_price_equivalent_estimate_input_nano_usd_none": base_summary[
+            "normalized_api_price_equivalent_estimate_input_nano_usd"
+        ],
+        "normalized_api_price_equivalent_estimate_input_nano_usd_adaptive": adaptive_summary[
+            "normalized_api_price_equivalent_estimate_input_nano_usd"
+        ],
+        "normalized_api_price_equivalent_estimate_output_nano_usd_none": base_summary[
+            "normalized_api_price_equivalent_estimate_output_nano_usd"
+        ],
+        "normalized_api_price_equivalent_estimate_output_nano_usd_adaptive": adaptive_summary[
+            "normalized_api_price_equivalent_estimate_output_nano_usd"
+        ],
+        "normalized_api_price_equivalent_estimate_total_nano_usd_none": base_summary[
+            "normalized_api_price_equivalent_estimate_total_nano_usd"
+        ],
+        "normalized_api_price_equivalent_estimate_total_nano_usd_adaptive": adaptive_summary[
+            "normalized_api_price_equivalent_estimate_total_nano_usd"
+        ],
+        # By convention delta is adaptive minus none; negative means estimate savings.
+        "net_normalized_api_price_equivalent_estimate_delta_nano_usd": net_cost_delta,
+        "net_normalized_api_price_equivalent_estimate_delta_percent": net_cost_delta_percent,
         "raw_token_saving": base_raw - adaptive_raw,
-        "charged_cost_saving_nano_usd": base_cost - adaptive_cost,
+        "normalized_api_price_equivalent_estimate_saving_nano_usd": base_total_cost
+        - adaptive_total_cost,
+        "normalized_api_price_equivalent_estimate_input_saving_nano_usd": base_input_cost
+        - adaptive_input_cost,
+        "legacy_compatibility_aliases": legacy_aliases,
     }
+
+
+def _aggregate_comparisons(comparisons: list[dict[str, Any]]) -> dict[str, Any]:
+    """Sum provider bins across pairs, then derive weighted cache ratios."""
+    aggregate: dict[str, Any] = {}
+    arms: dict[str, dict[str, Any]] = {}
+    for arm in ("none", "adaptive"):
+        summaries = [item.get("arm_metrics", {}).get(arm, {}) for item in comparisons]
+        raw_input = sum(_counter(summary.get("raw_input_tokens")) for summary in summaries)
+        raw_output = sum(_counter(summary.get("raw_output_tokens")) for summary in summaries)
+        cached = sum(_counter(summary.get("cached_input_tokens")) for summary in summaries)
+        cache_write = sum(_counter(summary.get("cache_write_tokens")) for summary in summaries)
+        ordinary = sum(
+            _counter(summary.get("ordinary_uncached_input_tokens"))
+            for summary in summaries
+        )
+        charged = sum(
+            _counter(_legacy_value(summary, "charged_cost_nano_usd"))
+            for summary in summaries
+        )
+        normalized = sum(
+            _counter(
+                summary.get(
+                    "normalized_api_price_equivalent_estimate_input_nano_usd"
+                )
+            )
+            for summary in summaries
+        )
+        normalized_output = sum(
+            _counter(
+                summary.get(
+                    "normalized_api_price_equivalent_estimate_output_nano_usd"
+                )
+            )
+            for summary in summaries
+        )
+        checkpoint = sum(
+            _counter(summary.get("checkpoint_cost_nano_usd")) for summary in summaries
+        )
+        background = sum(
+            _counter(summary.get("background_cost_nano_usd")) for summary in summaries
+        )
+        total_cost = sum(
+            _counter(
+                summary.get(
+                    "normalized_api_price_equivalent_estimate_total_nano_usd"
+                )
+            )
+            for summary in summaries
+        )
+        raw_total = sum(
+            _counter(summary.get("raw_total_input_plus_output_tokens"))
+            for summary in summaries
+        )
+        pricing_table = (
+            summaries[0].get("pricing_table_nano_usd_per_token")
+            if summaries
+            else None
+        )
+        arms[arm] = {
+            "pricing_table_nano_usd_per_token": pricing_table,
+            "provider_reported": {
+                "raw_input_tokens": raw_input,
+                "raw_output_tokens": raw_output,
+                "cached_input_tokens": cached,
+                "cached_tokens": cached,
+                "cache_write_tokens": cache_write,
+            },
+            "derived": {
+                "ordinary_uncached_input_tokens": ordinary,
+                "cache_hit_ratio": _ratio(cached, raw_input),
+                "cache_to_non_cache_ratio": _ratio(cached, ordinary),
+                "normalized_api_price_equivalent_estimate_input_nano_usd": normalized,
+                "normalized_api_price_equivalent_estimate_output_nano_usd": normalized_output,
+                "normalized_api_price_equivalent_estimate_total_nano_usd": total_cost,
+                "checkpoint_cost_nano_usd": checkpoint,
+                "background_cost_nano_usd": background,
+            },
+            "raw_input_tokens": raw_input,
+            "raw_output_tokens": raw_output,
+            "cached_input_tokens": cached,
+            "cached_tokens": cached,
+            "cache_write_tokens": cache_write,
+            "ordinary_uncached_input_tokens": ordinary,
+            "cache_hit_ratio": _ratio(cached, raw_input),
+            "cache_to_non_cache_ratio": _ratio(cached, ordinary),
+            "normalized_api_price_equivalent_estimate_input_nano_usd": normalized,
+            "normalized_api_price_equivalent_estimate_output_nano_usd": normalized_output,
+            "normalized_api_price_equivalent_estimate_total_nano_usd": total_cost,
+            "checkpoint_cost_nano_usd": checkpoint,
+            "background_cost_nano_usd": background,
+            "raw_total_input_plus_output_tokens": raw_total,
+            "estimate_semantics": ESTIMATE_SEMANTICS,
+            "legacy_compatibility_aliases": {
+                "charged_cost_nano_usd": charged,
+                "normalized_cost_equivalent_input_nano_usd": normalized,
+                "total_cost_with_overhead_nano_usd": total_cost,
+            },
+        }
+    none = arms["none"]
+    adaptive = arms["adaptive"]
+    net_delta = (
+        _counter(adaptive["normalized_api_price_equivalent_estimate_total_nano_usd"])
+        - _counter(none["normalized_api_price_equivalent_estimate_total_nano_usd"])
+    )
+    none_total = _counter(none["normalized_api_price_equivalent_estimate_total_nano_usd"])
+    aggregate.update(
+        {
+            "arm_metrics": arms,
+            "pricing_table_nano_usd_per_token": arms["none"].get(
+                "pricing_table_nano_usd_per_token"
+            ),
+            "provider_reported": {
+                "none": none["provider_reported"],
+                "adaptive": adaptive["provider_reported"],
+            },
+            "derived": {
+                "none": none["derived"],
+                "adaptive": adaptive["derived"],
+            },
+            "normalized_api_price_equivalent_estimate_delta_nano_usd": net_delta,
+            "normalized_api_price_equivalent_estimate_delta_percent": (
+                (net_delta / none_total) * 100 if none_total else None
+            ),
+            "legacy_compatibility_aliases": {
+                "charged_cost_nano_usd_none": none["legacy_compatibility_aliases"][
+                    "charged_cost_nano_usd"
+                ],
+                "charged_cost_nano_usd_adaptive": adaptive["legacy_compatibility_aliases"][
+                    "charged_cost_nano_usd"
+                ],
+                "total_cost_with_overhead_nano_usd_none": none[
+                    "legacy_compatibility_aliases"
+                ]["total_cost_with_overhead_nano_usd"],
+                "total_cost_with_overhead_nano_usd_adaptive": adaptive[
+                    "legacy_compatibility_aliases"
+                ]["total_cost_with_overhead_nano_usd"],
+                "net_cost_delta_nano_usd": net_delta,
+                "net_cost_delta_percent": (net_delta / none_total) * 100 if none_total else None,
+            },
+            "economic_meaning": (
+                "Cached tokens remain part of provider-reported raw input. "
+                "Savings require adaptive normalized API price-equivalent estimate "
+                "total to be lower after "
+                "ordinary uncached input, cache-read/cache-write rate equivalents, and "
+                "checkpoint/background overhead. Cache ratios alone are not savings."
+            ),
+        }
+    )
+    for arm in ("none", "adaptive"):
+        for field in (
+            "pricing_table_nano_usd_per_token",
+            "raw_input_tokens",
+            "raw_output_tokens",
+            "cached_input_tokens",
+            "cached_tokens",
+            "cache_write_tokens",
+            "ordinary_uncached_input_tokens",
+            "cache_hit_ratio",
+            "cache_to_non_cache_ratio",
+            "normalized_api_price_equivalent_estimate_input_nano_usd",
+            "normalized_api_price_equivalent_estimate_output_nano_usd",
+            "normalized_api_price_equivalent_estimate_total_nano_usd",
+            "checkpoint_cost_nano_usd",
+            "background_cost_nano_usd",
+            "raw_total_input_plus_output_tokens",
+        ):
+            aggregate[f"{field}_{arm}"] = arms[arm][field]
+    return aggregate
 
 
 def validate_run(run_root: Path, plan: dict[str, Any]) -> dict[str, Any]:
@@ -393,8 +1206,15 @@ def validate_run(run_root: Path, plan: dict[str, Any]) -> dict[str, Any]:
         by_pair[(int(record.get("repeat", -1)), str(record.get("policy")))] = record
         if record.get("official_score") != record.get("adapter_result", {}).get("official_score"):
             _error(errors, str(record.get("trajectory_id")), "official score is not the adapter score")
-        if events and any(int(event.get("charged_cost_nano_usd", 0)) <= 0 for event in events):
-            _error(errors, str(record.get("trajectory_id")), "provider event has no positive charged cost")
+        if events and any(
+            int(event.get("normalized_api_price_equivalent_estimate_total_nano_usd", 0)) <= 0
+            for event in events
+        ):
+            _error(
+                errors,
+                str(record.get("trajectory_id")),
+                "provider event has no positive normalized API price-equivalent estimate",
+            )
     comparisons = []
     for repeat in expected_repeats:
         baseline = by_pair.get((repeat, "none"))
@@ -403,15 +1223,37 @@ def validate_run(run_root: Path, plan: dict[str, Any]) -> dict[str, Any]:
             errors.append(f"repeat {repeat}: none/adaptive pair is incomplete")
             continue
         comparisons.append(_pair(baseline, adaptive, plan, errors))
+    aggregate = _aggregate_comparisons(comparisons)
     decision = "INCONCLUSIVE"
     if mode == "smoke" and len(comparisons) == 1 and not errors:
         decision = "SMOKE_PASS_NATIVE_FOREGROUND"
     elif mode == "extension" and len(comparisons) == 3 and not errors:
         lower_pairs = sum(
-            item["charged_cost_saving_nano_usd"] > 0 and item["raw_token_saving"] > 0
+            item["normalized_api_price_equivalent_estimate_saving_nano_usd"] > 0
+            and item["raw_token_saving"] > 0
+            and item["normalized_api_price_equivalent_estimate_input_saving_nano_usd"] > 0
             for item in comparisons
         )
-        if lower_pairs >= 2:
+        aggregate_raw_none = aggregate["raw_total_input_plus_output_tokens_none"]
+        aggregate_raw_adaptive = aggregate["raw_total_input_plus_output_tokens_adaptive"]
+        aggregate_input_none = aggregate[
+            "normalized_api_price_equivalent_estimate_input_nano_usd_none"
+        ]
+        aggregate_input_adaptive = aggregate[
+            "normalized_api_price_equivalent_estimate_input_nano_usd_adaptive"
+        ]
+        aggregate_total_none = aggregate[
+            "normalized_api_price_equivalent_estimate_total_nano_usd_none"
+        ]
+        aggregate_total_adaptive = aggregate[
+            "normalized_api_price_equivalent_estimate_total_nano_usd_adaptive"
+        ]
+        if (
+            lower_pairs >= 2
+            and aggregate_raw_adaptive < aggregate_raw_none
+            and aggregate_input_adaptive < aggregate_input_none
+            and aggregate_total_adaptive < aggregate_total_none
+        ):
             decision = "SUPPORTED_FOR_REGISTERED_NATIVE_FOREGROUND_PILOT"
         else:
             decision = "NOT_SUPPORTED_FOR_REGISTERED_NATIVE_FOREGROUND_PILOT"
@@ -422,6 +1264,8 @@ def validate_run(run_root: Path, plan: dict[str, Any]) -> dict[str, Any]:
         "route": plan["route"]["label"],
         "trajectory_count": len(records),
         "comparisons": comparisons,
+        "aggregate": aggregate,
+        "economic_meaning": aggregate["economic_meaning"],
         "decision": decision,
         "errors": errors,
     }

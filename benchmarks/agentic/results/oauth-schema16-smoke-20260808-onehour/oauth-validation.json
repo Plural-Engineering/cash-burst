@@ -1,0 +1,41 @@
+{
+  "aggregate": {
+    "normalized_total_estimate_adaptive": 367926000,
+    "normalized_total_estimate_none": 259638800,
+    "raw_tokens_adaptive": 689514,
+    "raw_tokens_none": 715481
+  },
+  "comparisons": [
+    {
+      "cache_hit_ratio_adaptive": 0.8235193310067286,
+      "cache_hit_ratio_none": 0.9145350910934713,
+      "cache_to_non_cache_ratio_adaptive": 4.6663429808174985,
+      "cache_to_non_cache_ratio_none": 10.700708662706012,
+      "checkpoint_cost_adaptive": 65664000,
+      "checkpoint_cost_none": 0,
+      "net_total_estimate_delta": 108287200,
+      "net_total_estimate_delta_percent": 41.70686353503405,
+      "normalized_input_estimate_adaptive": 356442000,
+      "normalized_input_estimate_none": 252966800,
+      "normalized_total_estimate_adaptive": 367926000,
+      "normalized_total_estimate_none": 259638800,
+      "normalized_total_strictly_lower": false,
+      "official_score_parity": true,
+      "raw_provider_tokens_strictly_lower": true,
+      "raw_tokens_adaptive": 689514,
+      "raw_tokens_none": 715481,
+      "repeat": 0
+    }
+  ],
+  "decision": "INCONCLUSIVE",
+  "economic_meaning": "Raw provider tokens include cache reads and every successful standalone checkpoint bin exactly once. Normalized API-price-equivalent totals are subscription-route estimates, not provider-charged dollars, and include every successful provider bin exactly once. These are evaluation gates only; the one-hour compaction admission remains temporal.",
+  "errors": [
+    "r0: matched Adaptive canonical normalized API-price-equivalent total is not strictly lower after all successful provider bins reconcile exactly once",
+    "only 0/1 matched pairs have strictly lower canonical normalized totals"
+  ],
+  "mode": "smoke",
+  "schema_version": 16,
+  "trajectory_count": 2,
+  "valid": false,
+  "validator_returncode": 2
+}

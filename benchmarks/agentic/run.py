@@ -35,11 +35,25 @@ LABEL = "com.cash-burst.daemon"
 UPSTREAM_CODEX = "https://chatgpt.com/backend-api/codex"
 CURRENT_SCHEMA_VERSION = 8
 POLICIES = ("none", "adaptive")
-CONDITIONS = ("forced_cache_burst",)
+CONDITIONS = (
+    "forced_cache_burst",
+    "natural_expiry_probe",
+    "one_hour_idle_boundary",
+)
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 PROCESS_SNAPSHOT_UNAVAILABLE = "process snapshot unavailable"
 BINARY_FRESHNESS_REMEDIATION = "cargo build --bin cash-burst"
 RUST_BUILD_INPUT_NAMES = frozenset(("Cargo.toml", "Cargo.lock", "build.rs"))
+CAMPAIGN_PROCESS_NEEDLES = (
+    f"{BIN} daemon",
+    str(ROOT / "relay.py"),
+    "tau2_adapter.py",
+    "cash-burst-tau2-",
+    "harbor run",
+    "browsergym/driver.py",
+    "adapters/bfcl/driver.py",
+    "adapter_runner.py",
+)
 
 
 def dump(path: Path, value: object) -> None:
@@ -71,9 +85,9 @@ def tracked_rust_build_inputs(repo: Path) -> list[Path]:
     """Return tracked Rust inputs in deterministic repository-relative order.
 
     The index is authoritative for the "tracked" boundary.  Every tracked
-    Cargo manifest/lockfile, build script, and Rust source is included.  The
-    source superset is deliberate: a build script can include a sibling Rust
-    module, so limiting the check to ``src/**/*.rs`` can allow a stale binary.
+    Cargo manifest/lockfile, build script, and production Rust source is
+    included. Integration tests are deliberately excluded because changing
+    them does not rebuild ``target/debug/cash-burst``.
     """
 
     try:
@@ -103,7 +117,9 @@ def tracked_rust_build_inputs(repo: Path) -> list[Path]:
         relative = Path(os.fsdecode(raw_path))
         if relative.is_absolute() or ".." in relative.parts:
             raise RuntimeError("git returned an unsafe Rust build input path")
-        if relative.name in RUST_BUILD_INPUT_NAMES or relative.suffix == ".rs":
+        if relative.name in RUST_BUILD_INPUT_NAMES or (
+            relative.suffix == ".rs" and "tests" not in relative.parts
+        ):
             relative_paths.add(relative.as_posix())
     if not relative_paths:
         raise RuntimeError("no tracked Rust build inputs found")
@@ -265,12 +281,19 @@ def process_snapshot() -> list[str]:
         "harbor run",
         "browsergym/driver.py",
         "adapters/bfcl/driver.py",
+        "adapter_runner.py",
     )
     return [
         line.strip()
         for line in completed.stdout.splitlines()
         if any(needle in line for needle in needles)
     ]
+
+
+def campaign_process_line(line: str) -> bool:
+    """Return whether a process line belongs to this campaign's ownership scope."""
+
+    return any(needle in line for needle in CAMPAIGN_PROCESS_NEEDLES)
 
 
 def process_snapshot_available(snapshot: object) -> bool:
@@ -304,13 +327,13 @@ def reconcile_process_snapshots(
     before: list[str] | None,
     after: list[str] | None,
 ) -> dict[str, Any]:
-    """Reconcile a trajectory's broad process snapshots without killing anything.
+    """Reconcile campaign-owned processes without treating host churn as leakage.
 
-    The process list intentionally includes the desktop Codex app-server.  A
-    process is therefore safe only when the exact PID and command line present
-    before the trajectory are present unchanged after cleanup.  Any new process,
-    changed PID identity, disappeared preexisting PID, malformed entry, or
-    unavailable snapshot fails closed.
+    ``process_snapshot`` intentionally retains the desktop Codex app-server and
+    other host processes for audit context.  Those processes are outside this
+    campaign's ownership scope and can restart during a long trajectory.  Only
+    known Cash Burst/adapter processes are reconciled as cleanup obligations;
+    malformed or unavailable snapshots still fail closed.
     """
 
     before_value = (
@@ -325,6 +348,7 @@ def reconcile_process_snapshots(
         "missing_processes": [],
         "ambiguous_processes": [],
         "residual_processes": [],
+        "ignored_external_processes": {"baseline": [], "after": []},
         "complete": False,
     }
     if not process_snapshot_available(before_value) or not process_snapshot_available(
@@ -345,26 +369,45 @@ def reconcile_process_snapshots(
         evidence["residual_processes"] = list(after_value)
         return evidence
 
-    before_pids = set(before_entries)
-    after_pids = set(after_entries)
+    before_owned = {
+        pid: line
+        for pid, line in before_entries.items()
+        if campaign_process_line(line)
+    }
+    after_owned = {
+        pid: line
+        for pid, line in after_entries.items()
+        if campaign_process_line(line)
+    }
+    evidence["ignored_external_processes"] = {
+        "baseline": [
+            line for pid, line in before_entries.items() if pid not in before_owned
+        ],
+        "after": [
+            line for pid, line in after_entries.items() if pid not in after_owned
+        ],
+    }
+
+    before_pids = set(before_owned)
+    after_pids = set(after_owned)
     new_pids = sorted(after_pids - before_pids)
     missing_pids = sorted(before_pids - after_pids)
     changed_pids = sorted(
         pid
         for pid in before_pids & after_pids
-        if before_entries[pid] != after_entries[pid]
+        if before_owned[pid] != after_owned[pid]
     )
-    evidence["new_processes"] = [after_entries[pid] for pid in new_pids]
+    evidence["new_processes"] = [after_owned[pid] for pid in new_pids]
     evidence["changed_processes"] = [
         {
             "pid": pid,
-            "before": before_entries[pid],
-            "after": after_entries[pid],
+            "before": before_owned[pid],
+            "after": after_owned[pid],
         }
         for pid in changed_pids
     ]
     evidence["missing_processes"] = [
-        {"pid": pid, "before": before_entries[pid]} for pid in missing_pids
+        {"pid": pid, "before": before_owned[pid]} for pid in missing_pids
     ]
 
     # A missing preexisting process paired with a new process using the same
@@ -372,10 +415,10 @@ def reconcile_process_snapshots(
     # in the audit evidence rather than treating the replacement as benign.
     restarted: list[dict[str, Any]] = []
     for missing_pid in missing_pids:
-        old_line = before_entries[missing_pid]
+        old_line = before_owned[missing_pid]
         old_command = old_line.split(None, 1)[1]
         for new_pid in new_pids:
-            new_line = after_entries[new_pid]
+            new_line = after_owned[new_pid]
             new_command = new_line.split(None, 1)[1]
             if old_command == new_command:
                 restarted.append(
@@ -463,6 +506,35 @@ def terminate_owned(process: subprocess.Popen[Any] | None) -> dict[str, Any]:
 
 def launchd_status() -> dict[str, Any]:
     return command(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"], timeout=20)
+
+
+def _launchd_absent(status: dict[str, Any]) -> bool:
+    """Recognize only the exact clean-domain result safe for an install retry."""
+
+    return (
+        status.get("returncode") != 0
+        and "Could not find service" in str(status.get("stderr", ""))
+    )
+
+
+def _install_retry_state(root: Path, launchd: dict[str, Any]) -> dict[str, Any]:
+    """Prove an installer retry cannot overwrite a partial owned transaction."""
+
+    workflow = root / ".install-workflow-journal.json"
+    receipt = root / "install-receipt.json"
+    service = root / "home" / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    return {
+        "launchd_absent": _launchd_absent(launchd),
+        "workflow_journal_absent": not workflow.exists(),
+        "receipt_absent": not receipt.exists(),
+        "service_plist_absent": not service.exists(),
+        "eligible": (
+            _launchd_absent(launchd)
+            and not workflow.exists()
+            and not receipt.exists()
+            and not service.exists()
+        ),
+    }
 
 
 def install_environment(root: Path) -> dict[str, str]:
@@ -603,14 +675,56 @@ def provision(
             "preexisting user Cash Burst service would be disturbed by isolated install"
         )
         return lifecycle, evidence
-    install = runner(
-        [BIN, "install", "--client", "codex", "--json"],
-        env=env,
-        cwd=REPO,
-        timeout=90,
-    )
+    retry_registration = preregistration.get("installer_retry", {})
+    try:
+        max_attempts = int(retry_registration.get("max_attempts", 1))
+        retry_delay = float(retry_registration.get("delay_seconds", 0))
+    except (TypeError, ValueError):
+        max_attempts = 0
+        retry_delay = 0
+    if max_attempts < 1 or max_attempts > 2 or retry_delay < 0 or retry_delay > 5:
+        evidence["blocker"] = "registered installer retry is invalid"
+        return lifecycle, evidence
+    install_attempts: list[dict[str, Any]] = []
+    retry_evidence: list[dict[str, Any]] = []
+    install: dict[str, Any] = {"returncode": 1}
+    for attempt in range(max_attempts):
+        install = runner(
+            [BIN, "install", "--client", "codex", "--json"],
+            env=env,
+            cwd=REPO,
+            timeout=90,
+        )
+        install_attempts.append(install)
+        if install.get("returncode") == 0:
+            break
+        if attempt + 1 >= max_attempts:
+            break
+        launchd_after_failure = launchd_status()
+        retry_state = _install_retry_state(root, launchd_after_failure)
+        retry_evidence.append(
+            {
+                "attempt": attempt + 1,
+                "classification": "transient_clean_install_failure"
+                if retry_state["eligible"]
+                else "retry_refused_partial_or_unknown_install_state",
+                "launchd": launchd_after_failure,
+                "state": retry_state,
+            }
+        )
+        if not retry_state["eligible"]:
+            break
+        if retry_delay:
+            time.sleep(retry_delay)
     evidence["install"] = install
-    lifecycle.installed = install["returncode"] == 0
+    evidence["install_attempts"] = install_attempts
+    evidence["installer_retry"] = {
+        "registered_max_attempts": max_attempts,
+        "registered_delay_seconds": retry_delay,
+        "attempted": len(install_attempts) > 1,
+        "observations": retry_evidence,
+    }
+    lifecycle.installed = install.get("returncode") == 0
     if not lifecycle.installed:
         evidence["blocker"] = "supported installer failed"
         return lifecycle, evidence
@@ -621,7 +735,11 @@ def provision(
         return lifecycle, evidence
 
     relay_port: int | None = None
-    if condition == "forced_cache_burst":
+    if condition in {
+        "forced_cache_burst",
+        "natural_expiry_probe",
+        "one_hour_idle_boundary",
+    }:
         relay_port = free_port()
         ledger = root / "relay-ledger.json"
         control_endpoint = "/control/" + secrets.token_urlsafe(24)
@@ -643,6 +761,12 @@ def provision(
                 str(preregistration["idle_mechanism"]["idle_seconds"]),
                 "--policy",
                 policy,
+                "--marker-phase-mode",
+                str(
+                    preregistration.get("controlled_cache_burst", {}).get(
+                        "marker_phase_mode", "single_flip"
+                    )
+                ),
                 "--upstream-timeout-seconds",
                 str(preregistration["idle_mechanism"]["upstream_timeout_seconds"]),
                 "--control-endpoint",
@@ -657,7 +781,7 @@ def provision(
         )
         if not wait_health(f"http://127.0.0.1:{relay_port}/health", lifecycle.relay):
             control_secret_file.unlink(missing_ok=True)
-            evidence["blocker"] = "forced-burst relay did not become ready"
+            evidence["blocker"] = "registered relay did not become ready"
             return lifecycle, evidence
         if control_secret_file.exists():
             control_secret_file.unlink(missing_ok=True)
@@ -750,7 +874,7 @@ METRIC_COLUMNS = (
 )
 
 
-def event_cost_nano_usd(event: dict[str, Any], price_table: dict[str, Any]) -> int:
+def _event_price(event: dict[str, Any], price_table: dict[str, Any]) -> dict[str, Any]:
     provider = event["provider"]
     provider_name = {
         "OpenAiResponses": "openai",
@@ -760,7 +884,13 @@ def event_cost_nano_usd(event: dict[str, Any], price_table: dict[str, Any]) -> i
     key = f"{provider_name}:{event['model']}" if provider_name else ""
     if key not in price_table:
         raise ValueError(f"no registered price for {provider}/{event['model']}")
-    prices = price_table[key]
+    return price_table[key]
+
+
+def event_input_cost_nano_usd(
+    event: dict[str, Any], price_table: dict[str, Any]
+) -> int:
+    prices = _event_price(event, price_table)
     values = {
         name: int(event[name])
         for name in (
@@ -784,10 +914,48 @@ def event_cost_nano_usd(event: dict[str, Any], price_table: dict[str, Any]) -> i
         base_input = values["input_tokens"]
     return (
         base_input * int(prices["input"])
-        + values["output_tokens"] * int(prices["output"])
         + values["cache_read_tokens"] * int(prices["cache_read"])
         + values["cache_write_tokens"] * int(prices["cache_write"])
     )
+
+
+def _event_uncached_input_tokens(
+    event: dict[str, Any], price_table: dict[str, Any]
+) -> int:
+    """Derive ordinary (non-cache) input without hiding bad provider bins."""
+    prices = _event_price(event, price_table)
+    input_tokens = int(event["input_tokens"])
+    cache_read = int(event["cache_read_tokens"])
+    cache_write = int(event["cache_write_tokens"])
+    if any(value < 0 for value in (input_tokens, cache_read, cache_write)):
+        raise ValueError("provider token counters must be non-negative")
+    if prices["input_includes_cache_subsets"]:
+        derived = input_tokens - cache_read - cache_write
+        if derived < 0:
+            raise ValueError("OpenAI cache subsets exceed reported input")
+        return derived
+    return input_tokens
+
+
+def _ratio(numerator: int, denominator: int) -> float | None:
+    """Return an explicit ratio, leaving zero/zero as unavailable."""
+    if denominator < 0 or numerator < 0:
+        raise ValueError("ratio counters must be non-negative")
+    return numerator / denominator if denominator else None
+
+
+def event_cost_nano_usd(event: dict[str, Any], price_table: dict[str, Any]) -> int:
+    prices = _event_price(event, price_table)
+    return event_input_cost_nano_usd(event, price_table) + int(
+        event["output_tokens"]
+    ) * int(prices["output"])
+
+
+def checkpoint_ledger_micro_usd(provider_cost_nano_usd: int) -> int:
+    """Round one exact provider-bin total up to Rust's whole-micro ledger unit."""
+    if provider_cost_nano_usd < 0:
+        raise ValueError("provider cost must be non-negative")
+    return (provider_cost_nano_usd + 999) // 1000
 
 
 def provider_metrics(db: Path, preregistration: dict[str, Any]) -> dict[str, Any]:
@@ -852,8 +1020,14 @@ def provider_metrics(db: Path, preregistration: dict[str, Any]) -> dict[str, Any
             "pricing_profile_version",
         )
         events = [dict(zip(fields, row, strict=True)) for row in rows]
+        registered_prices = preregistration["prices_nano_usd_per_token"]
+        schema14_accounting = int(preregistration.get("schema_version", 0)) >= 14
         failures: list[str] = []
         total_cost = 0
+        input_cost_total = 0
+        output_cost_total = 0
+        checkpoint_cost_total = 0
+        background_cost_total = 0
         # These outcomes are deliberate, provider-accounted protocol states:
         # a cache hit/burst is a valid foreground request outcome, while the
         # two checkpoint states are local admission decisions with no provider
@@ -869,11 +1043,160 @@ def provider_metrics(db: Path, preregistration: dict[str, Any]) -> dict[str, Any
         }
         for event in events:
             try:
-                event["charged_cost_nano_usd"] = event_cost_nano_usd(
-                    event, preregistration["prices_nano_usd_per_token"]
+                ordinary_uncached = _event_uncached_input_tokens(event, registered_prices)
+                prices = _event_price(event, registered_prices)
+                event["charged_input_nano_usd"] = event_input_cost_nano_usd(
+                    event, registered_prices
                 )
+                event["charged_cost_nano_usd"] = event_cost_nano_usd(
+                    event, registered_prices
+                )
+                output_cost = int(event["output_tokens"]) * int(
+                    prices["output"]
+                )
+                checkpoint_cost_micro_usd = int(event["checkpoint_cost_micro_usd"])
+                if checkpoint_cost_micro_usd < 0:
+                    raise ValueError("checkpoint cost must be non-negative")
+                checkpoint_cost = checkpoint_cost_micro_usd * 1000
+                background_cost = (
+                    event["charged_cost_nano_usd"]
+                    if event["event_kind"] != "request"
+                    else 0
+                )
+                event["provider_reported"] = {
+                    "raw_input_tokens": int(event["input_tokens"]),
+                    "raw_output_tokens": int(event["output_tokens"]),
+                    "cached_input_tokens": int(event["cache_read_tokens"]),
+                    "cached_tokens": int(event["cache_read_tokens"]),
+                    "cache_write_tokens": int(event["cache_write_tokens"]),
+                }
+                if schema14_accounting:
+                    event["provider_reported"].update(
+                        {
+                            "pricing_profile_version": str(
+                                event["pricing_profile_version"]
+                            ),
+                            "pricing_source_version": prices.get("source_version"),
+                            "pricing_source_url": prices.get("source_url"),
+                            "cache_write_source_url": prices.get(
+                                "cache_write_source_url"
+                            ),
+                        }
+                    )
+                provider_usage_provenance = str(event["counting_method"])
+                local_admission = (
+                    event["event_kind"] == "checkpoint"
+                    and event["outcome"] in {"economic_reject", "active_checkpoint_skip"}
+                    and all(
+                        int(event[field]) == 0
+                        for field in (
+                            "input_tokens",
+                            "output_tokens",
+                            "cache_read_tokens",
+                            "cache_write_tokens",
+                            "checkpoint_cost_micro_usd",
+                        )
+                    )
+                )
+                provider_usage_available = (
+                    "provider_reported" in provider_usage_provenance
+                    and "usage_unavailable" not in provider_usage_provenance
+                    and "pricing_unavailable" not in provider_usage_provenance
+                    and "local_estimate" not in provider_usage_provenance
+                    and "conservative_local" not in provider_usage_provenance
+                )
+                if schema14_accounting and not local_admission and not provider_usage_available:
+                    raise ValueError(
+                        "provider-reported usage/pricing provenance is unavailable"
+                    )
+                expected_checkpoint_cost_micro_usd = (
+                    checkpoint_ledger_micro_usd(event["charged_cost_nano_usd"])
+                    if schema14_accounting
+                    and event["event_kind"] == "checkpoint"
+                    and not local_admission
+                    else 0
+                )
+                if schema14_accounting and checkpoint_cost_micro_usd != expected_checkpoint_cost_micro_usd:
+                    raise ValueError(
+                        "checkpoint ledger does not ceil-round the exact provider-bin cost"
+                    )
+                event["checkpoint_ledger_reconciliation"] = {
+                    "applicable": bool(
+                        schema14_accounting
+                        and event["event_kind"] == "checkpoint"
+                        and not local_admission
+                    ),
+                    "provider_bins_cost_nano_usd": event["charged_cost_nano_usd"],
+                    "checkpoint_cost_micro_usd": checkpoint_cost_micro_usd,
+                    "checkpoint_cost_nano_usd": checkpoint_cost,
+                    "expected_checkpoint_cost_micro_usd": expected_checkpoint_cost_micro_usd,
+                    "rounding": "ceil_exact_provider_bins_nano_usd_to_micro_usd",
+                }
+                event["derived_accounting"] = {
+                    "ordinary_uncached_input_tokens": ordinary_uncached,
+                    "cache_hit_ratio": _ratio(
+                        int(event["cache_read_tokens"]), int(event["input_tokens"])
+                    ),
+                    "cache_to_non_cache_ratio": _ratio(
+                        int(event["cache_read_tokens"]), ordinary_uncached
+                    ),
+                    "normalized_api_price_equivalent_estimate_input_nano_usd": event[
+                        "charged_input_nano_usd"
+                    ],
+                    "normalized_cost_equivalent_input_nano_usd": event[
+                        "charged_input_nano_usd"
+                    ],
+                    "normalized_api_price_equivalent_estimate_output_nano_usd": output_cost,
+                    "normalized_api_price_equivalent_estimate_total_nano_usd": event[
+                        "charged_cost_nano_usd"
+                    ],
+                    "checkpoint_cost_nano_usd": checkpoint_cost,
+                    "background_cost_nano_usd": background_cost,
+                    "legacy_compatibility_aliases": {
+                        "normalized_cost_equivalent_input_nano_usd": event[
+                            "charged_input_nano_usd"
+                        ],
+                        "charged_input_nano_usd": event["charged_input_nano_usd"],
+                        "charged_cost_nano_usd": event["charged_cost_nano_usd"],
+                        "noncanonical": True,
+                        "checkpoint_cost_is_component_not_additive": True,
+                    },
+                }
+                event["ordinary_uncached_input_tokens"] = ordinary_uncached
+                event["cache_hit_ratio"] = event["derived_accounting"]["cache_hit_ratio"]
+                event["cache_to_non_cache_ratio"] = event["derived_accounting"][
+                    "cache_to_non_cache_ratio"
+                ]
+                event["normalized_cost_equivalent_input_nano_usd"] = event[
+                    "charged_input_nano_usd"
+                ]
+                event[
+                    "normalized_api_price_equivalent_estimate_input_nano_usd"
+                ] = event["charged_input_nano_usd"]
+                event[
+                    "normalized_api_price_equivalent_estimate_output_nano_usd"
+                ] = output_cost
+                event[
+                    "normalized_api_price_equivalent_estimate_total_nano_usd"
+                ] = event["charged_cost_nano_usd"]
+                event["cached_tokens"] = int(event["cache_read_tokens"])
+                event["checkpoint_cost_nano_usd"] = checkpoint_cost
+                event["background_cost_nano_usd"] = background_cost
+                event["legacy_compatibility_aliases"] = {
+                    "charged_input_nano_usd": event["charged_input_nano_usd"],
+                    "charged_cost_nano_usd": event["charged_cost_nano_usd"],
+                    "normalized_cost_equivalent_input_nano_usd": event[
+                        "normalized_cost_equivalent_input_nano_usd"
+                    ],
+                    "noncanonical": True,
+                    "checkpoint_cost_is_component_not_additive": True,
+                }
+                input_cost_total += event["charged_input_nano_usd"]
+                output_cost_total += output_cost
                 total_cost += event["charged_cost_nano_usd"]
-            except ValueError as error:
+                checkpoint_cost_total += checkpoint_cost
+                background_cost_total += background_cost
+            except (TypeError, ValueError, KeyError) as error:
                 failures.append(str(error))
             if (event["event_kind"], event["outcome"]) not in allowed_outcomes:
                 failures.append(f"{event['event_kind']} ended with {event['outcome']}")
@@ -892,31 +1215,57 @@ def provider_metrics(db: Path, preregistration: dict[str, Any]) -> dict[str, Any
             for event in post_initial_events
         )
         post_initial_charged_cost = sum(
-            int(event["charged_cost_nano_usd"]) for event in post_initial_events
+            int(event.get("charged_cost_nano_usd", 0)) for event in post_initial_events
+        )
+        raw_input_tokens = sum(int(event["input_tokens"]) for event in events)
+        raw_output_tokens = sum(int(event["output_tokens"]) for event in events)
+        cached_input_tokens = sum(int(event["cache_read_tokens"]) for event in events)
+        cache_write_tokens = sum(int(event["cache_write_tokens"]) for event in events)
+        ordinary_uncached_input_tokens = sum(
+            int(event.get("ordinary_uncached_input_tokens", 0)) for event in events
         )
         return {
             "available": True,
             "complete_for_accounting": bool(events) and not failures,
             "accounting_failures": sorted(set(failures)),
+            "pricing_table_nano_usd_per_token": registered_prices,
             "events": events,
             "raw_total_input_plus_output_tokens": raw_tokens,
-            "uncached_input_tokens": sum(
-                max(
-                    0,
-                    int(event["input_tokens"])
-                    - int(event["cache_read_tokens"])
-                    - int(event["cache_write_tokens"]),
-                )
-                for event in events
-            ),
-            "output_tokens": sum(int(event["output_tokens"]) for event in events),
-            "cache_read_tokens": sum(
-                int(event["cache_read_tokens"]) for event in events
-            ),
-            "cache_write_tokens": sum(
-                int(event["cache_write_tokens"]) for event in events
+            "raw_input_tokens": raw_input_tokens,
+            "raw_output_tokens": raw_output_tokens,
+            "cached_input_tokens": cached_input_tokens,
+            "cached_tokens": cached_input_tokens,
+            "cache_write_tokens": cache_write_tokens,
+            "ordinary_uncached_input_tokens": ordinary_uncached_input_tokens,
+            "uncached_input_tokens": ordinary_uncached_input_tokens,
+            "cache_read_tokens": cached_input_tokens,
+            "output_tokens": raw_output_tokens,
+            "cache_hit_ratio": _ratio(cached_input_tokens, raw_input_tokens),
+            "cache_to_non_cache_ratio": _ratio(
+                cached_input_tokens, ordinary_uncached_input_tokens
             ),
             "charged_cost_nano_usd": total_cost,
+            "normalized_charged_input_nano_usd": input_cost_total,
+            "normalized_cost_equivalent_input_nano_usd": input_cost_total,
+            "normalized_api_price_equivalent_estimate_input_nano_usd": input_cost_total,
+            "normalized_api_price_equivalent_estimate_output_nano_usd": output_cost_total,
+            "normalized_api_price_equivalent_estimate_total_nano_usd": total_cost,
+            "checkpoint_cost_nano_usd": checkpoint_cost_total,
+            "background_cost_nano_usd": background_cost_total,
+            # The exact provider-bin total is canonical. The checkpoint ledger
+            # is a separately exposed, rounded component and is not additive.
+            "total_cost_with_overhead_nano_usd": total_cost,
+            "net_cost_delta_nano_usd": None,
+            "net_cost_delta_percent": None,
+            "estimate_semantics": "subscription_route_normalized_api_price_equivalent_estimate_not_provider_charged_dollars",
+            "legacy_compatibility_aliases": {
+                "charged_cost_nano_usd": total_cost,
+                "normalized_charged_input_nano_usd": input_cost_total,
+                "normalized_cost_equivalent_input_nano_usd": input_cost_total,
+                "total_cost_with_overhead_nano_usd": total_cost,
+                "noncanonical": True,
+                "checkpoint_cost_is_component_not_additive": True,
+            },
             "post_initial_raw_total_input_plus_output_tokens": post_initial_raw_tokens,
             "post_initial_charged_cost_nano_usd": post_initial_charged_cost,
             "post_initial_event_count": len(post_initial_events),
@@ -927,7 +1276,7 @@ def provider_metrics(db: Path, preregistration: dict[str, Any]) -> dict[str, Any
                 event["event_kind"] != "request" for event in events
             ),
         }
-    except (sqlite3.Error, OSError, ValueError) as error:
+    except (sqlite3.Error, OSError, TypeError, ValueError, KeyError) as error:
         return {
             "available": False,
             "complete_for_accounting": False,
@@ -949,7 +1298,11 @@ def run_adapter(
     suite = plan["suite"]
     idle = float(preregistration["idle_mechanism"]["idle_seconds"])
     adapter_env = os.environ.copy()
-    if plan["condition"] == "forced_cache_burst" and (
+    if plan["condition"] in {
+        "forced_cache_burst",
+        "natural_expiry_probe",
+        "one_hour_idle_boundary",
+    } and (
         suite.startswith("bfcl_v4_multi_turn_")
         or suite == "browsergym_miniwob_long_horizon"
     ):
@@ -990,7 +1343,22 @@ def run_adapter(
         expected_turns = expected_turns_value
         registered_idle = float(mechanism["idle_seconds"])
         settle = float(mechanism["background_settle_seconds"])
-        idle_horizon = max(0, expected_turns - 1) * (registered_idle + settle)
+        waits = mechanism.get("boundary_wait_seconds")
+        if waits is not None:
+            if (
+                not isinstance(waits, list)
+                or len(waits) != max(0, expected_turns - 1)
+                or any(
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or value < 0
+                    for value in waits
+                )
+            ):
+                raise ValueError("registered boundary waits are invalid")
+            idle_horizon = sum(float(value) for value in waits)
+        else:
+            idle_horizon = max(0, expected_turns - 1) * (registered_idle + settle)
         provider_allowance = expected_turns * 120
         computed_timeout = int(idle_horizon + provider_allowance + 600)
         registered_arm_timeout = int(mechanism.get("arm_timeout_seconds", 1800))
@@ -1070,9 +1438,18 @@ def run_adapter(
                     preregistration["idle_mechanism"][
                         "background_settle_seconds"
                     ]
-                    if plan["condition"] == "forced_cache_burst"
+                    if plan["condition"]
+                    in {
+                        "forced_cache_burst",
+                        "natural_expiry_probe",
+                        "one_hour_idle_boundary",
+                    }
                     else 0
                 ),
+                "boundary_wait_seconds": preregistration["idle_mechanism"].get(
+                    "boundary_wait_seconds"
+                ),
+                "adapter_timeout_seconds": adapter_timeout,
                 "model": preregistration["model"],
                 "seed": plan["seed"],
                 "task_selector": plan["task_selector"],
@@ -1350,11 +1727,87 @@ def relay_proof(
         events = ledger["events"]
         policy = ledger.get("policy")
         keep_warm = policy == "keep_warm"
+        marker_phase_mode = ledger.get("marker_phase_mode", "single_flip")
+        no_marker_mode = marker_phase_mode == "none"
+        marker_evidence = (
+            int(ledger.get("schema_version", 0)) >= 4 and not no_marker_mode
+        )
+
+        def valid_marker_phase(value: Any, *, allow_initial_a: bool = True) -> bool:
+            if not isinstance(value, str):
+                return False
+            if no_marker_mode:
+                return value == "none"
+            if marker_phase_mode == "stable":
+                return value == "A"
+            if marker_phase_mode == "per_boundary":
+                # The initial and any same-turn foreground requests precede
+                # the first authenticated boundary and remain in the stable
+                # phase A. Boundary resumes then rotate to P###. Both are
+                # valid per-boundary ledger phases; rejecting A marks the
+                # otherwise complete initial requests unsafe.
+                return (allow_initial_a and value == "A") or bool(
+                    re.fullmatch(r"P[0-9]{3}", value)
+                )
+            return value in {"A", "B"}
+
+        def event_marker_phase_valid(index: int, event: dict[str, Any]) -> bool:
+            if marker_phase_mode != "per_boundary":
+                return valid_marker_phase(event.get("control_marker_phase"))
+            # Once a boundary resume has occurred, phase A is no longer a
+            # valid foreground phase. This keeps the fix scoped to the
+            # initial/pre-boundary requests rather than accepting a replayed
+            # A after a P### rotation.
+            allow_initial_a = not any(
+                prior.get("classification") == "foreground_resume_after_idle"
+                for prior in events[:index]
+            )
+            return valid_marker_phase(
+                event.get("control_marker_phase"), allow_initial_a=allow_initial_a
+            )
+
+        def no_marker_event_safe(event: dict[str, Any]) -> bool:
+            cache = event.get("cache_control_proof")
+            return bool(
+                event.get("control_marker_applied") is False
+                and event.get("rewritten") is False
+                and event.get("request_semantics_preserved") is True
+                and event.get("prompt_content_preserved") is True
+                and event.get("prompt_cache_key_rotated") is not True
+                and event.get("prompt_cache_key_rewritten") is False
+                and event.get("control_marker_phase") == "none"
+                and event.get("control_marker_changed") is False
+                and all(
+                    event.get(field) is None
+                    for field in (
+                        "control_marker_digest",
+                        "control_marker_location",
+                        "control_marker_byte_length",
+                        "control_marker_token_length",
+                        "control_marker_token_length_method",
+                    )
+                )
+                and event.get("request_bytes") == event.get("forwarded_request_bytes")
+                and isinstance(cache, dict)
+                and cache.get("available") is True
+                and cache.get("prompt_cache_key_present") is True
+                and cache.get("prompt_cache_key_digest")
+                == event.get("prompt_cache_key_digest")
+                and cache.get("control_marker_present") is False
+                and cache.get("control_marker_digest") is None
+                and cache.get("control_marker_location") is None
+                and cache.get("control_marker_byte_length") is None
+                and cache.get("control_marker_token_length") is None
+                and cache.get("control_marker_token_length_method") is None
+                and cache.get("suffix_marker_present") is False
+            )
+
         unsafe = [
             event
-            for event in events
+            for index, event in enumerate(events)
             if not event.get("complete")
-            or event.get("control_marker_applied") is not True
+            or event.get("control_marker_applied")
+            is not (False if no_marker_mode else True)
             or (
                 event.get("upstream_status") is not None
                 and not 200 <= int(event["upstream_status"]) < 300
@@ -1365,7 +1818,30 @@ def relay_proof(
             )
             or (
                 event.get("classification") == "foreground_resume_after_idle"
+                and marker_phase_mode not in {"stable", "none"}
                 and event.get("rewritten") is not (not keep_warm)
+            )
+            or (no_marker_mode and not no_marker_event_safe(event))
+            or (
+                marker_evidence
+                and event.get("classification", "").startswith("foreground_")
+                and event.get("prompt_content_preserved") is not True
+            )
+            or (
+                marker_evidence
+                and event.get("classification", "").startswith("foreground_")
+                and (
+                    not event_marker_phase_valid(index, event)
+                    or not isinstance(event.get("control_marker_digest"), str)
+                    or event.get("control_marker_location")
+                    not in {"instructions", "developer", "input.developer", "messages.developer"}
+                    or int(event.get("control_marker_byte_length", -1)) <= 0
+                    or int(event.get("control_marker_token_length", -1)) <= 0
+                    or event.get("control_marker_token_length_method")
+                    != "fixed_ascii_codepoint_length"
+                    or not isinstance(event.get("task_payload_digest"), str)
+                    or not isinstance(event.get("tool_relationship_digest"), str)
+                )
             )
         ]
         sessions = {
@@ -1408,6 +1884,71 @@ def relay_proof(
         initial_cache_reads: dict[str, int] = {}
         forced_cache_observations = []
         retained_cache_observations = []
+        previous_foreground: dict[str, dict[str, Any]] = {}
+        key_digests: set[str] = set()
+        key_phase_stable = True
+        marker_phase_digests: dict[str, str] = {}
+        marker_phase_stable = True
+        seen_marker_phases: set[str] = set()
+        marker_phase_order: list[str] = []
+        marker_flip_events: list[dict[str, Any]] = []
+        marker_lengths: dict[str, tuple[int, int]] = {}
+
+        def provider_cache_hit_ratio(provider_event: dict[str, Any]) -> float | None:
+            value = provider_event.get("cache_hit_ratio")
+            if value is not None:
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    return None
+            try:
+                input_tokens = int(provider_event["input_tokens"])
+                cache_reads = int(provider_event["cache_read_tokens"])
+            except (TypeError, ValueError, KeyError):
+                return None
+            return cache_reads / input_tokens if input_tokens else None
+
+        for index, relay_event in enumerate(events):
+            if not relay_event.get("classification", "").startswith("foreground_"):
+                continue
+            key_digest = relay_event.get("prompt_cache_key_digest")
+            if not isinstance(key_digest, str):
+                key_phase_stable = False
+            else:
+                key_digests.add(key_digest)
+            if relay_event.get("prompt_cache_key_rotated") is True:
+                key_phase_stable = False
+            if no_marker_mode or not marker_evidence:
+                continue
+            phase = relay_event.get("control_marker_phase")
+            digest = relay_event.get("control_marker_digest")
+            if not event_marker_phase_valid(index, relay_event) or not isinstance(
+                digest, str
+            ):
+                marker_phase_stable = False
+                continue
+            if not marker_phase_order or marker_phase_order[-1] != phase:
+                marker_phase_order.append(phase)
+                if phase in seen_marker_phases:
+                    marker_phase_stable = False
+                seen_marker_phases.add(phase)
+            previous_digest = marker_phase_digests.setdefault(phase, digest)
+            if previous_digest != digest:
+                marker_phase_stable = False
+            try:
+                lengths = (
+                    int(relay_event["control_marker_byte_length"]),
+                    int(relay_event["control_marker_token_length"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                marker_phase_stable = False
+            else:
+                previous_lengths = marker_lengths.setdefault(phase, lengths)
+                if previous_lengths != lengths:
+                    marker_phase_stable = False
+            if relay_event.get("control_marker_changed") is True:
+                marker_flip_events.append(relay_event)
+
         if aligned:
             for relay_event, provider_event in zip(
                 events, provider_events, strict=True
@@ -1422,11 +1963,45 @@ def relay_proof(
                     cache_growth = (
                         None if floor is None else max(0, cache_reads - floor)
                     )
+                    prior = previous_foreground.get(session_tag)
+                    current_ratio = provider_cache_hit_ratio(provider_event)
+                    prior_ratio = (
+                        None if prior is None else prior.get("cache_hit_ratio")
+                    )
+                    marker_changed = relay_event.get("control_marker_changed") is True
                     observation = {
                         "relay_sequence": relay_event["sequence"],
                         "initial_cache_read_floor_tokens": floor,
                         "provider_cache_read_tokens": cache_reads,
                         "retained_session_cache_growth_tokens": cache_growth,
+                        "prompt_cache_key_phase": relay_event.get("prompt_cache_key_phase"),
+                        "prompt_cache_key_rotated": relay_event.get(
+                            "prompt_cache_key_rotated"
+                        )
+                        is True,
+                        "control_marker_phase": relay_event.get("control_marker_phase"),
+                        "control_marker_digest": relay_event.get("control_marker_digest"),
+                        "control_marker_changed": marker_changed,
+                        "control_marker_location": relay_event.get("control_marker_location"),
+                        "control_marker_byte_length": relay_event.get(
+                            "control_marker_byte_length"
+                        ),
+                        "control_marker_token_length": relay_event.get(
+                            "control_marker_token_length"
+                        ),
+                        "provider_cache_hit_ratio": current_ratio,
+                        "pre_burst_cache_hit_ratio": prior_ratio,
+                        "strict_ratio_collapse": bool(
+                            marker_changed
+                            and prior_ratio is not None
+                            and current_ratio is not None
+                            and current_ratio < prior_ratio
+                        ),
+                        "cache_write_accounting": (
+                            "not_exposed_or_zero"
+                            if int(provider_event.get("cache_write_tokens", 0)) == 0
+                            else "provider_reported_positive"
+                        ),
                     }
                     if keep_warm:
                         observation["observed_cache_retention"] = (
@@ -1434,14 +2009,116 @@ def relay_proof(
                         )
                         retained_cache_observations.append(observation)
                     else:
-                        observation["observed_cache_burst"] = cache_growth == 0
+                        observation["observed_cache_burst"] = bool(
+                            marker_changed
+                            and cache_reads == 0
+                            and prior is not None
+                            and int(prior.get("cache_read_tokens", 0)) > 0
+                        )
                         forced_cache_observations.append(observation)
-        provider_cache_burst_verified = bool(
-            not keep_warm
-            and forced_cache_observations
-            and all(
-                observation["observed_cache_burst"]
-                for observation in forced_cache_observations
+                if classification.startswith("foreground_") and session_tag:
+                    previous_foreground[session_tag] = {
+                        "cache_read_tokens": cache_reads,
+                        "cache_hit_ratio": provider_cache_hit_ratio(provider_event),
+                    }
+        marker_flips = [
+            observation
+            for observation in forced_cache_observations
+            if observation["control_marker_changed"]
+        ]
+        if no_marker_mode:
+            expected_flips = 0
+            post_flip_reuse = False
+            provider_cache_burst_verified = False
+        elif marker_phase_mode == "stable":
+            expected_flips = 0
+            post_flip_reuse = False
+            provider_cache_burst_verified = False
+        elif marker_phase_mode == "per_boundary":
+            expected_flips = len(boundary_signals)
+            post_flip_reuse = bool(
+                marker_flips
+                and any(
+                    observation["relay_sequence"] > flip["relay_sequence"]
+                    and observation["control_marker_phase"]
+                    != flip["control_marker_phase"]
+                    and observation["provider_cache_read_tokens"] > 0
+                    for flip in marker_flips
+                    for observation in forced_cache_observations
+                )
+            )
+            all_flip_phases_unique = len(
+                {observation["control_marker_phase"] for observation in marker_flips}
+            ) == len(marker_flips)
+            provider_cache_burst_verified = bool(
+                marker_evidence
+                and len(marker_flips) == expected_flips
+                and all_flip_phases_unique
+                and all(observation["observed_cache_burst"] for observation in marker_flips)
+                and all(
+                    observation["strict_ratio_collapse"] for observation in marker_flips
+                )
+                and post_flip_reuse
+            )
+        else:
+            expected_flips = 1
+            post_flip_reuse = bool(
+                marker_flips
+                and any(
+                    observation["relay_sequence"] > marker_flips[0]["relay_sequence"]
+                    and observation["control_marker_phase"] == "B"
+                    and observation["provider_cache_read_tokens"] > 0
+                    for observation in forced_cache_observations
+                )
+            )
+            provider_cache_burst_verified = bool(
+                marker_evidence
+                and len(marker_flips) == 1
+                and marker_flips[0]["observed_cache_burst"]
+                and marker_flips[0]["strict_ratio_collapse"]
+                and post_flip_reuse
+                and all(
+                    observation["control_marker_phase"] == "B"
+                    for observation in forced_cache_observations
+                    if observation["relay_sequence"] >= marker_flips[0]["relay_sequence"]
+                )
+            )
+        if not marker_evidence and not no_marker_mode:
+            provider_cache_burst_verified = bool(
+                not keep_warm
+                and forced_cache_observations
+                and all(
+                    observation["retained_session_cache_growth_tokens"] == 0
+                    for observation in forced_cache_observations
+                )
+            )
+        no_marker_evidence = bool(
+            no_marker_mode
+            and ledger.get("no_marker_passthrough") is True
+            and events
+            and all(no_marker_event_safe(event) for event in events)
+        )
+        marker_lengths_equal = bool(
+            marker_lengths and len(set(marker_lengths.values())) == 1
+        )
+        marker_shape_safe = (
+            no_marker_evidence
+            if no_marker_mode
+            else (
+                len(marker_flips) == expected_flips
+                and marker_lengths_equal
+                and (
+                    (
+                        marker_phase_mode == "stable"
+                        and len(marker_lengths) == 1
+                    )
+                    or marker_phase_mode == "per_boundary"
+                    or (
+                        marker_flips
+                        and marker_flips[0]["control_marker_phase"] == "B"
+                        and marker_lengths.get("A") == marker_lengths.get("B")
+                    )
+                )
             )
         )
         provider_cache_retention_verified = bool(
@@ -1454,6 +2131,21 @@ def relay_proof(
             and any(
                 event.get("classification") == "background_keep_warm"
                 for event in events
+            )
+        )
+        stable_prompt_proof = bool(
+            (
+                no_marker_evidence
+                and key_phase_stable
+                and len(key_digests) == 1
+            )
+            if no_marker_mode
+            else (
+                marker_evidence
+                and marker_phase_mode == "stable"
+                and marker_shape_safe
+                and not marker_flips
+                and len(marker_phase_digests) == 1
             )
         )
         matches_sessions = (
@@ -1471,8 +2163,26 @@ def relay_proof(
             and aligned
             and unsignaled_after_idle == 0
             and (
+                (
+                    no_marker_mode
+                    and key_phase_stable
+                    and len(key_digests) == 1
+                )
+                or (
+                    not no_marker_mode
+                    and (
+                        not marker_evidence
+                        or key_phase_stable and len(key_digests) == 1
+                    )
+                )
+            )
+            and (not marker_evidence or marker_phase_stable)
+            and (not marker_evidence or marker_shape_safe)
+            and (
                 provider_cache_retention_verified
                 if keep_warm
+                else stable_prompt_proof
+                if marker_phase_mode in {"stable", "none"}
                 else provider_cache_burst_verified
             )
         )
@@ -1488,6 +2198,51 @@ def relay_proof(
             "forced_resume_count": len(resumes),
             "provider_event_alignment": aligned,
             "provider_cache_burst_verified": provider_cache_burst_verified,
+            "stable_prompt_proof": stable_prompt_proof,
+            "prompt_cache_key_rotation_verified": bool(
+                (marker_evidence or no_marker_mode)
+                and key_phase_stable
+                and len(key_digests) == 1
+            ),
+            "prompt_cache_key_phase_stable": key_phase_stable,
+            "prompt_cache_key_stable": bool(key_phase_stable and len(key_digests) == 1),
+            "control_marker_phase_stable": marker_phase_stable,
+            "control_marker_flip_verified": (
+                False
+                if no_marker_mode
+                else (
+                    bool(marker_evidence and not marker_flips)
+                    if marker_phase_mode == "stable"
+                    else bool(
+                        marker_evidence
+                        and len(marker_flips) == expected_flips
+                        and (
+                            marker_phase_mode == "per_boundary"
+                            or (
+                                marker_flips
+                                and marker_flips[0]["control_marker_phase"] == "B"
+                                and marker_lengths.get("A") == marker_lengths.get("B")
+                            )
+                        )
+                    )
+                )
+            ),
+            "control_marker_lengths_equal": bool(
+                marker_lengths_equal
+            ),
+            "control_marker_absent_verified": no_marker_evidence,
+            "no_marker_passthrough_verified": no_marker_evidence,
+            "marker_phase_mode": marker_phase_mode,
+            "marker_phase_order": marker_phase_order,
+            "control_marker_flip_observations": marker_flips,
+            "provider_cache_write_accounting": (
+                "not_exposed_or_zero"
+                if all(
+                    int(event.get("cache_write_tokens", 0)) == 0
+                    for event in metrics_value.get("events", [])
+                )
+                else "provider_reported_positive"
+            ),
             "provider_cache_retention_verified": provider_cache_retention_verified,
             "forced_cache_observations": forced_cache_observations,
             "retained_cache_observations": retained_cache_observations,
@@ -1506,6 +2261,139 @@ def relay_proof(
 
 
 def registered_plan(preregistration: dict[str, Any]) -> list[dict[str, Any]]:
+    if preregistration.get("schema_version") == 10:
+        suite = preregistration["suites"][0]
+        plan: list[dict[str, Any]] = []
+        for repeat in range(preregistration["repetitions"]):
+            seed = preregistration["seeds"][repeat]
+            policy_order = preregistration["policy_latin_square"][
+                repeat % len(preregistration["policy_latin_square"])
+            ]
+            for policy in policy_order:
+                trajectory_id = (
+                    f"{suite['name']}.r{repeat}.forced_cache_burst.{policy}"
+                )
+                plan.append(
+                    {
+                        "campaign_schema_version": 10,
+                        "trajectory_id": trajectory_id,
+                        "suite": suite["name"],
+                        "suite_index": 0,
+                        "repeat": repeat,
+                        "seed": seed,
+                        "condition": "forced_cache_burst",
+                        "policy": policy,
+                        "revision": suite["revision"],
+                        "release": suite["release"],
+                        "task_selector": suite["task_selectors"][0],
+                        "task_selectors": suite["task_selectors"],
+                        "task_locks": suite["task_locks"],
+                        "official_scorer": suite["official_scorer"],
+                        "expected_turn_count": suite["expected_turn_count"],
+                        "ground_truth_call_count": suite["ground_truth_call_count"],
+                        "expected_boundary_count": suite["expected_boundary_count"],
+                        "task_category": suite["task_category"],
+                        "long_context": suite["long_context"],
+                        "dataset": suite.get("dataset"),
+                        "ground_truth": suite.get("ground_truth"),
+                        "function_docs": suite.get("function_docs"),
+                        "wheel_sha256": suite.get("wheel_sha256"),
+                        "executor_semantics": suite.get("executor_semantics"),
+                    }
+                )
+        if len(plan) != preregistration["registered_trajectory_count"]:
+            raise ValueError("schema-10 trajectory count disagrees with campaign design")
+        return plan
+    if preregistration.get("schema_version") == 11:
+        suite = preregistration["suites"][0]
+        plan: list[dict[str, Any]] = []
+        for repeat in range(preregistration["repetitions"]):
+            seed = preregistration["seeds"][repeat]
+            policy_order = preregistration["policy_latin_square"][
+                repeat % len(preregistration["policy_latin_square"])
+            ]
+            for policy in policy_order:
+                trajectory_id = (
+                    f"{suite['name']}.r{repeat}.forced_cache_burst.{policy}"
+                )
+                plan.append(
+                    {
+                        "campaign_schema_version": 11,
+                        "trajectory_id": trajectory_id,
+                        "suite": suite["name"],
+                        "suite_index": 0,
+                        "repeat": repeat,
+                        "seed": seed,
+                        "condition": "forced_cache_burst",
+                        "policy": policy,
+                        "revision": suite["revision"],
+                        "release": suite["release"],
+                        "task_selector": suite["task_selectors"][0],
+                        "task_selectors": suite["task_selectors"],
+                        "task_locks": suite["task_locks"],
+                        "official_scorer": suite["official_scorer"],
+                        "expected_turn_count": suite["expected_turn_count"],
+                        "ground_truth_call_count": suite["ground_truth_call_count"],
+                        "expected_boundary_count": suite["expected_boundary_count"],
+                        "task_category": suite["task_category"],
+                        "long_context": suite["long_context"],
+                        "dataset": suite.get("dataset"),
+                        "ground_truth": suite.get("ground_truth"),
+                        "function_docs": suite.get("function_docs"),
+                        "wheel_sha256": suite.get("wheel_sha256"),
+                        "executor_semantics": suite.get("executor_semantics"),
+                    }
+                )
+        if len(plan) != preregistration["registered_trajectory_count"]:
+            raise ValueError("schema-11 trajectory count disagrees with campaign design")
+        return plan
+    if preregistration.get("schema_version") in (12, 13, 14, 15, 16):
+        suite = preregistration["suites"][0]
+        schema_version = int(preregistration["schema_version"])
+        plan: list[dict[str, Any]] = []
+        condition = (
+            "one_hour_idle_boundary"
+            if schema_version in {15, 16}
+            else "natural_expiry_probe"
+        )
+        for repeat in range(preregistration["repetitions"]):
+            seed = preregistration["seeds"][repeat]
+            policy_order = preregistration["policy_latin_square"][
+                repeat % len(preregistration["policy_latin_square"])
+            ]
+            for policy in policy_order:
+                trajectory_id = f"{suite['name']}.r{repeat}.{condition}.{policy}"
+                plan.append(
+                    {
+                        "campaign_schema_version": schema_version,
+                        "trajectory_id": trajectory_id,
+                        "suite": suite["name"],
+                        "suite_index": 0,
+                        "repeat": repeat,
+                        "seed": seed,
+                        "condition": condition,
+                        "policy": policy,
+                        "revision": suite["revision"],
+                        "release": suite["release"],
+                        "task_selector": suite["task_selectors"][0],
+                        "task_selectors": suite["task_selectors"],
+                        "task_locks": suite["task_locks"],
+                        "official_scorer": suite["official_scorer"],
+                        "expected_turn_count": suite["expected_turn_count"],
+                        "ground_truth_call_count": suite["ground_truth_call_count"],
+                        "expected_boundary_count": suite["expected_boundary_count"],
+                        "task_category": suite["task_category"],
+                        "long_context": suite["long_context"],
+                        "dataset": suite.get("dataset"),
+                        "ground_truth": suite.get("ground_truth"),
+                        "function_docs": suite.get("function_docs"),
+                        "wheel_sha256": suite.get("wheel_sha256"),
+                        "executor_semantics": suite.get("executor_semantics"),
+                    }
+                )
+        if len(plan) != preregistration["registered_trajectory_count"]:
+            raise ValueError("schema-12 trajectory count disagrees with campaign design")
+        return plan
     plan: list[dict[str, Any]] = []
     suites = preregistration["suites"]
     for repeat in range(preregistration["repetitions"]):
@@ -1553,9 +2441,859 @@ def registered_plan(preregistration: dict[str, Any]) -> list[dict[str, Any]]:
     return plan
 
 
+def _verify_schema10_registration(
+    preregistration: dict[str, Any], source_lock: dict[str, Any]
+) -> None:
+    if preregistration.get("registered_before_outcomes") is not True:
+        raise ValueError("schema-10 campaign was not preregistered")
+    if preregistration.get("policies") != ["none", "adaptive"]:
+        raise ValueError("schema-10 policy pair drifted")
+    conditions = preregistration.get("conditions")
+    if (
+        not isinstance(conditions, list)
+        or len(conditions) != 1
+        or not isinstance(conditions[0], dict)
+        or conditions[0].get("name") != "forced_cache_burst"
+        or not isinstance(conditions[0].get("description"), str)
+        or not conditions[0]["description"]
+    ):
+        raise ValueError("schema-10 condition registration drifted")
+    if preregistration.get("repetitions") != 3 or preregistration.get(
+        "registered_trajectory_count"
+    ) != 6:
+        raise ValueError("schema-10 campaign must register three paired repeats")
+    if preregistration.get("seeds") != [17, 42, 73]:
+        raise ValueError("schema-10 seeds drifted")
+    if preregistration.get("policy_latin_square") != [["none", "adaptive"], ["adaptive", "none"]]:
+        raise ValueError("schema-10 arm order drifted")
+    suites = preregistration.get("suites")
+    if not isinstance(suites, list) or len(suites) != 1:
+        raise ValueError("schema-10 must register one persistent BFCL session")
+    suite = suites[0]
+    selectors = suite.get("task_selectors")
+    expected_selectors = [
+        "multi_turn_long_context/multi_turn_long_context_109",
+        "multi_turn_long_context/multi_turn_long_context_110",
+        "multi_turn_base/multi_turn_base_131",
+    ]
+    if suite.get("name") != "bfcl_v4_multi_turn_long_horizon" or selectors != expected_selectors:
+        raise ValueError("schema-10 BFCL task session drifted")
+    if suite.get("expected_turn_count") != 20 or suite.get("expected_boundary_count") != 19:
+        raise ValueError("schema-10 BFCL horizon must be 20 turns and 19 boundaries")
+    source = next(
+        (
+            item
+            for item in source_lock.get("sources", [])
+            if item.get("suite") == "bfcl_v4_multi_turn"
+        ),
+        None,
+    )
+    if source is None or (source.get("url"), source.get("commit"), source.get("release")) != (
+        suite.get("official_repository"),
+        suite.get("revision"),
+        suite.get("release"),
+    ):
+        raise ValueError("schema-10 BFCL source lock drifted")
+    locks = suite.get("task_locks")
+    if not isinstance(locks, dict) or set(locks) != set(expected_selectors):
+        raise ValueError("schema-10 task locks are incomplete")
+    total_turns = 0
+    total_boundaries = 0
+    for selector in expected_selectors:
+        registered = source.get("registered_tasks", {}).get(selector)
+        lock = locks.get(selector)
+        if not isinstance(registered, dict) or not isinstance(lock, dict):
+            raise ValueError(f"schema-10 task lock drifted: {selector}")
+        for field in (
+            "dataset",
+            "ground_truth",
+            "task_canonical_sha256",
+            "ground_truth_canonical_sha256",
+            "function_docs",
+            "long_context",
+            "turn_count",
+            "ground_truth_call_count",
+            "expected_boundary_count",
+            "official_scorer",
+            "executor_semantics",
+        ):
+            if lock.get(field) != registered.get(field):
+                raise ValueError(f"schema-10 task lock {field} drifted: {selector}")
+        total_turns += int(lock["turn_count"])
+        total_boundaries += int(lock["expected_boundary_count"])
+    if total_turns != 20 or total_boundaries != 17:
+        raise ValueError("schema-10 task turn metadata drifted")
+    boundary = preregistration.get("explicit_boundary_control", {})
+    if boundary.get("expected_signals") != {"bfcl_v4_multi_turn_long_horizon": 19}:
+        raise ValueError("schema-10 boundary count drifted")
+    if boundary.get("expected_boundary_sequences") != list(range(1, 20)):
+        raise ValueError("schema-10 boundary sequence registration drifted")
+    burst = preregistration.get("controlled_cache_burst", {})
+    if burst.get("marker_phase_mode") != "per_boundary":
+        raise ValueError("schema-10 marker phases must change per boundary")
+    if burst.get("natural_ttl_claim") is not False:
+        raise ValueError("schema-10 must not claim natural provider TTL")
+    if burst.get("stable_prompt_cache_key") is not True:
+        raise ValueError("schema-10 must keep one caller cache key")
+    mechanism = preregistration.get("idle_mechanism", {})
+    for key in ("idle_seconds", "cash_burst_ttl_seconds", "background_settle_seconds"):
+        if not isinstance(mechanism.get(key), (int, float)) or mechanism[key] <= 0:
+            raise ValueError("schema-10 idle mechanism is invalid")
+
+
+def _verify_schema11_registration(
+    preregistration: dict[str, Any], source_lock: dict[str, Any]
+) -> None:
+    """Verify the narrowed two-task schema-11 pilot independently of schema 10."""
+    if preregistration.get("registered_before_outcomes") is not True:
+        raise ValueError("schema-11 campaign was not preregistered")
+    if preregistration.get("policies") != ["none", "adaptive"]:
+        raise ValueError("schema-11 policy pair drifted")
+    conditions = preregistration.get("conditions")
+    if (
+        not isinstance(conditions, list)
+        or len(conditions) != 1
+        or not isinstance(conditions[0], dict)
+        or conditions[0].get("name") != "forced_cache_burst"
+        or not isinstance(conditions[0].get("description"), str)
+        or not conditions[0]["description"]
+    ):
+        raise ValueError("schema-11 condition registration drifted")
+    if preregistration.get("repetitions") != 3 or preregistration.get(
+        "registered_trajectory_count"
+    ) != 6:
+        raise ValueError("schema-11 campaign must register three paired repeats")
+    if preregistration.get("seeds") != [17, 42, 73]:
+        raise ValueError("schema-11 seeds drifted")
+    if preregistration.get("policy_latin_square") != [["none", "adaptive"], ["adaptive", "none"]]:
+        raise ValueError("schema-11 arm order drifted")
+    suites = preregistration.get("suites")
+    if not isinstance(suites, list) or len(suites) != 1:
+        raise ValueError("schema-11 must register one persistent BFCL session")
+    suite = suites[0]
+    expected_selectors = [
+        "multi_turn_long_context/multi_turn_long_context_109",
+        "multi_turn_base/multi_turn_base_131",
+    ]
+    if suite.get("name") != "bfcl_v4_multi_turn_long_horizon" or suite.get(
+        "task_selectors"
+    ) != expected_selectors:
+        raise ValueError("schema-11 BFCL task session drifted")
+    if suite.get("expected_turn_count") != 14 or suite.get("expected_boundary_count") != 13:
+        raise ValueError("schema-11 BFCL horizon must be 14 turns and 13 boundaries")
+    source = next(
+        (
+            item
+            for item in source_lock.get("sources", [])
+            if item.get("suite") == "bfcl_v4_multi_turn"
+        ),
+        None,
+    )
+    if source is None or (source.get("url"), source.get("commit"), source.get("release")) != (
+        suite.get("official_repository"),
+        suite.get("revision"),
+        suite.get("release"),
+    ):
+        raise ValueError("schema-11 BFCL source lock drifted")
+    locks = suite.get("task_locks")
+    if not isinstance(locks, dict) or set(locks) != set(expected_selectors):
+        raise ValueError("schema-11 task locks are incomplete")
+    total_turns = 0
+    total_boundaries = 0
+    for selector in expected_selectors:
+        registered = source.get("registered_tasks", {}).get(selector)
+        lock = locks.get(selector)
+        if not isinstance(registered, dict) or not isinstance(lock, dict):
+            raise ValueError(f"schema-11 task lock drifted: {selector}")
+        for field in (
+            "dataset",
+            "ground_truth",
+            "task_canonical_sha256",
+            "ground_truth_canonical_sha256",
+            "function_docs",
+            "long_context",
+            "turn_count",
+            "ground_truth_call_count",
+            "expected_boundary_count",
+            "official_scorer",
+            "executor_semantics",
+        ):
+            if lock.get(field) != registered.get(field):
+                raise ValueError(f"schema-11 task lock {field} drifted: {selector}")
+        total_turns += int(lock["turn_count"])
+        total_boundaries += int(lock["expected_boundary_count"])
+    if total_turns != 14 or total_boundaries != 12:
+        raise ValueError("schema-11 task turn metadata drifted")
+    boundary = preregistration.get("explicit_boundary_control", {})
+    if boundary.get("expected_signals") != {"bfcl_v4_multi_turn_long_horizon": 13}:
+        raise ValueError("schema-11 boundary count drifted")
+    if boundary.get("expected_boundary_sequences") != list(range(1, 14)):
+        raise ValueError("schema-11 boundary sequence registration drifted")
+    burst = preregistration.get("controlled_cache_burst", {})
+    if burst.get("marker_phase_mode") != "per_boundary":
+        raise ValueError("schema-11 marker phases must change per boundary")
+    if burst.get("natural_ttl_claim") is not False:
+        raise ValueError("schema-11 must not claim natural provider TTL")
+    if burst.get("stable_prompt_cache_key") is not True:
+        raise ValueError("schema-11 must keep one caller cache key")
+    mechanism = preregistration.get("idle_mechanism", {})
+    for key in ("idle_seconds", "cash_burst_ttl_seconds", "background_settle_seconds"):
+        if not isinstance(mechanism.get(key), (int, float)) or mechanism[key] <= 0:
+            raise ValueError("schema-11 idle mechanism is invalid")
+
+
+def _verify_schema12_registration(
+    preregistration: dict[str, Any], source_lock: dict[str, Any]
+) -> None:
+    """Verify the immutable natural-expiry probe without weakening schema 11."""
+    # Schema 12 intentionally retains the exact source/task/session locks from
+    # schema 11.  Reuse that narrow structural check on an in-memory copy, then
+    # apply the new natural-expiry and stable-lineage gates below.
+    legacy = json.loads(json.dumps(preregistration))
+    legacy["schema_version"] = 11
+    legacy["conditions"] = [
+        {
+            "name": "forced_cache_burst",
+            "description": "schema-12 structural compatibility check",
+        }
+    ]
+    legacy.setdefault("controlled_cache_burst", {})["marker_phase_mode"] = "per_boundary"
+    legacy.get("idle_mechanism", {}).pop("boundary_wait_seconds", None)
+    _verify_schema11_registration(legacy, source_lock)
+
+    if preregistration.get("schema_version") != 12:
+        raise ValueError("schema-12 registration version drifted")
+    conditions = preregistration.get("conditions")
+    if (
+        not isinstance(conditions, list)
+        or len(conditions) != 1
+        or not isinstance(conditions[0], dict)
+        or conditions[0].get("name") != "natural_expiry_probe"
+        or not isinstance(conditions[0].get("description"), str)
+        or not conditions[0]["description"]
+    ):
+        raise ValueError("schema-12 natural-expiry condition drifted")
+    boundary = preregistration.get("explicit_boundary_control", {})
+    if boundary.get("expected_signals") != {"bfcl_v4_multi_turn_long_horizon": 13}:
+        raise ValueError("schema-12 boundary count drifted")
+    if boundary.get("expected_boundary_sequences") != list(range(1, 14)):
+        raise ValueError("schema-12 boundary sequence registration drifted")
+    burst = preregistration.get("controlled_cache_burst", {})
+    if burst.get("marker_phase_mode") != "stable":
+        raise ValueError("schema-12 must keep one stable marker phase")
+    if burst.get("stable_prompt_content") is not True:
+        raise ValueError("schema-12 must preserve prompt content")
+    if burst.get("stable_prompt_cache_key") is not True:
+        raise ValueError("schema-12 must keep one caller cache key")
+    if burst.get("natural_ttl_claim") is not False:
+        raise ValueError("schema-12 must not claim a provider TTL")
+    mechanism = preregistration.get("idle_mechanism", {})
+    for key in (
+        "idle_seconds",
+        "cash_burst_ttl_seconds",
+        "cash_burst_safety_margin_seconds",
+        "background_settle_seconds",
+        "scheduler_jitter_margin_seconds",
+        "natural_expiry_wait_seconds",
+        "arm_timeout_seconds",
+    ):
+        if not isinstance(mechanism.get(key), (int, float)) or mechanism[key] <= 0:
+            raise ValueError("schema-12 idle mechanism is invalid")
+    waits = mechanism.get("boundary_wait_seconds")
+    if (
+        not isinstance(waits, list)
+        or len(waits) != 13
+        or any(
+            isinstance(wait, bool)
+            or not isinstance(wait, (int, float))
+            or wait < 0
+            for wait in waits
+        )
+    ):
+        raise ValueError("schema-12 boundary waits are invalid")
+    scheduler_safe_wait = (
+        float(mechanism["cash_burst_ttl_seconds"])
+        + float(mechanism["cash_burst_safety_margin_seconds"])
+        + float(mechanism["scheduler_jitter_margin_seconds"])
+    )
+    if any(float(waits[index - 1]) < scheduler_safe_wait for index in (1, 2, 4)):
+        raise ValueError(
+            "schema-12 warm and compaction waits must exceed TTL, safety, and jitter margin"
+        )
+    if float(waits[2]) < float(mechanism["natural_expiry_wait_seconds"]):
+        raise ValueError("schema-12 natural-expiry wait is shorter than registered")
+    if mechanism.get("planned_wait_total_seconds") != sum(waits):
+        raise ValueError("schema-12 planned wait total drifted")
+    protocol = preregistration.get("natural_expiry_protocol", {})
+    if protocol.get("warm_reuse_boundary_sequences") != [1, 2]:
+        raise ValueError("schema-12 warm reuse boundaries drifted")
+    if protocol.get("natural_expiry_boundary_sequence") != 3:
+        raise ValueError("schema-12 natural-expiry boundary drifted")
+    if protocol.get("compaction_boundary_sequence") != 4:
+        raise ValueError("schema-12 compaction boundary drifted")
+    if protocol.get("compaction_boundary_wait_seconds") != waits[3]:
+        raise ValueError("schema-12 compaction boundary wait drifted")
+    if protocol.get("scheduler_jitter_margin_seconds") != mechanism[
+        "scheduler_jitter_margin_seconds"
+    ]:
+        raise ValueError("schema-12 compaction jitter margin drifted")
+    if protocol.get("required_post_idle_cache_hit_reuses") != 2:
+        raise ValueError("schema-12 requires two post-idle cache-hit reuses")
+    if protocol.get("post_expiry_requires_cache_read_tokens") != 0:
+        raise ValueError("schema-12 post-expiry cache-read gate drifted")
+    if protocol.get("minimum_suffix_turns", 0) < 4:
+        raise ValueError("schema-12 suffix is too short to amortize a checkpoint")
+    if protocol.get("same_lineage_rule") != (
+        "stable prompt cache key, stable prompt content, stable marker, and no key or marker rotation"
+    ):
+        raise ValueError("schema-12 same-lineage rule drifted")
+    compact = preregistration.get("standalone_compaction", {})
+    if compact.get("main_implementation") is not True or compact.get(
+        "request_path"
+    ) != "/responses/compact":
+        raise ValueError("schema-12 standalone compaction route drifted")
+    if compact.get("successful_compactions_at_most") != 1:
+        raise ValueError("schema-12 allows more than one checkpoint")
+
+
+def _verify_schema13_registration(
+    preregistration: dict[str, Any], source_lock: dict[str, Any]
+) -> None:
+    """Verify the immutable seven-turn, 70-minute empirical-expiry attempt."""
+
+    if preregistration.get("registered_before_outcomes") is not True:
+        raise ValueError("schema-13 campaign was not preregistered")
+    if preregistration.get("policies") != ["none", "adaptive"]:
+        raise ValueError("schema-13 policy pair drifted")
+    conditions = preregistration.get("conditions")
+    if (
+        not isinstance(conditions, list)
+        or len(conditions) != 1
+        or not isinstance(conditions[0], dict)
+        or conditions[0].get("name") != "natural_expiry_probe"
+        or not isinstance(conditions[0].get("description"), str)
+        or not conditions[0]["description"]
+    ):
+        raise ValueError("schema-13 natural-expiry condition drifted")
+    if preregistration.get("repetitions") != 3 or preregistration.get(
+        "registered_trajectory_count"
+    ) != 6:
+        raise ValueError("schema-13 campaign must register three paired repeats")
+    if preregistration.get("seeds") != [17, 42, 73]:
+        raise ValueError("schema-13 seeds drifted")
+    if preregistration.get("policy_latin_square") != [
+        ["none", "adaptive"],
+        ["adaptive", "none"],
+    ]:
+        raise ValueError("schema-13 arm order drifted")
+    suites = preregistration.get("suites")
+    if not isinstance(suites, list) or len(suites) != 1:
+        raise ValueError("schema-13 must register one persistent BFCL session")
+    suite = suites[0]
+    expected_selectors = [
+        "multi_turn_long_context/multi_turn_long_context_109",
+    ]
+    if suite.get("name") != "bfcl_v4_multi_turn_long_horizon" or suite.get(
+        "task_selectors"
+    ) != expected_selectors:
+        raise ValueError("schema-13 BFCL task session drifted")
+    if suite.get("expected_turn_count") != 7 or suite.get(
+        "expected_boundary_count"
+    ) != 6:
+        raise ValueError("schema-13 BFCL horizon must be 7 turns and 6 boundaries")
+    source = next(
+        (
+            item
+            for item in source_lock.get("sources", [])
+            if item.get("suite") == "bfcl_v4_multi_turn"
+        ),
+        None,
+    )
+    if source is None or (
+        source.get("url"),
+        source.get("commit"),
+        source.get("release"),
+    ) != (
+        suite.get("official_repository"),
+        suite.get("revision"),
+        suite.get("release"),
+    ):
+        raise ValueError("schema-13 BFCL source lock drifted")
+    locks = suite.get("task_locks")
+    if not isinstance(locks, dict) or set(locks) != set(expected_selectors):
+        raise ValueError("schema-13 task locks are incomplete")
+    total_turns = 0
+    total_boundaries = 0
+    for selector in expected_selectors:
+        registered = source.get("registered_tasks", {}).get(selector)
+        lock = locks.get(selector)
+        if not isinstance(registered, dict) or not isinstance(lock, dict):
+            raise ValueError(f"schema-13 task lock drifted: {selector}")
+        for field in (
+            "dataset",
+            "ground_truth",
+            "task_canonical_sha256",
+            "ground_truth_canonical_sha256",
+            "function_docs",
+            "long_context",
+            "turn_count",
+            "ground_truth_call_count",
+            "expected_boundary_count",
+            "official_scorer",
+            "executor_semantics",
+        ):
+            if lock.get(field) != registered.get(field):
+                raise ValueError(f"schema-13 task lock {field} drifted: {selector}")
+        total_turns += int(lock["turn_count"])
+        total_boundaries += int(lock["expected_boundary_count"])
+    if total_turns != 7 or total_boundaries != 6:
+        raise ValueError("schema-13 task turn metadata drifted")
+    boundary = preregistration.get("explicit_boundary_control", {})
+    if boundary.get("expected_signals") != {
+        "bfcl_v4_multi_turn_long_horizon": 6
+    }:
+        raise ValueError("schema-13 boundary count drifted")
+    if boundary.get("expected_boundary_sequences") != list(range(1, 7)):
+        raise ValueError("schema-13 boundary sequence registration drifted")
+    burst = preregistration.get("controlled_cache_burst", {})
+    if burst.get("marker_phase_mode") != "stable":
+        raise ValueError("schema-13 must keep one stable marker phase")
+    if burst.get("stable_prompt_content") is not True:
+        raise ValueError("schema-13 must preserve prompt content")
+    if burst.get("stable_prompt_cache_key") is not True:
+        raise ValueError("schema-13 must keep one caller cache key")
+    if burst.get("natural_ttl_claim") is not False:
+        raise ValueError("schema-13 must not claim a provider TTL")
+    mechanism = preregistration.get("idle_mechanism", {})
+    for key in (
+        "idle_seconds",
+        "cash_burst_ttl_seconds",
+        "cash_burst_safety_margin_seconds",
+        "background_settle_seconds",
+        "scheduler_jitter_margin_seconds",
+        "natural_expiry_wait_seconds",
+        "provider_allowance_seconds_per_turn",
+        "arm_timeout_seconds",
+    ):
+        if not isinstance(mechanism.get(key), (int, float)) or mechanism[key] <= 0:
+            raise ValueError("schema-13 idle mechanism is invalid")
+    waits = mechanism.get("boundary_wait_seconds")
+    if waits != [65, 65, 4200, 65, 20, 20]:
+        raise ValueError("schema-13 boundary waits drifted")
+    if mechanism.get("planned_wait_total_seconds") != sum(waits):
+        raise ValueError("schema-13 planned wait total drifted")
+    if mechanism.get("natural_expiry_wait_seconds") != waits[2]:
+        raise ValueError("schema-13 natural-expiry wait drifted")
+    expected_timeout = int(
+        sum(waits)
+        + suite["expected_turn_count"]
+        * mechanism["provider_allowance_seconds_per_turn"]
+        + 600
+    )
+    if mechanism["arm_timeout_seconds"] < expected_timeout:
+        raise ValueError("schema-13 arm timeout is shorter than registered allowance")
+    observation = mechanism.get("provider_rate_observation")
+    if (
+        not isinstance(observation, dict)
+        or observation.get("source_run") != "oauth-schema12-smoke-20260805-205553"
+        or observation.get("registered_allowance_seconds_per_turn")
+        != mechanism["provider_allowance_seconds_per_turn"]
+        or float(observation.get("max_non_wait_wall_seconds_per_turn", 0)) <= 0
+    ):
+        raise ValueError("schema-13 provider-rate timeout observation is invalid")
+    scheduler_safe_wait = (
+        float(mechanism["cash_burst_ttl_seconds"])
+        + float(mechanism["cash_burst_safety_margin_seconds"])
+        + float(mechanism["scheduler_jitter_margin_seconds"])
+    )
+    if any(float(waits[index - 1]) < scheduler_safe_wait for index in (1, 2, 4)):
+        raise ValueError("schema-13 warm and compaction waits are not scheduler-safe")
+    protocol = preregistration.get("natural_expiry_protocol", {})
+    if protocol.get("warm_reuse_boundary_sequences") != [1, 2]:
+        raise ValueError("schema-13 warm reuse boundaries drifted")
+    if protocol.get("natural_expiry_boundary_sequence") != 3:
+        raise ValueError("schema-13 natural-expiry boundary drifted")
+    if protocol.get("compaction_boundary_sequence") != 4:
+        raise ValueError("schema-13 compaction boundary drifted")
+    if protocol.get("compaction_boundary_wait_seconds") != waits[3]:
+        raise ValueError("schema-13 compaction boundary wait drifted")
+    if protocol.get("required_post_idle_cache_hit_reuses") != 2:
+        raise ValueError("schema-13 requires two post-idle cache-hit reuses")
+    if protocol.get("post_expiry_requires_cache_read_tokens") != 0:
+        raise ValueError("schema-13 post-expiry cache-read gate drifted")
+    if protocol.get("minimum_suffix_turns") != 3:
+        raise ValueError("schema-13 suffix floor drifted")
+    if protocol.get("natural_expiry_wait_seconds") != 4200:
+        raise ValueError("schema-13 natural-expiry attempt drifted")
+    if protocol.get("same_lineage_rule") != (
+        "stable prompt cache key, stable prompt content, stable marker, and no key or marker rotation"
+    ):
+        raise ValueError("schema-13 same-lineage rule drifted")
+    compact = preregistration.get("standalone_compaction", {})
+    if compact.get("main_implementation") is not True or compact.get(
+        "request_path"
+    ) != "/responses/compact":
+        raise ValueError("schema-13 standalone compaction route drifted")
+    if compact.get("successful_compactions_at_most") != 1:
+        raise ValueError("schema-13 allows more than one checkpoint")
+    break_even = preregistration.get("analysis", {}).get("break_even", {})
+    planning_reference = break_even.get("planning_reference", {})
+    if (
+        break_even.get("required_checkpoint_headroom_nano_usd")
+        != planning_reference.get("observed_headroom_nano_usd")
+        or not isinstance(
+            break_even.get("required_checkpoint_headroom_nano_usd"), int
+        )
+        or break_even["required_checkpoint_headroom_nano_usd"] <= 0
+    ):
+        raise ValueError("schema-13 break-even headroom is invalid")
+    extension = preregistration.get("extension", {})
+    if extension.get("new_repeat_indices") != [1, 2] or extension.get(
+        "smoke_pair_reused_without_rerun"
+    ) is not True:
+        raise ValueError("schema-13 extension must add repeats 1 and 2 only")
+
+
+def _verify_schema14_registration(
+    preregistration: dict[str, Any], source_lock: dict[str, Any]
+) -> None:
+    """Verify Schema 14's immutable workload plus its current price table."""
+
+    # Schema 14 is intentionally the same fail-closed workload and gate set as
+    # Schema 13.  Verify that structure through the frozen predecessor checks,
+    # then enforce the only permitted delta: the current official price table.
+    predecessor = json.loads(json.dumps(preregistration))
+    predecessor["schema_version"] = 13
+    _verify_schema13_registration(predecessor, source_lock)
+
+    supersedes = preregistration.get("supersedes")
+    if not isinstance(supersedes, dict) or supersedes.get("schema13") != (
+        "preregistration.oauth.schema13.json"
+    ) or supersedes.get("outcomes_reused") is not False:
+        raise ValueError("schema-14 must explicitly invalidate schema-13 outcomes")
+    prices = preregistration.get("prices_nano_usd_per_token", {}).get(
+        "openai:gpt-5.6-terra"
+    )
+    if not isinstance(prices, dict) or {
+        key: prices.get(key)
+        for key in ("input", "cache_read", "cache_write", "output")
+    } != {
+        "input": 2000,
+        "cache_read": 200,
+        "cache_write": 2500,
+        "output": 12000,
+    }:
+        raise ValueError("schema-14 price table is not current")
+    price_source = "openai-gpt-5.6-2026-08-05"
+    if prices.get("source_version") != price_source or prices.get("source_url") != (
+        "https://developers.openai.com/api/docs/models/compare"
+    ) or prices.get("cache_write_source_url") != (
+        "https://platform.openai.com/docs/guides/prompt-caching"
+    ):
+        raise ValueError("schema-14 price source is not current")
+    if preregistration.get("cache_controls", {}).get("price_source_version") != price_source:
+        raise ValueError("schema-14 cache-control price source drifted")
+    planning_reference = preregistration.get("analysis", {}).get(
+        "break_even", {}
+    ).get("planning_reference", {})
+    if planning_reference != {
+        "source_run": "oauth-schema12-smoke-20260805-205553",
+        "observed_none_total_nano_usd": 501869200,
+        "observed_adaptive_pre_checkpoint_total_nano_usd": 489316000,
+        "observed_headroom_nano_usd": 12553200,
+        "price_table_source_version": price_source,
+    }:
+        raise ValueError("schema-14 break-even planning reference drifted")
+    break_even = preregistration["analysis"]["break_even"]
+    if break_even.get("required_checkpoint_headroom_nano_usd") != 12553200:
+        raise ValueError("schema-14 checkpoint headroom is not price-corrected")
+    if break_even.get("required_checkpoint_headroom_role") != (
+        "planning_context_only_not_live_admission"
+    ):
+        raise ValueError("schema-14 checkpoint headroom role drifted")
+    admission_rule = (
+        "Fail closed: provider-reported same-lineage observed reuse horizon "
+        "multiplied by projected per-resume savings must exceed the full "
+        "standalone checkpoint cost and configured hurdle under current prices; "
+        "matched-arm headroom is planning context only."
+    )
+    if break_even.get("checkpoint_admission_rule") != admission_rule:
+        raise ValueError("schema-14 checkpoint admission semantics drifted")
+    if break_even.get("checkpoint_admission") != {
+        "formula": "observed_same_lineage_reuse_horizon_resumes * projected_per_resume_savings_micro_usd > full_standalone_checkpoint_cost_micro_usd + required_savings_micro_usd + safety_margin_micro_usd",
+        "observed_reuse_horizon_source": "provider-reported same-lineage post-idle reuse observations in the active session",
+        "matched_arm_headroom_role": "planning_context_only",
+        "offline_schema11_evidence": {
+            "source_schema_version": 11,
+            "source_artifact": "preregistration.oauth.schema11.json",
+            "provenance": "Price-corrected planning range derived from schema-11 provider-accounted checkpoint economics; it is not a live admission observation and provides no guarantee.",
+            "old_price_source_version": "openai-gpt-5.6-2026-07-29",
+            "current_price_source_version": "openai-gpt-5.6-2026-08-05",
+            "price_scale_from_old_table": 0.8,
+            "checkpoint_cost_micro_usd_range": {"min": 146164, "max": 185474},
+            "per_resume_savings_micro_usd_range": {"min": 88216, "max": 89163},
+            "three_resume_gross_savings_micro_usd_range": {"min": 264648, "max": 267489},
+            "three_resume_net_savings_micro_usd_range": {"min": 79174, "max": 121325},
+            "no_guarantee": True,
+        },
+    }:
+        raise ValueError("schema-14 checkpoint admission evidence drifted")
+
+
+def _verify_schema15_registration(
+    preregistration: dict[str, Any], source_lock: dict[str, Any]
+) -> None:
+    """Verify the one-hour temporal successor without reopening Schema 14."""
+    if preregistration.get("schema_version") != 15:
+        raise ValueError("schema-15 registration version drifted")
+    if preregistration.get("registered_before_outcomes") is not True:
+        raise ValueError("schema-15 campaign was not preregistered")
+    supersedes = preregistration.get("supersedes")
+    if not isinstance(supersedes, dict) or supersedes.get("schema14") != (
+        "preregistration.oauth.schema14.json"
+    ) or supersedes.get("outcomes_reused") is not False:
+        raise ValueError("schema-15 must explicitly invalidate schema-14 outcomes")
+
+    # The workload lock is inherited byte-for-byte from Schema 13/14.  Check
+    # the frozen predecessor first, then require the successor to retain it.
+    predecessor = json.loads(
+        (ROOT / "preregistration.oauth.schema13.json").read_text()
+    )
+    _verify_schema13_registration(predecessor, source_lock)
+    if preregistration.get("suites") != predecessor.get("suites"):
+        raise ValueError("schema-15 must retain the frozen BFCL workload lock")
+    if preregistration.get("policies") != ["none", "adaptive"]:
+        raise ValueError("schema-15 policy pair drifted")
+    if preregistration.get("repetitions") != 3 or preregistration.get(
+        "registered_trajectory_count"
+    ) != 6 or preregistration.get("seeds") != [17, 42, 73]:
+        raise ValueError("schema-15 paired-repeat registration drifted")
+    if preregistration.get("policy_latin_square") != [
+        ["none", "adaptive"],
+        ["adaptive", "none"],
+    ]:
+        raise ValueError("schema-15 arm order drifted")
+    conditions = preregistration.get("conditions")
+    if (
+        not isinstance(conditions, list)
+        or len(conditions) != 1
+        or not isinstance(conditions[0], dict)
+        or conditions[0].get("name") != "one_hour_idle_boundary"
+        or not isinstance(conditions[0].get("description"), str)
+        or not conditions[0]["description"]
+    ):
+        raise ValueError("schema-15 temporal condition drifted")
+    boundary = preregistration.get("explicit_boundary_control", {})
+    if boundary.get("expected_signals") != {
+        "bfcl_v4_multi_turn_long_horizon": 6
+    } or boundary.get("expected_boundary_sequences") != list(range(1, 7)):
+        raise ValueError("schema-15 boundary control drifted")
+    burst = preregistration.get("controlled_cache_burst", {})
+    if (
+        burst.get("marker_phase_mode") != "stable"
+        or burst.get("stable_prompt_content") is not True
+        or burst.get("stable_prompt_cache_key") is not True
+        or burst.get("natural_ttl_claim") is not False
+    ):
+        raise ValueError("schema-15 stable-lineage controls drifted")
+    mechanism = preregistration.get("idle_mechanism", {})
+    waits = mechanism.get("boundary_wait_seconds")
+    if waits != [3610, 20, 20, 20, 20, 20]:
+        raise ValueError("schema-15 temporal boundary waits drifted")
+    if (
+        mechanism.get("idle_seconds") != 3600
+        or mechanism.get("cash_burst_ttl_seconds") != 3600
+        or mechanism.get("cash_burst_safety_margin_seconds") != 0
+        or mechanism.get("adaptive_idle_seconds") != 3600
+        or mechanism.get("adaptive_idle_wait_seconds") != waits[0]
+        or mechanism.get("scheduler_jitter_margin_seconds") != 10
+        or mechanism.get("planned_wait_total_seconds") != sum(waits)
+        or mechanism.get("background_settle_seconds") != 1
+    ):
+        raise ValueError("schema-15 temporal idle mechanism drifted")
+    suite = preregistration["suites"][0]
+    expected_timeout = (
+        sum(waits)
+        + suite["expected_turn_count"]
+        * mechanism["provider_allowance_seconds_per_turn"]
+        + 600
+    )
+    if mechanism.get("arm_timeout_seconds", 0) < expected_timeout:
+        raise ValueError("schema-15 arm timeout is shorter than registered allowance")
+    protocol = preregistration.get("temporal_idle_protocol", {})
+    if protocol != {
+        "idle_boundary_sequence": 1,
+        "minimum_idle_seconds": 3600,
+        "registered_idle_wait_seconds": 3610,
+        "minimum_suffix_turns": 5,
+        "same_lineage_rule": "stable prompt cache key, stable prompt content, stable marker, and no key or marker rotation",
+        "checkpoint_timing_rule": "Adaptive may issue exactly one /responses/compact after the first terminal successful foreground turn reaches the registered one-hour boundary and before boundary-1 foreground resume; none uses identical waits and sends none.",
+    }:
+        raise ValueError("schema-15 temporal protocol drifted")
+    compact = preregistration.get("standalone_compaction", {})
+    if (
+        compact.get("main_implementation") is not True
+        or compact.get("request_path") != "/responses/compact"
+        or compact.get("successful_compactions_at_most") != 1
+        or compact.get("background_requests_forbidden_for_none") is not True
+    ):
+        raise ValueError("schema-15 standalone compaction gate drifted")
+    accounting = preregistration.get("accounting", {})
+    if accounting.get("economic_cost_gate") != (
+        "live admission: none; provider-reported usage, cache bins, and normalized "
+        "cost cannot admit or veto the temporal checkpoint"
+    ) or accounting.get("outcome_savings_gate") != (
+        "evaluation only: each matched Adaptive pair must have strictly lower raw "
+        "provider total tokens and strictly lower canonical normalized API-price-"
+        "equivalent total after every successful foreground and standalone checkpoint "
+        "bin is reconciled exactly once"
+    ) or accounting.get("unknown_usage_rejected") is not True:
+        raise ValueError("schema-15 outcome-accounting gate drifted")
+    analysis = preregistration.get("analysis", {})
+    if (
+        analysis.get("required_complete_pairs") != 3
+        or analysis.get("minimum_lower_cost_pairs") != 3
+        or analysis.get("minimum_lower_raw_token_pairs") != 3
+        or analysis.get("successful_compactions_required") != 3
+        or "3600 seconds" not in str(analysis.get("admission"))
+        or "never affect live admission" not in str(analysis.get("admission"))
+    ):
+        raise ValueError("schema-15 temporal analysis registration drifted")
+    extension = preregistration.get("extension", {})
+    if (
+        extension.get("required_pairs") != 3
+        or extension.get("minimum_lower_cost_pairs") != 3
+        or extension.get("minimum_lower_raw_token_pairs") != 3
+    ):
+        raise ValueError("schema-15 extension savings registration drifted")
+
+
+def _verify_schema16_registration(
+    preregistration: dict[str, Any], source_lock: dict[str, Any]
+) -> None:
+    """Verify the immutable no-marker temporal successor before outcomes."""
+
+    if preregistration.get("schema_version") != 16:
+        raise ValueError("schema-16 registration version drifted")
+    if preregistration.get("registered_before_outcomes") is not True:
+        raise ValueError("schema-16 campaign was not preregistered")
+    supersedes = preregistration.get("supersedes")
+    if (
+        not isinstance(supersedes, dict)
+        or supersedes.get("schema15") != "preregistration.oauth.schema15.json"
+        or supersedes.get("outcomes_reused") is not False
+        or not isinstance(supersedes.get("schema15_invalidation"), str)
+    ):
+        raise ValueError("schema-16 must explicitly invalidate schema-15 outcomes")
+
+    predecessor = json.loads(
+        (ROOT / "preregistration.oauth.schema15.json").read_text()
+    )
+    _verify_schema15_registration(predecessor, source_lock)
+    for field in (
+        "model",
+        "policies",
+        "primary_policies",
+        "repetitions",
+        "seeds",
+        "policy_latin_square",
+        "registered_trajectory_count",
+        "idle_mechanism",
+        "explicit_boundary_control",
+        "cache_controls",
+        "standalone_compaction",
+        "accounting",
+        "prices_nano_usd_per_token",
+        "suites",
+    ):
+        if preregistration.get(field) != predecessor.get(field):
+            raise ValueError(f"schema-16 must retain schema-15 {field}")
+    conditions = preregistration.get("conditions")
+    if (
+        not isinstance(conditions, list)
+        or len(conditions) != 1
+        or not isinstance(conditions[0], dict)
+        or conditions[0].get("name") != "one_hour_idle_boundary"
+    ):
+        raise ValueError("schema-16 temporal condition drifted")
+    if not isinstance(conditions[0].get("description"), str) or not conditions[0]["description"]:
+        raise ValueError("schema-16 temporal condition description drifted")
+
+    burst = preregistration.get("controlled_cache_burst", {})
+    if (
+        burst.get("marker") != "none"
+        or burst.get("marker_phase_mode") != "none"
+        or burst.get("control_marker_mutation") != "disabled"
+        or burst.get("control_marker_presence") != "fail_closed"
+        or burst.get("request_semantics") != "byte_preserving_fail_closed"
+        or burst.get("stable_prompt_content") is not True
+        or burst.get("stable_prompt_cache_key") is not True
+        or burst.get("natural_ttl_claim") is not False
+    ):
+        raise ValueError("schema-16 no-marker relay controls drifted")
+    protocol = preregistration.get("temporal_idle_protocol", {})
+    if protocol != {
+        "idle_boundary_sequence": 1,
+        "minimum_idle_seconds": 3600,
+        "registered_idle_wait_seconds": 3610,
+        "minimum_suffix_turns": 5,
+        "same_lineage_rule": "stable caller prompt cache key and prompt content, no control marker, no request mutation, and no key rotation",
+        "checkpoint_timing_rule": "Adaptive may issue exactly one /responses/compact after the first terminal successful foreground turn reaches the registered one-hour boundary and before boundary-1 foreground resume; none uses identical waits and sends none.",
+    }:
+        raise ValueError("schema-16 temporal protocol drifted")
+    comparison = preregistration.get("comparison_gates", {})
+    if (
+        comparison.get("stable_same_lineage")
+        != "one caller key digest, preserved prompt/task/tool digests, no control marker, no request mutation, no key rotation, and no relay safety errors"
+        or comparison.get("temporal_admission")
+        != "the 3600-second Adaptive checkpoint is unconditional once the temporal/protocol/safety gates pass; cache bins and cost never affect live admission"
+        or "strictly lower" not in str(comparison.get("raw_provider_token_savings"))
+        or "strictly lower" not in str(comparison.get("normalized_total_savings"))
+    ):
+        raise ValueError("schema-16 comparison gates drifted")
+    analysis = preregistration.get("analysis", {})
+    if (
+        analysis.get("required_complete_pairs") != 3
+        or analysis.get("minimum_lower_cost_pairs") != 3
+        or analysis.get("minimum_lower_raw_token_pairs") != 3
+        or analysis.get("successful_compactions_required") != 3
+        or "3600 seconds" not in str(analysis.get("admission"))
+        or "never affect live admission" not in str(analysis.get("admission"))
+    ):
+        raise ValueError("schema-16 temporal analysis registration drifted")
+    for mode, expected_command in (
+        ("smoke", "oauth_standalone_schema16_campaign.py --smoke"),
+        ("extension", "oauth_standalone_schema16_campaign.py --extend"),
+    ):
+        section = preregistration.get(mode, {})
+        if expected_command not in str(section.get("command")):
+            raise ValueError(f"schema-16 {mode} command drifted")
+
+
 def verify_registration(
     preregistration: dict[str, Any], source_lock: dict[str, Any]
 ) -> None:
+    if preregistration.get("schema_version") == 10:
+        _verify_schema10_registration(preregistration, source_lock)
+        return
+    if preregistration.get("schema_version") == 11:
+        _verify_schema11_registration(preregistration, source_lock)
+        return
+    if preregistration.get("schema_version") == 12:
+        _verify_schema12_registration(preregistration, source_lock)
+        return
+    if preregistration.get("schema_version") == 13:
+        _verify_schema13_registration(preregistration, source_lock)
+        return
+    if preregistration.get("schema_version") == 14:
+        _verify_schema14_registration(preregistration, source_lock)
+        return
+    if preregistration.get("schema_version") == 15:
+        _verify_schema15_registration(preregistration, source_lock)
+        return
+    if preregistration.get("schema_version") == 16:
+        _verify_schema16_registration(preregistration, source_lock)
+        return
     if preregistration.get("schema_version") != CURRENT_SCHEMA_VERSION:
         raise ValueError("agentic campaign must use preregistration schema 8")
     if len(preregistration.get("suites", [])) != 1:
@@ -1711,16 +3449,62 @@ def paired_bootstrap(
 
 
 def record_complete(record: dict[str, Any]) -> bool:
-    return bool(
-        record.get("campaign_schema_version") == CURRENT_SCHEMA_VERSION
-        and
-        record.get("status") == "completed_official"
-        and isinstance(record.get("official_success"), bool)
-        and isinstance(record.get("official_score"), (bool, int, float))
+    schema = record.get("campaign_schema_version")
+    schema8_shape = (
+        schema == CURRENT_SCHEMA_VERSION
         and record.get("suite") == "bfcl_v4_multi_turn_long_context"
         and record.get("task_category") == "multi_turn_long_context"
         and record.get("long_context") is True
         and record.get("expected_boundary_count") == 6
+    )
+    schema10_shape = (
+        schema == 10
+        and record.get("suite") == "bfcl_v4_multi_turn_long_horizon"
+        and record.get("expected_turn_count") == 20
+        and record.get("expected_boundary_count") == 19
+        and record.get("task_selectors")
+    )
+    schema11_shape = (
+        schema == 11
+        and record.get("suite") == "bfcl_v4_multi_turn_long_horizon"
+        and record.get("expected_turn_count") == 14
+        and record.get("expected_boundary_count") == 13
+        and record.get("task_selectors")
+    )
+    schema12_shape = (
+        schema == 12
+        and record.get("suite") == "bfcl_v4_multi_turn_long_horizon"
+        and record.get("expected_turn_count") == 14
+        and record.get("expected_boundary_count") == 13
+        and record.get("task_selectors")
+    )
+    schema15_shape = (
+        schema == 15
+        and record.get("suite") == "bfcl_v4_multi_turn_long_horizon"
+        and record.get("expected_turn_count") == 7
+        and record.get("expected_boundary_count") == 6
+        and record.get("task_selectors")
+    )
+    schema16_shape = (
+        schema == 16
+        and record.get("suite") == "bfcl_v4_multi_turn_long_horizon"
+        and record.get("expected_turn_count") == 7
+        and record.get("expected_boundary_count") == 6
+        and record.get("task_selectors")
+    )
+    return bool(
+        (
+            schema8_shape
+            or schema10_shape
+            or schema11_shape
+            or schema12_shape
+            or schema15_shape
+            or schema16_shape
+        )
+        and
+        record.get("status") == "completed_official"
+        and isinstance(record.get("official_success"), bool)
+        and isinstance(record.get("official_score"), (bool, int, float))
         and record.get("source_proof", {}).get("matches") is True
         and record.get("provider_metrics", {}).get("complete_for_accounting") is True
         and record.get("cleanup", {}).get("complete") is True
@@ -1728,7 +3512,12 @@ def record_complete(record: dict[str, Any]) -> bool:
         and not record.get("residual_processes")
         and (not record.get("proof_gates") or all(record["proof_gates"].values()))
         and (
-            record.get("condition") != "forced_cache_burst"
+            record.get("condition")
+            not in {
+                "forced_cache_burst",
+                "natural_expiry_probe",
+                "one_hour_idle_boundary",
+            }
             or record.get("relay_proof", {}).get("safe_for_outcomes") is True
         )
     )
@@ -1780,12 +3569,176 @@ def suite_breakdowns(
     return output
 
 
+def analyze_schema10(
+    records: list[dict[str, Any]],
+    preregistration: dict[str, Any],
+    *,
+    full_campaign: bool,
+) -> dict[str, Any]:
+    """Analyze the standalone OAuth registration without schema-8 fields.
+
+    These OAuth registrations intentionally have their own preregistration
+    and accounting contract. Keep their aggregate descriptive and fail closed
+    rather than routing them through the older bootstrap analysis.
+    """
+
+    complete = [record for record in records if record_complete(record)]
+    suite = preregistration["suites"][0]["name"]
+    condition = preregistration["conditions"][0]["name"]
+    lookup = {
+        (record.get("repeat"), record.get("policy")): record
+        for record in complete
+        if record.get("suite") == suite and record.get("condition") == condition
+    }
+    required_pairs = int(preregistration["analysis"]["required_complete_pairs"])
+    minimum_lower = int(preregistration["analysis"]["minimum_lower_cost_pairs"])
+    schema15_savings = preregistration.get("schema_version") in {15, 16}
+    minimum_lower_raw = int(
+        preregistration["analysis"].get(
+            "minimum_lower_raw_token_pairs", minimum_lower
+        )
+    )
+    comparisons: list[dict[str, Any]] = []
+    for policy in (value for value in preregistration["policies"] if value != "none"):
+        pairs = [
+            (lookup[(repeat, "none")], lookup[(repeat, policy)])
+            for repeat in range(preregistration["repetitions"])
+            if (repeat, "none") in lookup and (repeat, policy) in lookup
+        ]
+
+        def total(record: dict[str, Any], field: str) -> int:
+            return int(record.get("provider_metrics", {}).get(field, 0))
+
+        score_parity = sum(
+            baseline.get("official_score") == treatment.get("official_score")
+            and baseline.get("adapter_result", {}).get("task_scores")
+            == treatment.get("adapter_result", {}).get("task_scores")
+            for baseline, treatment in pairs
+        )
+        lower_raw = sum(
+            total(treatment, "raw_total_input_plus_output_tokens")
+            < total(baseline, "raw_total_input_plus_output_tokens")
+            for baseline, treatment in pairs
+        )
+        lower_input = sum(
+            total(
+                treatment,
+                "normalized_api_price_equivalent_estimate_input_nano_usd",
+            )
+            < total(
+                baseline,
+                "normalized_api_price_equivalent_estimate_input_nano_usd",
+            )
+            for baseline, treatment in pairs
+        )
+        lower_total = sum(
+            total(
+                treatment,
+                "normalized_api_price_equivalent_estimate_total_nano_usd",
+            )
+            < total(
+                baseline,
+                "normalized_api_price_equivalent_estimate_total_nano_usd",
+            )
+            for baseline, treatment in pairs
+        )
+        successful_checkpoints = sum(
+            sum(
+                event.get("event_kind") == "checkpoint"
+                and event.get("outcome") == "success"
+                for event in treatment.get("provider_metrics", {}).get("events", [])
+            )
+            == 1
+            for _, treatment in pairs
+        )
+        aggregate_none = sum(
+            total(baseline, "normalized_api_price_equivalent_estimate_total_nano_usd")
+            for baseline, _ in pairs
+        )
+        aggregate_adaptive = sum(
+            total(treatment, "normalized_api_price_equivalent_estimate_total_nano_usd")
+            for _, treatment in pairs
+        )
+        valid_pairs = len(pairs) == required_pairs
+        support = (
+            "SUPPORTED_FOR_REGISTERED_OAUTH_STANDALONE_PILOT"
+            if full_campaign
+            and valid_pairs
+            and score_parity == required_pairs
+            and successful_checkpoints >= int(
+                preregistration["analysis"]["successful_compactions_required"]
+            )
+            and (
+                (
+                    lower_raw >= minimum_lower_raw
+                    and lower_total >= minimum_lower
+                )
+                if schema15_savings
+                else (
+                    lower_raw >= minimum_lower
+                    and lower_input >= minimum_lower
+                    and lower_total >= minimum_lower
+                    and aggregate_adaptive < aggregate_none
+                )
+            )
+            else "NOT_SUPPORTED_FOR_REGISTERED_OAUTH_STANDALONE_PILOT"
+            if full_campaign and valid_pairs
+            else "INCONCLUSIVE"
+        )
+        comparisons.append(
+            {
+                "condition": condition,
+                "policy": policy,
+                "baseline": "none",
+                "expected_pairs": required_pairs,
+                "complete_pairs": len(pairs),
+                "missing_pairs": required_pairs - len(pairs),
+                "exact_score_parity_pairs": score_parity,
+                "lower_raw_token_pairs": lower_raw,
+                "required_lower_raw_token_pairs": (
+                    minimum_lower_raw if schema15_savings else minimum_lower
+                ),
+                "lower_input_estimate_pairs": lower_input,
+                "lower_total_estimate_pairs": lower_total,
+                "required_lower_total_estimate_pairs": minimum_lower,
+                "successful_checkpoint_pairs": successful_checkpoints,
+                "aggregate_normalized_total_estimate_none": aggregate_none,
+                "aggregate_normalized_total_estimate_adaptive": aggregate_adaptive,
+                "support": support,
+            }
+        )
+    incomplete = [record for record in records if not record_complete(record)]
+    supported = [item for item in comparisons if item["support"].startswith("SUPPORTED")]
+    if not full_campaign or incomplete:
+        decision = f"INCONCLUSIVE: the complete preregistered schema-{preregistration['schema_version']} campaign and all proof gates were not satisfied."
+    elif supported:
+        decision = "; ".join(item["support"] for item in supported)
+    else:
+        decision = "NOT_SUPPORTED_FOR_REGISTERED_OAUTH_STANDALONE_PILOT"
+    return {
+        "schema_version": 5,
+        "campaign_schema_version": preregistration["schema_version"],
+        "trajectory_count": len(records),
+        "completed_official_trajectories": len(complete),
+        "incomplete_trajectories": len(incomplete),
+        "comparisons": comparisons,
+        "decision": decision,
+        "claim_boundary": preregistration["claim_boundary"],
+    }
+
+
 def analyze(
     records: list[dict[str, Any]],
     preregistration: dict[str, Any],
     *,
     full_campaign: bool,
 ) -> dict[str, Any]:
+    if preregistration.get("schema_version") in (10, 11, 15, 16):
+        return analyze_schema10(
+            records,
+            preregistration,
+            full_campaign=full_campaign,
+        )
     complete = [record for record in records if record_complete(record)]
     lookup = {
         (
@@ -1798,6 +3751,21 @@ def analyze(
     }
     comparisons = []
     analysis = preregistration["analysis"]
+    required_pairs = int(
+        analysis.get(
+            "required_complete_pairs_per_condition_policy",
+            analysis.get("required_complete_pairs", preregistration["repetitions"]),
+        )
+    )
+    bootstrap_fields = (
+        "paired_bootstrap_seed",
+        "paired_bootstrap_samples",
+        "confidence_level",
+        "success_noninferiority_margin",
+        "required_matching_score_pairs",
+        "required_successful_checkpoint_repeats",
+    )
+    bootstrap_ready = all(field in analysis for field in bootstrap_fields)
     conditions = tuple(item["name"] for item in preregistration["conditions"])
     policies = tuple(preregistration["policies"])
     for condition_index, condition in enumerate(conditions):
@@ -1831,14 +3799,9 @@ def analyze(
                 "condition": condition,
                 "policy": policy,
                 "baseline": "none",
-                "expected_pairs": analysis[
-                    "required_complete_pairs_per_condition_policy"
-                ],
+                "expected_pairs": required_pairs,
                 "complete_pairs": len(pairs),
-                "missing_pairs": analysis[
-                    "required_complete_pairs_per_condition_policy"
-                ]
-                - len(pairs),
+                "missing_pairs": required_pairs - len(pairs),
                 "success_difference": (
                     sum(
                         int(treatment["official_success"])
@@ -1882,7 +3845,8 @@ def analyze(
             if (
                 full_campaign
                 and len(pairs)
-                == analysis["required_complete_pairs_per_condition_policy"]
+                == required_pairs
+                and bootstrap_ready
             ):
                 bootstrap = paired_bootstrap(
                     pairs,
@@ -2054,7 +4018,11 @@ def execute_trajectory(
         record["provider_metrics"] = metrics_value
         if artifact_dir.exists():
             dump(artifact_dir / "provider-events.json", metrics_value)
-        if plan["condition"] == "forced_cache_burst":
+        if plan["condition"] in {
+            "forced_cache_burst",
+            "natural_expiry_probe",
+            "one_hour_idle_boundary",
+        }:
             record["relay_proof"] = relay_proof(
                 root / "relay-ledger.json",
                 record.get("expected_provider_sessions"),
@@ -2114,7 +4082,12 @@ def execute_trajectory(
                 or record.get("harbor_container_cleanup", {}).get("complete") is True
             ),
             "relay": (
-                plan["condition"] != "forced_cache_burst"
+                plan["condition"]
+                not in {
+                    "forced_cache_burst",
+                    "natural_expiry_probe",
+                    "one_hour_idle_boundary",
+                }
                 or record.get("relay_proof", {}).get("safe_for_outcomes") is True
             ),
         }
@@ -2133,6 +4106,27 @@ def execute_trajectory(
 def selected_plan(
     plan: list[dict[str, Any]], args: argparse.Namespace
 ) -> list[dict[str, Any]]:
+    if getattr(args, "smoke_pair", False):
+        selected = [
+            item
+            for item in plan
+            if item["repeat"] == 0
+            and item["policy"] in {"none", "adaptive"}
+            and (not args.suite or item["suite"] in args.suite)
+            and (not args.condition or item["condition"] in args.condition)
+            and (not args.policy or item["policy"] in args.policy)
+        ]
+        if len(selected) != 2 or [item["policy"] for item in selected] not in (
+            ["none", "adaptive"],
+            ["adaptive", "none"],
+        ):
+            raise SystemExit(
+                "smoke pair must select the registered repeat-0 none/adaptive pair"
+            )
+        pair_keys = {(item["repeat"], item["suite"], item["condition"]) for item in selected}
+        if len(pair_keys) != 1:
+            raise SystemExit("smoke pair must share one registered suite/condition key")
+        return selected
     if args.adaptive_pilot:
         selected = [
             item
@@ -2165,6 +4159,12 @@ def selected_plan(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-id", required=True)
+    parser.add_argument(
+        "--registration",
+        type=Path,
+        default=ROOT / "preregistration.json",
+        help="registered campaign plan (schema 8 default; schema 10/11 OAuth plans supported)",
+    )
     parser.add_argument("--execute", action="store_true")
     parser.add_argument(
         "--suite",
@@ -2175,6 +4175,7 @@ def main() -> int:
             "browsergym_miniwob",
             "browsergym_miniwob_long_horizon",
             "bfcl_v4_multi_turn_long_context",
+            "bfcl_v4_multi_turn_long_horizon",
         ),
     )
     parser.add_argument("--condition", action="append", choices=CONDITIONS)
@@ -2192,6 +4193,11 @@ def main() -> int:
         action="store_true",
         help="execute at most one registered trajectory; never evidentiary",
     )
+    parser.add_argument(
+        "--smoke-pair",
+        action="store_true",
+        help="execute exactly the registered repeat-0 none/adaptive pair; never evidentiary",
+    )
     args = parser.parse_args()
     if not SAFE_ID.fullmatch(args.run_id):
         raise SystemExit("run id must be a bounded filename-safe identifier")
@@ -2201,7 +4207,14 @@ def main() -> int:
         raise SystemExit("--adaptive-pilot requires one --repeat-index")
     if args.adaptive_pilot and len(args.repeat_index) != 1:
         raise SystemExit("--adaptive-pilot accepts exactly one --repeat-index")
-    preregistration = json.loads((ROOT / "preregistration.json").read_text())
+    if args.smoke_pair:
+        if args.smoke:
+            raise SystemExit("--smoke and --smoke-pair are mutually exclusive")
+        if args.repeat_index not in (None, [0]):
+            raise SystemExit("--smoke-pair accepts only repeat index 0")
+        args.smoke = True
+    registration_path = args.registration.resolve()
+    preregistration = json.loads(registration_path.read_text())
     source_lock = json.loads((ROOT / "official_sources.lock.json").read_text())
     verify_registration(preregistration, source_lock)
     plan = registered_plan(preregistration)
@@ -2256,7 +4269,7 @@ def main() -> int:
             "version": platform.python_version(),
             "platform": platform.platform(),
         },
-        "preregistration_sha256": sha256(ROOT / "preregistration.json"),
+        "preregistration_sha256": sha256(registration_path),
         "source_lock_sha256": sha256(ROOT / "official_sources.lock.json"),
         "runner_sha256": sha256(Path(__file__)),
         "relay_sha256": sha256(ROOT / "relay.py"),

@@ -105,7 +105,9 @@ def main() -> int:
             idle_seconds=request["idle_seconds"],
             max_steps_per_turn=request.get("max_steps_per_turn", 6),
             checkpoint_settle_seconds=request.get("checkpoint_settle_seconds", 0),
+            boundary_wait_seconds=request.get("boundary_wait_seconds"),
             task_selectors=request["task_selectors"],
+            timeout_seconds=request.get("adapter_timeout_seconds", 3600),
         )
     args.result.parent.mkdir(parents=True, exist_ok=True)
     args.result.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

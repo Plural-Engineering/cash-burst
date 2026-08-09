@@ -74,6 +74,7 @@ jobs:
             --target x86_64-pc-windows-msvc --binary release-binaries/x86_64-pc-windows-msvc/cash-burst.exe \
             --out dist
           node scripts/build-npm-packages.mjs --verify dist
+          bash scripts/verify-npm-clean-room.sh dist
           cargo install cargo-cyclonedx --version 0.5.9 --locked
           cargo cyclonedx --format json --output-cdx
           cp cash-burst.cdx.json dist/cash-burst.cdx.json

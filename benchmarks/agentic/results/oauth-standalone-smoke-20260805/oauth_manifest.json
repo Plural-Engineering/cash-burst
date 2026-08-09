@@ -1,0 +1,13 @@
+{
+  "condition": "forced_cache_burst",
+  "mode": "smoke",
+  "plan_sha256": "6c368ecf06816288d11c59836fc7b6d364a0fd4e20f90abc4daca30975749ab8",
+  "policies": [
+    "none",
+    "adaptive"
+  ],
+  "provider_scope": "supported ChatGPT OAuth standalone route only",
+  "route": "codex_app_server -> cash_burst -> chatgpt_oauth_responses",
+  "run_id": "oauth-standalone-smoke-20260805",
+  "schema_version": 10
+}

@@ -4,3 +4,9 @@ target/
 dist/
 *.tgz
 packages/platform/*/bin/
+
+# Provider-bound benchmark runtime state can contain credentials, copied
+# executables, install keys, and raw fixture/model data. Keep only explicitly
+# selected top-level summaries under version control.
+benchmarks/agentic/results/*/raw/
+benchmarks/agentic/results/*/isolated/

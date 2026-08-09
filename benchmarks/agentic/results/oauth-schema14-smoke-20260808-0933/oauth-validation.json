@@ -1,0 +1,41 @@
+{
+  "aggregate": {
+    "normalized_total_estimate_adaptive": 338878800,
+    "normalized_total_estimate_none": 339894800,
+    "raw_tokens_adaptive": 660827,
+    "raw_tokens_none": 661145
+  },
+  "comparisons": [
+    {
+      "cache_hit_ratio_adaptive": 0.8312229577364537,
+      "cache_hit_ratio_none": 0.8308706321177011,
+      "cache_to_non_cache_ratio_adaptive": 4.9249764457804295,
+      "cache_to_non_cache_ratio_none": 4.912633698814052,
+      "checkpoint_cost_adaptive": 0,
+      "checkpoint_cost_none": 0,
+      "net_total_estimate_delta": -1016000,
+      "net_total_estimate_delta_percent": -0.2989160175442519,
+      "normalized_input_estimate_adaptive": 332662800,
+      "normalized_input_estimate_none": 333222800,
+      "normalized_total_estimate_adaptive": 338878800,
+      "normalized_total_estimate_none": 339894800,
+      "official_score_parity": true,
+      "raw_tokens_adaptive": 660827,
+      "raw_tokens_none": 661145,
+      "repeat": 0
+    }
+  ],
+  "decision": "INCONCLUSIVE",
+  "economic_meaning": "Raw provider tokens include cache reads. Normalized API-price-equivalent totals are subscription-route estimates, not provider-charged dollars, and include standalone checkpoint overhead.",
+  "errors": [
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.none: driver idle observations are incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: adaptive did not expose exactly one standalone checkpoint",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: driver idle observations are incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.natural_expiry_probe.adaptive: adaptive did not expose exactly one standalone compaction"
+  ],
+  "mode": "smoke",
+  "schema_version": 14,
+  "trajectory_count": 2,
+  "valid": false,
+  "validator_returncode": 2
+}

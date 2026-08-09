@@ -950,7 +950,7 @@ def run_long_horizon_agent(
     source: Path,
     request: dict[str, Any],
 ) -> dict[str, Any]:
-    """Run the registered 109/110/131 BFCL tasks in one persistent thread.
+    """Run the registered BFCL tasks in one persistent thread.
 
     Each task keeps its own official executor state and score, while the
     Codex app-server thread, Cash Burst session, and provider route remain
@@ -1003,6 +1003,23 @@ def run_long_horizon_agent(
             all_docs[name] = doc
     expected_turns = sum(spec["turn_count"] for *_prefix, spec in loaded)
     expected_boundaries = max(0, expected_turns - 1)
+    registered_boundary_waits = request.get("boundary_wait_seconds")
+    if registered_boundary_waits is not None:
+        if (
+            not isinstance(registered_boundary_waits, list)
+            or len(registered_boundary_waits) != expected_boundaries
+            or any(
+                isinstance(wait, bool)
+                or not isinstance(wait, (int, float))
+                or wait < 0
+                or wait > 7200
+                for wait in registered_boundary_waits
+            )
+        ):
+            raise ProtocolError(
+                "boundary_wait_seconds must contain one bounded nonnegative wait per boundary"
+            )
+        registered_boundary_waits = [float(wait) for wait in registered_boundary_waits]
     raw_output = artifacts / "raw_model_output.jsonl"
     trajectory = artifacts / "trajectory.jsonl"
     raw_output.write_text("")
@@ -1024,7 +1041,8 @@ def run_long_horizon_agent(
             cwd=source,
             log_path=artifacts / "codex_app_server.stderr.log",
             tool_docs=[all_docs[name] for name in sorted(all_docs)],
-            task_id="cash-burst-bfcl-long-horizon-109-110-131",
+            task_id="cash-burst-bfcl-long-horizon-"
+            + "-".join(selector.rsplit("_", 1)[-1] for selector in selectors),
         )
         fingerprint = bridge.session_fingerprint()
         for task_selector, task, truth, docs, provenance, spec in loaded:
@@ -1060,9 +1078,12 @@ def run_long_horizon_agent(
                 observed_idle = 0.0
                 if global_turn:
                     idle_started = time.monotonic()
-                    time.sleep(idle_seconds)
-                    if checkpoint_settle_seconds:
-                        time.sleep(float(checkpoint_settle_seconds))
+                    if registered_boundary_waits is None:
+                        time.sleep(idle_seconds)
+                        if checkpoint_settle_seconds:
+                            time.sleep(float(checkpoint_settle_seconds))
+                    else:
+                        time.sleep(registered_boundary_waits[global_turn - 1])
                     observed_idle = time.monotonic() - idle_started
                     boundary_sequence = global_turn
                     boundary_signal_count += int(_signal_idle_boundary(boundary_sequence))
@@ -1235,6 +1256,11 @@ def run_long_horizon_agent(
                 "seed": request["seed"],
                 "requested_idle_seconds": idle_seconds,
                 "checkpoint_settle_seconds": checkpoint_settle_seconds,
+                "registered_boundary_wait_seconds": (
+                    None
+                    if registered_boundary_waits is None
+                    else [round(value, 6) for value in registered_boundary_waits]
+                ),
                 "task_selectors": list(selectors),
                 "task_scores": task_scores,
                 "task_provenance": task_provenance,
@@ -1265,6 +1291,16 @@ def run_long_horizon_agent(
             "model": request["model"],
             "session_fingerprint": fingerprint,
             "persistent_thread": True,
+            "registered_boundary_wait_seconds": (
+                None
+                if registered_boundary_waits is None
+                else [round(value, 6) for value in registered_boundary_waits]
+            ),
+            "requested_idle_seconds": idle_seconds,
+            "checkpoint_settle_seconds": checkpoint_settle_seconds,
+            "observed_idle_seconds": [
+                round(value, 6) for value in idle_observations
+            ],
             "model_traffic": True,
             "all_model_traffic_route": "cash_burst",
             "app_server_runtime_isolation": base_provenance[

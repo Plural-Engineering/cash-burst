@@ -1,0 +1,29 @@
+{
+  "aggregate": {
+    "normalized_total_estimate_adaptive": 0,
+    "normalized_total_estimate_none": 0,
+    "raw_tokens_adaptive": 0,
+    "raw_tokens_none": 0
+  },
+  "comparisons": [],
+  "decision": "INCONCLUSIVE",
+  "economic_meaning": "Raw provider tokens include cache reads. Normalized API-price-equivalent totals are subscription-route estimates, not provider-charged dollars, and include standalone checkpoint overhead.",
+  "errors": [
+    "trajectory membership does not match the registered smoke/extension",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: trajectory did not complete fail-closed gates",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: aggregate BFCL success is not true",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: official source proof is missing",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: cleanup/process isolation proof is incomplete",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: traffic did not use one persistent Cash Burst session",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: BFCL driver did not complete the registered horizon",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: task score vector is missing or reordered",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: provider foreground request count is below 20 turns",
+    "bfcl_v4_multi_turn_long_horizon.r0.forced_cache_burst.none: relay proof is not safe for outcomes",
+    "repeat 0: none/adaptive pair is incomplete"
+  ],
+  "mode": "smoke",
+  "schema_version": 10,
+  "trajectory_count": 1,
+  "valid": false,
+  "validator_returncode": 2
+}

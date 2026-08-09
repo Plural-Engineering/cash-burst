@@ -43,6 +43,17 @@ pub fn kind_for_path(path: &str) -> Option<ProviderKind> {
 }
 pub trait ProviderAdapter: Send + Sync {
     fn inspect_request(&self, body: &Value, headers: &HeaderMap) -> Result<RequestFacts, String>;
+    /// Add provider-native prompt-cache controls to the forwarded request.
+    /// Implementations must preserve caller-owned fields and return an error
+    /// for malformed/incompatible native values rather than guessing.
+    fn prepare_prompt_cache(
+        &self,
+        _facts: &RequestFacts,
+        body: &Value,
+        _stable_key: &str,
+    ) -> Result<Value, String> {
+        Ok(body.clone())
+    }
     fn usage_from_json(&self, body: &Value) -> Option<Usage>;
     /// A 2xx HTTP status is not provider success when the JSON body is an
     /// error envelope.  Keep this provider-specific so accounting never turns
@@ -479,15 +490,15 @@ pub fn model_profile(
         // model name.
         (ProviderKind::OpenAiResponses | ProviderKind::OpenAiChat, "gpt-5.6-terra") => {
             ModelProfile {
-                name: "openai:gpt-5.6-terra:2026-07-29".into(),
+                name: "openai:gpt-5.6-terra:2026-08-05".into(),
                 ttl_secs: 1800,
                 minimum_cacheable_tokens: 1024,
                 pricing_semantics: UsagePricingSemantics::OpenAiInputIncludesCacheSubsets,
                 pricing_known: true,
-                input_micro_usd_per_million_tokens: 2_500_000,
-                output_micro_usd_per_million_tokens: 15_000_000,
-                cache_read_micro_usd_per_million_tokens: 250_000,
-                cache_write_micro_usd_per_million_tokens: 3_125_000,
+                input_micro_usd_per_million_tokens: 2_000_000,
+                output_micro_usd_per_million_tokens: 12_000_000,
+                cache_read_micro_usd_per_million_tokens: 200_000,
+                cache_write_micro_usd_per_million_tokens: 2_500_000,
                 cache_write_price_known: true,
                 estimated_checkpoint_uncached_input_tokens: 256,
                 estimated_checkpoint_cache_write_tokens: 256,
@@ -806,6 +817,7 @@ mod tests {
         let terra = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-terra", None).unwrap();
         let sol = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6-sol", None).unwrap();
         let alias = model_profile(ProviderKind::OpenAiResponses, "gpt-5.6", None).unwrap();
+        assert_eq!(terra.name, "openai:gpt-5.6-terra:2026-08-05");
         assert_eq!(
             (
                 terra.input_micro_usd_per_million_tokens,
@@ -813,7 +825,7 @@ mod tests {
                 terra.output_micro_usd_per_million_tokens,
                 terra.cache_write_micro_usd_per_million_tokens,
             ),
-            (2_500_000, 250_000, 15_000_000, 3_125_000)
+            (2_000_000, 200_000, 12_000_000, 2_500_000)
         );
         assert_eq!(
             (

@@ -469,7 +469,9 @@ def run_long_horizon_official(
     idle_seconds: float = 18.0,
     max_steps_per_turn: int = 6,
     checkpoint_settle_seconds: float = 0.0,
+    boundary_wait_seconds: list[float] | None = None,
     task_selectors: list[str] | None = None,
+    timeout_seconds: float = 3600,
 ) -> dict[str, Any]:
     """Run tasks 109, 110, and 131 in one persistent official BFCL session."""
     selectors = task_selectors or [
@@ -490,9 +492,10 @@ def run_long_horizon_official(
             "idle_seconds": idle_seconds,
             "max_steps_per_turn": max_steps_per_turn,
             "checkpoint_settle_seconds": checkpoint_settle_seconds,
+            "boundary_wait_seconds": boundary_wait_seconds,
             "task_selectors": selectors,
         },
-        timeout=3600,
+        timeout=timeout_seconds,
     )
 
 
