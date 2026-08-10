@@ -140,20 +140,20 @@ impl CommandExecutor for FsExecutor {
     fn restrict_to_user(&self, _: &Path) -> Result<(), String> {
         Ok(())
     }
-    fn restrict_directory(&self, path: &Path) -> Result<(), String> {
+    fn restrict_directory(&self, _path: &Path) -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(self.map(path), std::fs::Permissions::from_mode(0o700))
+            std::fs::set_permissions(self.map(_path), std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
-    fn secure_executable(&self, path: &Path) -> Result<(), String> {
+    fn secure_executable(&self, _path: &Path) -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(self.map(path), std::fs::Permissions::from_mode(0o700))
+            std::fs::set_permissions(self.map(_path), std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
