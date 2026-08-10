@@ -554,6 +554,7 @@ impl ProviderAdapter for OpenAi {
                 "reasoning",
                 "service_tier",
                 "prompt_cache_key",
+                "prompt_cache_options",
                 "text",
             ];
             let mut compact = serde_json::Map::new();
@@ -1163,6 +1164,7 @@ mod tests {
             ],
             "text": {"verbosity": "low", "format": {"type": "text"}},
             "prompt_cache_key":"session",
+            "prompt_cache_options":{"mode":"explicit","ttl":"30m"},
             "stream":true,
             "store":false,
             "include":["reasoning.encrypted_content"],
@@ -1175,6 +1177,10 @@ mod tests {
         assert_eq!(checkpoint["input"], request["input"]);
         assert_eq!(checkpoint["text"]["verbosity"], "low");
         assert!(checkpoint["text"].get("format").is_none());
+        assert_eq!(
+            checkpoint["prompt_cache_options"],
+            request["prompt_cache_options"]
+        );
         for forbidden in [
             "stream",
             "store",
