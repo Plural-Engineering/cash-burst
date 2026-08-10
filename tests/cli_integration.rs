@@ -1,8 +1,9 @@
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    path::PathBuf,
     time::Duration,
 };
 #[test]
@@ -37,7 +38,7 @@ fn daemon_serves_loopback_health_until_stopped() {
     let signals = ["-INT", "-TERM"];
     #[cfg(not(unix))]
     let signals = [""];
-    for signal in signals {
+    for _signal in signals {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -70,7 +71,7 @@ fn daemon_serves_loopback_health_until_stopped() {
         {
             assert!(
                 Command::new("kill")
-                    .args([signal, &child.id().to_string()])
+                    .args([_signal, &child.id().to_string()])
                     .status()
                     .unwrap()
                     .success()
