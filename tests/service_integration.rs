@@ -60,6 +60,11 @@ struct FsExecutor {
     release: Option<Arc<Barrier>>,
     crash_at: Option<usize>,
 }
+
+fn source_binary() -> PathBuf {
+    std::env::current_exe().expect("test executable path")
+}
+
 impl FsExecutor {
     fn map(&self, path: &Path) -> PathBuf {
         if path.starts_with(&self.root) {
@@ -111,12 +116,14 @@ impl CommandExecutor for FsExecutor {
         std::fs::write(self.map(path), bytes).map_err(|e| e.to_string())
     }
     fn copy(&self, from: &Path, to: &Path) -> Result<(), String> {
-        let from = if from == Path::new("/bin/sh") {
-            from.into()
+        let mapped_from = self.map(from);
+        let from = if mapped_from.exists() {
+            mapped_from
         } else {
-            self.map(from)
+            from.into()
         };
-        std::fs::copy(from, self.map(to))
+        let to = self.map(to);
+        std::fs::copy(from, to)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -179,7 +186,7 @@ fn concurrent_install_and_install_vs_uninstall_serialize_on_os_lock() {
         let receipt = install(
             &InstallContext {
                 root: root.clone(),
-                source_binary: PathBuf::from("/bin/sh"),
+                source_binary: source_binary(),
             },
             &base,
         )
@@ -205,7 +212,7 @@ fn concurrent_install_and_install_vs_uninstall_serialize_on_os_lock() {
             install(
                 &InstallContext {
                     root: root1,
-                    source_binary: PathBuf::from("/bin/sh"),
+                    source_binary: source_binary(),
                 },
                 &first,
             )
@@ -219,7 +226,7 @@ fn concurrent_install_and_install_vs_uninstall_serialize_on_os_lock() {
                 install(
                     &InstallContext {
                         root: receipt2.root.clone(),
-                        source_binary: PathBuf::from("/bin/sh"),
+                        source_binary: source_binary(),
                     },
                     &second,
                 )
@@ -315,7 +322,7 @@ fn lifecycle_at(root: PathBuf, fake: &Fake) -> Result<InstallReceipt, String> {
     install(
         &InstallContext {
             root,
-            source_binary: PathBuf::from("/bin/sh"),
+            source_binary: source_binary(),
         },
         fake,
     )
@@ -464,7 +471,7 @@ fn crash_matrix_reopens_real_filesystem_at_every_named_mutation() {
             "fresh" | "upgrade" => install(
                 &InstallContext {
                     root: root.clone(),
-                    source_binary: "/bin/sh".into(),
+                    source_binary: source_binary(),
                 },
                 executor,
             )
@@ -487,7 +494,7 @@ fn crash_matrix_reopens_real_filesystem_at_every_named_mutation() {
                 install(
                     &InstallContext {
                         root: root.clone(),
-                        source_binary: "/bin/sh".into(),
+                        source_binary: source_binary(),
                     },
                     &setup,
                 )
@@ -527,7 +534,7 @@ fn crash_matrix_reopens_real_filesystem_at_every_named_mutation() {
                     install(
                         &InstallContext {
                             root: case_root.clone(),
-                            source_binary: "/bin/sh".into(),
+                            source_binary: source_binary(),
                         },
                         &prep,
                     )
@@ -546,7 +553,7 @@ fn crash_matrix_reopens_real_filesystem_at_every_named_mutation() {
                 "fresh" | "upgrade" => install(
                     &InstallContext {
                         root: case_root.clone(),
-                        source_binary: "/bin/sh".into(),
+                        source_binary: source_binary(),
                     },
                     &crashing,
                 )
@@ -567,7 +574,7 @@ fn crash_matrix_reopens_real_filesystem_at_every_named_mutation() {
                     install(
                         &InstallContext {
                             root: case_root.clone(),
-                            source_binary: "/bin/sh".into(),
+                            source_binary: source_binary(),
                         },
                         &reopened,
                     )
@@ -594,7 +601,7 @@ fn journal_commit_is_an_injectable_mutation_boundary() {
         install(
             &InstallContext {
                 root: state.path().into(),
-                source_binary: PathBuf::from("/bin/sh")
+                source_binary: source_binary()
             },
             &fake,
         )
@@ -708,7 +715,7 @@ fn install_upgrade_and_uninstall_are_planned_through_executor() {
     let fake = Fake::default();
     let state = tempfile::tempdir().unwrap();
     let root = state.path().to_path_buf();
-    let source = PathBuf::from("/bin/sh");
+    let source = source_binary();
     let receipt = install(
         &InstallContext {
             root: root.clone(),
@@ -774,7 +781,7 @@ fn hostile_recovery_journal_cannot_delete_an_unowned_path() {
     let result = install(
         &InstallContext {
             root: root.path().into(),
-            source_binary: "/bin/sh".into(),
+            source_binary: source_binary(),
         },
         &RealExecutor,
     );
@@ -914,7 +921,7 @@ fn installed_binary_and_log_directory_are_private_and_executable() {
     let receipt = install(
         &InstallContext {
             root: state.path().into(),
-            source_binary: "/bin/sh".into(),
+            source_binary: source_binary(),
         },
         &executor,
     )

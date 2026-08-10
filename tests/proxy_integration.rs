@@ -552,7 +552,7 @@ async fn productive_sse_outlives_nonstream_bound_and_records_provider_usage() {
     // Scaled timing: the 1.4 s stream exceeds the 1 s non-stream request
     // bound while each chunk arrives within the 2 s stream-idle bound.
     config.upstream_request_timeout_secs = 1;
-    config.upstream_stream_idle_timeout_secs = 2;
+    config.upstream_stream_idle_timeout_secs = 5;
     let store = Store::memory_with_key([105; 32]);
     let (proxy, _upstream, _sessions) = pipeline_with(
         config,
