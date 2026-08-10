@@ -351,7 +351,10 @@ async fn post_chatgpt(proxy: &str, path: &str, session: &str, bytes: Vec<u8>) ->
 }
 
 async fn eventually_events(store: &Store, count: usize) {
-    timeout(Duration::from_secs(3), async {
+    // Background writes run through the store's blocking writer.  Keep this
+    // bounded, but leave enough margin for a busy CI runner after the
+    // upstream request has already been observed.
+    timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(report) = store.stats(StatsFilter::default()) {
                 if report.event_count == count {

@@ -299,10 +299,19 @@ fn transaction_id() -> String {
         NEXT.fetch_add(1, Ordering::Relaxed)
     )
 }
+#[cfg(not(windows))]
 fn sync_parent(path: &Path) -> Result<(), String> {
     fs::File::open(path.parent().ok_or("Codex config has no parent")?)
         .and_then(|f| f.sync_all())
         .map_err(|_| "unable to sync Codex config directory".to_owned())
+}
+
+#[cfg(windows)]
+fn sync_parent(_path: &Path) -> Result<(), String> {
+    // Windows does not support opening a directory for fsync.  The file
+    // itself is synced before rename; there is no directory durability call
+    // available to add here without weakening the atomic file update.
+    Ok(())
 }
 
 fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
