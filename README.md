@@ -1,21 +1,139 @@
 # Cash Burst
 
-Cash Burst is a local loopback proxy for explicitly identified OpenAI and
-Anthropic conversations. After one hour without successful session activity,
-its daemon makes one useful, validated checkpoint. It never waits to observe a
-cache miss, sends throwaway keepalives, or edits the client transcript.
+AI providers temporarily keep a reusable copy of a long conversation. While that
+copy helps, coming back to the conversation can be cheaper. After that temporary
+copy stops helping, the AI may need to read the long conversation again.
+
+Cash Burst saves a short summary during the idle period. When you return, the AI
+reads the summary plus recent messages instead of starting from the whole old
+conversation. It does not promise savings.
+
+## TODAY vs. WITH CASH BURST
+
+Imagine a 100-message coding chat.
+
+### TODAY
+
+1. You finish message 100 and stop for a while.
+2. The provider's temporary copy stops helping.
+3. You send message 101.
+4. The AI may read all 100 old messages again before answering.
 
 ```text
-client -> loopback Cash Burst proxy -> OpenAI or Anthropic
-             | successful activity
-             v
-     per-session idle scheduler -> validated checkpoint -> local SQLite metrics
+temporary copy stops helping -> 100 old messages + message 101 -> AI
 ```
 
-## Install and use
+### WITH CASH BURST
 
-When a release is available to your npm configuration, setup is explicit and
-idempotent:
+1. You send the same first 100 messages.
+2. Cash Burst saves a short summary during the idle period.
+3. You return and send message 101 later.
+4. The AI reads the summary plus recent messages and continues the chat.
+
+```text
+100-message chat -> short summary -> later resume with recent messages
+```
+
+## Expected results by conversation length
+
+These are qualitative expectations, not measured savings. Live provider savings
+remain unproven and inconclusive.
+
+| Conversation length | Expected value | Why |
+|-|-|-|
+| Short | Little or none | There is not much old conversation to replace, and a summary may cost more than it saves. |
+| Medium | Conditional | It depends on how often you return and how much old conversation would repeat. |
+| Long | Primary benefit | Replacing a large old conversation with a short summary can shrink later requests. |
+| Very long | Largest potential avoided reading | The most old conversation can be replaced, but provider behavior and summary cost still matter. |
+
+A provider may still reuse the old conversation on its own, so Cash Burst may
+sometimes cost more than it saves. Live savings remain unproven and inconclusive.
+
+## A concrete cost comparison
+
+These current standard API rates (checked 2026-08-10) are the cache-comparable
+choices used below:
+
+The comparison uses OpenAI's most expensive current GPT-5.6 cache-priced tier,
+GPT-5.6 Sol, and Anthropic's most expensive generally available active
+cache-priced tier, Claude Fable 5.
+
+| Model | Regular input | Cache write | Cache read | Regular output | Source |
+|-|-|-|-|-|-|
+| [OpenAI GPT-5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol) | $5.00/MTok | $6.25/MTok | $0.50/MTok | $30.00/MTok | [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching) |
+| [Anthropic Claude Fable 5](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) | $10.00/MTok | $12.50/MTok (5m); $20.00/MTok (1h) | $1.00/MTok | $50.00/MTok | [Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) |
+
+Providers call the discounted input a cache read and the input used to make a
+temporary copy a cache write. GPT-5.5 Pro costs more overall, but has no
+cached-input discount, so it is not a cache-comparable choice; see [GPT-5.5 Pro](https://developers.openai.com/api/docs/models/gpt-5.5-pro).
+
+### Assumptions for the math
+
+- Prices are standard USD API prices per million tokens.
+- The saved summary is 2,000 tokens.
+- There is one later resume after the original temporary copy stops helping.
+- Only old-conversation cost is compared; the new user turn and answer are
+  excluded because both paths pay for them.
+- The checkpoint request gets a cache read for the old conversation.
+- OpenAI contexts stay under 272K input tokens.
+- The original cache-write cost is shown separately and shared by both paths.
+
+The post-idle comparison is:
+
+```text
+Without Cash Burst = old_context × regular input
+With Cash Burst    = old_context × cache read + 2K × regular output + 2K × regular input
+```
+
+| Old context | OpenAI without | OpenAI with | OpenAI saved | Anthropic without | Anthropic with | Anthropic saved |
+|-|-|-|-|-|-|-|
+| 32K | $0.160 | $0.086 | $0.074 (46.3%) | $0.320 | $0.152 | $0.168 (52.5%) |
+| 100K | $0.500 | $0.120 | $0.380 (76.0%) | $1.000 | $0.220 | $0.780 (78.0%) |
+| 250K | $1.250 | $0.195 | $1.055 (84.4%) | $2.500 | $0.370 | $2.130 (85.2%) |
+
+The 100K row, with one block about $0.05:
+
+```text
+100K post-idle cost (lower is better)
+OpenAI    without $0.500 |██████████          |
+          with    $0.120 |██▍                 |
+Anthropic without $1.000 |████████████████████|
+          with    $0.220 |████▍               |
+```
+
+For a 100K old conversation, the initial cache-write cost is shared because
+both paths start from the same cached conversation:
+
+```text
+OpenAI, shared initial write:   $0.625
+Anthropic, 5m shared write:     $1.250
+Anthropic, 1h shared write:     $2.000
+```
+
+Full lifecycle using the Anthropic 1-hour write:
+
+```text
+OpenAI without Cash Burst = $0.625 + $0.500 = $1.125
+OpenAI with Cash Burst    = $0.625 + $0.050 + $0.060 + $0.010 = $0.745
+OpenAI saved              = $0.380
+
+Anthropic without Cash Burst = $2.000 + $1.000 = $3.000
+Anthropic with Cash Burst    = $2.000 + $0.100 + $0.100 + $0.020 = $2.220
+Anthropic saved              = $0.780
+```
+
+These are deterministic calculations under the stated assumptions, not
+measured live savings or observed product performance. If the checkpoint's
+cache read misses, Cash Burst costs more. Provider retention is not guaranteed,
+and the percentages above are not measured results.
+
+The current [V6 replay report](benchmarks/agentic/results/cache-economics-extrapolation-v6-20260810/report.md)
+measured `cached_tokens=0` and an 11.15% input reduction, so it is zero-hit,
+inconclusive evidence—not proof of the full cache-read scenario above.
+
+## Install and status
+
+Version 0.1.0 has not been published to npm yet. Once it is available:
 
 ```sh
 npx -y cash-burst install --client codex
@@ -24,61 +142,11 @@ npx -y cash-burst doctor --json
 npx -y cash-burst stats --since 7d --provider openai
 ```
 
-The daemon, not the npm package or Codex skill, performs automatic idle
-checkpointing for sessions that actually traverse its loopback proxy. The
-Codex adapter uses its explicit OpenAI `prompt_cache_key`; generic clients must
-send `X-Cash-Burst-Session-Id`. The header is stripped before upstream
-forwarding. Missing, blank, conflicting, or invalid identities are rejected.
+Only conversations sent through Cash Burst can use it.
 
-Supported traffic is `POST /v1/responses`, `POST /v1/chat/completions`, and
-`POST /v1/messages`; the initial packages target macOS arm64/x64, Linux arm64
-glibc and x64 glibc/musl, and Windows x64 MSVC. The launcher has no install,
-postinstall, download, or native-compilation lifecycle script.
+## Links
 
-## Metrics, privacy, and recovery
-
-`stats --json` emits a versioned report. Provider-returned input/output and
-cache token counts are labelled `provider_reported`. Avoided tokens and all
-currency values are labelled `estimated`; monetary values are integer
-micro-USD, not provider invoices.
-
-The proxy keeps an uncheckpointed request only in memory. Persistent state
-contains keyed session hashes, validated checkpoints, and compact metrics; it
-does not store raw prompts, full provider responses, authorization headers,
-API keys, or raw session IDs. It binds to loopback by default. Sessions that
-bypass the proxy are not protected.
-
-Configuration precedence is command flags, `CASH_BURST_` environment variables,
-then the application TOML file, then built-in defaults. Use `doctor --json` to
-check daemon, migration, key-permission, and client-routing health without
-making a provider request. Re-run `install --client codex` to upgrade. Use
-`uninstall` to stop and remove the service while keeping metrics, or
-`uninstall --purge-data` only when you explicitly intend to delete metrics.
-
-Known limitations: provider cache retention is not guaranteed. A provider may
-retain a cheap cached prefix beyond one hour, so compaction can reduce raw
-context tokens while increasing API cost. CI verifies the integrated local
-executable and package behavior; it does not claim live provider-cache proof.
-
-## Local development and mock quickstart
-
-Install Rust 1.85 and Node 20+, then run:
-
-```sh
-cargo test --workspace --all-features --locked
-npm --prefix packages/cash-burst test
-(cd packages/cash-burst && npm pack --dry-run)
-cargo build --release --locked
-node scripts/build-npm-packages.mjs --target x86_64-unknown-linux-gnu --binary target/release/cash-burst --out dist
-node scripts/build-npm-packages.mjs --verify dist
-```
-
-For a local mock-upstream run, start a test server on loopback and point Cash
-Burst's OpenAI upstream configuration at it; send a synthetic request with an
-explicit session header. Never put production credentials in fixtures or test
-commands. The integration tests under `tests/` are the maintained mock
-quickstart and exercise buffered and streaming provider fixtures.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for build/release checks and
-[SECURITY.md](SECURITY.md) for private disclosure. Cash Burst is dual-licensed
-under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+- [Technical details](docs/technical-details.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md)
+- [MIT license](LICENSE-MIT) or [Apache-2.0 license](LICENSE-APACHE)
