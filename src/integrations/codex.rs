@@ -328,11 +328,11 @@ fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn secure(path: &Path) -> Result<(), String> {
+fn secure(_path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        fs::set_permissions(_path, fs::Permissions::from_mode(0o600))
             .map_err(|_| "unable to secure Codex config")?;
     }
     Ok(())
