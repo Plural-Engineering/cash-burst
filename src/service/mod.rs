@@ -411,13 +411,13 @@ impl CommandExecutor for RealExecutor {
         }
         Ok(())
     }
-    fn restrict_directory(&self, path: &Path) -> Result<(), String> {
+    fn restrict_directory(&self, _path: &Path) -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            fs::set_permissions(_path, fs::Permissions::from_mode(0o700))
                 .map_err(|_| "unable to secure service log directory")?;
-            if fs::metadata(path)
+            if fs::metadata(_path)
                 .map_err(|_| "unable to verify service log directory")?
                 .permissions()
                 .mode()
@@ -426,7 +426,7 @@ impl CommandExecutor for RealExecutor {
             {
                 return Err("service log directory permissions are not user-only".into());
             }
-            sync_parent(path)?;
+            sync_parent(_path)?;
         }
         Ok(())
     }
@@ -887,6 +887,7 @@ fn deactivate<E: CommandExecutor>(executor: &E) -> Result<(), String> {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn service_absent_error(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [

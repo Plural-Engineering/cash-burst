@@ -16,6 +16,10 @@ node scripts/build-npm-packages.mjs --target x86_64-unknown-linux-gnu --binary t
 node scripts/build-npm-packages.mjs --verify dist
 ```
 
+The integration tests under `tests/` use fake provider responses and cover
+buffered and streaming requests. Never put production credentials in fixtures
+or test commands.
+
 Platform binaries are built separately, then assembled only from explicit
 target/binary pairs. The assembler validates matching Cargo/npm metadata and
 writes the root launcher plus platform tarballs, manifest, and SHA-256 sums.

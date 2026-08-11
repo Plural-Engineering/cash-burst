@@ -24,7 +24,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
-        with: { toolchain: '${{ matrix.toolchain }}', components: rustfmt, clippy }
+        with:
+          toolchain: '${{ matrix.toolchain }}'
+          components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features --locked
@@ -55,7 +57,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with: { toolchain: '1.85' }
       - uses: taiki-e/install-action@18b1216eba7f8039b0f8d131d5473787f0edce68
-        with: { tool: cargo-deny,cargo-audit }
+        with: { tool: cargo-deny }
+      - uses: taiki-e/install-action@18b1216eba7f8039b0f8d131d5473787f0edce68
+        with: { tool: cargo-audit }
       - run: cargo deny check
       - run: cargo audit
       - uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7
