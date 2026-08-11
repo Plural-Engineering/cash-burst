@@ -1,0 +1,6 @@
+.worktrees/
+target/
+dist/
+benchmarks/
+*.tgz
+packages/platform/*/bin/

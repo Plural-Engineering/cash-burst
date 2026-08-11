@@ -1,0 +1,1 @@
+{"name":"cash-burst-linux-x64-musl","version":"0.1.0","description":"Cash Burst native binary for Linux x64 musl","author":"Plural Factory <admin@plural.engineering>","os":["linux"],"cpu":["x64"],"libc":["musl"],"files":["bin","README.md"],"license":"MIT","repository":{"type":"git","url":"git+https://github.com/Plural-Engineering/cash-burst.git"}}

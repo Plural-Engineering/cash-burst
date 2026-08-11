@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to the protected npm environment
+        type: boolean
+        required: true
+        default: false
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-14, target: aarch64-apple-darwin }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with: { targets: '${{ matrix.target }}' }
+      - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/cash-burst*
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: 20, registry-url: 'https://registry.npmjs.org' }
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with: { toolchain: '1.85' }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: { path: release-binaries }
+      - name: Assert tag and package versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/verify-release-metadata.mjs "$GITHUB_REF_NAME"
+      - name: Assemble and verify packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-npm-packages.mjs \
+            --target aarch64-apple-darwin --binary release-binaries/aarch64-apple-darwin/cash-burst \
+            --target x86_64-apple-darwin --binary release-binaries/x86_64-apple-darwin/cash-burst \
+            --target aarch64-unknown-linux-gnu --binary release-binaries/aarch64-unknown-linux-gnu/cash-burst \
+            --target x86_64-unknown-linux-gnu --binary release-binaries/x86_64-unknown-linux-gnu/cash-burst \
+            --target x86_64-unknown-linux-musl --binary release-binaries/x86_64-unknown-linux-musl/cash-burst \
+            --target x86_64-pc-windows-msvc --binary release-binaries/x86_64-pc-windows-msvc/cash-burst.exe \
+            --out dist
+          node scripts/build-npm-packages.mjs --verify dist
+          bash scripts/verify-npm-clean-room.sh dist
+          cargo install cargo-cyclonedx --version 0.5.9 --locked
+          cargo cyclonedx --format json --output-cdx
+          cp cash-burst.cdx.json dist/cash-burst.cdx.json
+      - uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373
+        with: { subject-path: 'dist/*' }
+      - name: Publish platform packages, then launcher
+        if: ${{ github.event_name == 'push' || inputs.publish }}
+        run: node scripts/publish-npm-packages.mjs dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: release-artifacts, path: dist }
