@@ -1,0 +1,218 @@
+{
+  "actual_billing": "ChatGPT OAuth route; token-priced API-equivalent cost only, not an invoice claim",
+  "api_equivalent_cost_micro_usd": 5315442,
+  "api_equivalent_cost_usd": 5.315442,
+  "checkpoints": [
+    {
+      "api_equivalent_cost_micro_usd": {
+        "compact": 1122760,
+        "replay": 71464
+      },
+      "chained_input_items": 1240,
+      "chained_input_sha256": "7c715b8c5ed190834a79d3355cda817df57450e2061397b767d50e33870b10df",
+      "compact_output_items": 616,
+      "compact_output_sha256": "e1dc751c28ea3e5bd5be9b7c631044f591b09a43c985375dd251f4c609dc2fa8",
+      "compact_usage": {
+        "cache_write_tokens": 0,
+        "cached_tokens": 0,
+        "input_tokens": 278485,
+        "output_tokens": 490
+      },
+      "compacted_replay_input_tokens": 35702,
+      "compacted_replay_usage": {
+        "cache_write_tokens": 0,
+        "cached_tokens": 0,
+        "input_tokens": 35702,
+        "output_tokens": 5
+      },
+      "cumulative_history_sha256": "7c715b8c5ed190834a79d3355cda817df57450e2061397b767d50e33870b10df",
+      "cumulative_turns": 1240,
+      "fraction_of_record": 0.25103734439834025,
+      "latency_seconds": {
+        "compact": 15.778,
+        "replay": 2.295
+      },
+      "new_sessions": 121,
+      "new_turns": 1240,
+      "new_turns_sha256": "7c715b8c5ed190834a79d3355cda817df57450e2061397b767d50e33870b10df",
+      "provider_status": "MEASURED_OPENAI_LIVE",
+      "reduction_vs_compact_input_percent": 87.17992,
+      "replay_includes_fixed_probe_turn": true,
+      "session_boundary": 121
+    },
+    {
+      "api_equivalent_cost_micro_usd": {
+        "compact": 1206574,
+        "replay": 107798
+      },
+      "chained_input_items": 1853,
+      "chained_input_sha256": "1f8180d93a8e56ad79dd535f83b35e60b6f394592352ae410046645524f89caf",
+      "compact_output_items": 932,
+      "compact_output_sha256": "c7855e1abddbf597de5d45ef7d5c48ee2d47a17a6315e5903a9e5e9880678f76",
+      "compact_usage": {
+        "cache_write_tokens": 0,
+        "cached_tokens": 0,
+        "input_tokens": 300019,
+        "output_tokens": 361
+      },
+      "compacted_replay_input_tokens": 53869,
+      "compacted_replay_usage": {
+        "cache_write_tokens": 0,
+        "cached_tokens": 0,
+        "input_tokens": 53869,
+        "output_tokens": 5
+      },
+      "cumulative_history_sha256": "7110c8eb1d3c34c150b61f64c92ede534b864ba8c4c3074d9f5562a541643936",
+      "cumulative_turns": 2477,
+      "fraction_of_record": 0.5,
+      "latency_seconds": {
+        "compact": 23.285,
+        "replay": 5.772
+      },
+      "new_sessions": 120,
+      "new_turns": 1237,
+      "new_turns_sha256": "1a7c08b811c9217204af48d06c8fce31f444efae28aabd5689824ff459cea3e4",
+      "provider_status": "MEASURED_OPENAI_LIVE",
+      "reduction_vs_compact_input_percent": 82.044804,
+      "replay_includes_fixed_probe_turn": true,
+      "session_boundary": 241
+    },
+    {
+      "api_equivalent_cost_micro_usd": {
+        "compact": 1370386,
+        "replay": 107276
+      },
+      "chained_input_items": 2209,
+      "chained_input_sha256": "64180270111bac67accf3963ac427362c763c59019e79e55b95fc8d62d27242c",
+      "compact_output_items": 1019,
+      "compact_output_sha256": "1967ae4a016b068275d16a1c2b6babe31765b0fc5123858d24bc93ffa84b1427",
+      "compact_usage": {
+        "cache_write_tokens": 0,
+        "cached_tokens": 0,
+        "input_tokens": 340765,
+        "output_tokens": 407
+      },
+      "compacted_replay_input_tokens": 53608,
+      "compacted_replay_usage": {
+        "cache_write_tokens": 0,
+        "cached_tokens": 0,
+        "input_tokens": 53608,
+        "output_tokens": 5
+      },
+      "cumulative_history_sha256": "d06238d41d64fc632f3973d4c6f0226852e0d9989173445d50928e79031a463e",
+      "cumulative_turns": 3754,
+      "fraction_of_record": 0.7510373443983402,
+      "latency_seconds": {
+        "compact": 14.497,
+        "replay": 2.728
+      },
+      "new_sessions": 121,
+      "new_turns": 1277,
+      "new_turns_sha256": "75205f83944227b299a3b62cccd2248574e4c477923566bf9b693472bbde932d",
+      "provider_status": "MEASURED_OPENAI_LIVE",
+      "reduction_vs_compact_input_percent": 84.268337,
+      "replay_includes_fixed_probe_turn": true,
+      "session_boundary": 362
+    },
+    {
+      "api_equivalent_cost_micro_usd": {
+        "compact": 1222280,
+        "replay": 106904
+      },
+      "chained_input_items": 2322,
+      "chained_input_sha256": "9cccbf2a7f0afead1fb6df0df01507c405a621d0a46efd3ec35f15025874dafe",
+      "compact_output_items": 1066,
+      "compact_output_sha256": "f02e9f8029f46de9d48c2315e7ef6432a8c44a050558e46beb2eb3d973ccff77",
+      "compact_usage": {
+        "cache_write_tokens": 0,
+        "cached_tokens": 0,
+        "input_tokens": 304085,
+        "output_tokens": 330
+      },
+      "compacted_replay_input_tokens": 53422,
+      "compacted_replay_usage": {
+        "cache_write_tokens": 0,
+        "cached_tokens": 0,
+        "input_tokens": 53422,
+        "output_tokens": 5
+      },
+      "cumulative_history_sha256": "1746c63df5cd32f1e6dca22d94a8ced0f89be38826b23d724a943179e1d46ea2",
+      "cumulative_turns": 5057,
+      "fraction_of_record": 1.0,
+      "latency_seconds": {
+        "compact": 17.253,
+        "replay": 10.911
+      },
+      "new_sessions": 120,
+      "new_turns": 1303,
+      "new_turns_sha256": "0dd5259c145745ed0158528abf82cb1ea3856dd8e0cf05a268ab74ee76fde02a",
+      "provider_status": "MEASURED_OPENAI_LIVE",
+      "reduction_vs_compact_input_percent": 82.431886,
+      "replay_includes_fixed_probe_turn": true,
+      "session_boundary": 482
+    }
+  ],
+  "completed_checkpoints": 4,
+  "evidence_class": "live_openai_provider_telemetry_public_dataset_content_blind",
+  "prior_attempt": {
+    "checkpoint_summaries": [
+      {
+        "compact_input_tokens": 278485,
+        "compacted_replay_input_tokens": 35711,
+        "provider_status": "MEASURED_OPENAI_LIVE",
+        "session_boundary": 121
+      },
+      {
+        "compact_input_tokens": 300048,
+        "compacted_replay_input_tokens": 54168,
+        "provider_status": "MEASURED_OPENAI_LIVE",
+        "session_boundary": 241
+      }
+    ],
+    "completed_checkpoints": 2,
+    "reason": "replay after checkpoint 3 lacked a terminal completed response when no new user turn was supplied",
+    "status": "RUNNING"
+  },
+  "protocol": {
+    "automatic_retries": false,
+    "chaining": "carry each canonical compact output forward, then append the next original sessions",
+    "checkpoint_rule": "ceil(25%), ceil(50%), ceil(75%), and 100% of native session count",
+    "model": "gpt-5.6-terra",
+    "provider_bodies_persisted": false,
+    "replay_measurement": "POST canonical compact output plus one fixed tiny resume turn to /responses with store=false, reasoning none, and low verbosity; record terminal usage only",
+    "replay_probe_instructions_sha256": "b7b3ed1fabd6417488a974f0046a00b8619b0ff7a7d58ab641df64d4b9b26bf5",
+    "replay_probe_turn_sha256": "d91251d9b9070fd2505a6c4b2e21f1d0fd29f052bd9743cd24d54087ed602b1e",
+    "route": "OpenAI ChatGPT OAuth Responses endpoint",
+    "semantic_contents_inspected": false,
+    "synthetic_keepalive_traffic": false
+  },
+  "record": {
+    "canonical_record_sha256": "04996ab40b4dc3ebd13e72f0e793d37486eb5ee2adf9173543fe5a824820f6af",
+    "content_bodies_emitted": false,
+    "dates_sha256": "00b8793ebf32c7b0b6a7a7c26e8b397414415565ebf9f475450d789ac5fe2745",
+    "history_sha256": "ed1316ab7167ff801126b07740bfef686249852ab7710b064e05c52f7fc738f5",
+    "role_counts": {
+      "assistant": 2546,
+      "user": 2511
+    },
+    "session_ids_sha256": "4af0756996635de80611757b87ab60628cfcacfeab0988f4adaca59481e21350",
+    "sessions": 482,
+    "turns": 5057
+  },
+  "schema_version": 2,
+  "source": {
+    "dataset_commit": "98d7416c24c778c2fee6e6f3006e7a073259d48f",
+    "dataset_url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_m_cleaned.json",
+    "license": "MIT",
+    "locally_downloaded_bytes": 8388608,
+    "name": "LongMemEval cleaned medium",
+    "paper": "https://arxiv.org/abs/2410.10813",
+    "repository": "https://github.com/xiaowu0162/LongMemEval",
+    "repository_commit": "9e0b455f4ef0e2ab8f2e582289761153549043fc",
+    "metadata_handling": "session dates and ids are hashed for provenance but were not inserted into message content; this measures transcript compaction, not LongMemEval QA scoring",
+    "selection": "first complete evaluation record; every original role/content turn used once in original session order",
+    "source_file_sha256_from_huggingface_xlinked_etag": "9d79e5524794a2e6900a3aa9cb7d9152c5a3e8319c9a87c25494ba1eacee495f",
+    "source_file_size_bytes": 2737100077
+  },
+  "status": "COMPLETE"
+}
